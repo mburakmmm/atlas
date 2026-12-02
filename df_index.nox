@@ -1,0 +1,432 @@
+# df_index.nox — Expansion II E2.12 Opt-In Immutable Index, MultiIndex, .loc/.iloc, Reindex & Align.
+# Atlas core remains strictly positional; Index/MultiIndex are explicit opt-in wrappers.
+# 100% --profile freestanding & wasm32-wasi portable (zero native deps).
+
+__all__: list[str] = [
+    "Index", "MultiIndex", "IndexedFrame", "AlignedPair",
+    "indexed_from_rel", "align_indexed"
+]
+
+import errors
+from errors import SchemaError, ShapeError, ColumnNotFoundError, DTypeError
+import df_types
+from df_types import FrameField, FrameSchema, dtype_utf8
+import df_series
+from df_series import Series, series_opt_strs, series_strs
+import df_groupby
+from df_groupby import RelTable
+
+class Index:
+    _name: str
+    _labels: list[str]
+    _valid: list[bool]
+    _pos_map: dict[str, list[int]]
+    _is_unique: bool
+    _has_nulls: bool
+    _is_mono_inc: bool
+
+    def __init__(self: Index, labels: list[str], valid: list[bool] | None = None, name: str = "") -> None:
+        n: int = len(labels)
+        vflags: list[bool] = [True] * n
+        if valid != None:
+            v_arr: list[bool] = valid
+            if len(v_arr) != n:
+                raise ShapeError("Index valid mask length mismatch: " + str(len(v_arr)) + " != " + str(n))
+            i0: int = 0
+            while i0 < n:
+                vflags[i0] = v_arr[i0]
+                i0 = i0 + 1
+        self._name = name
+        self._labels = labels[:]
+        self._valid = vflags
+        self._pos_map = {}
+        self._is_unique = True
+        self._has_nulls = False
+        self._is_mono_inc = True
+
+        prev_valid_set: bool = False
+        prev_lbl: str = ""
+        i: int = 0
+        while i < n:
+            if not vflags[i]:
+                self._has_nulls = True
+                self._is_mono_inc = False
+            else:
+                lbl: str = labels[i]
+                if lbl in self._pos_map:
+                    self._is_unique = False
+                    locs: list[int] = self._pos_map[lbl]
+                    locs.append(i)
+                else:
+                    self._pos_map[lbl] = [i]
+                if prev_valid_set and lbl < prev_lbl:
+                    self._is_mono_inc = False
+                prev_lbl = lbl
+                prev_valid_set = True
+            i = i + 1
+
+    def name(self: Index) -> str:
+        return self._name
+
+    def len(self: Index) -> int:
+        return len(self._labels)
+
+    def is_unique(self: Index) -> bool:
+        return self._is_unique and (not self._has_nulls)
+
+    def has_nulls(self: Index) -> bool:
+        return self._has_nulls
+
+    def is_monotonic_increasing(self: Index) -> bool:
+        return self._is_mono_inc
+
+    def label_at(self: Index, i: int) -> str:
+        if i < 0 or i >= len(self._labels):
+            raise ShapeError("Index position out of bounds: " + str(i))
+        return self._labels[i]
+
+    def is_null_at(self: Index, i: int) -> bool:
+        if i < 0 or i >= len(self._valid):
+            raise ShapeError("Index position out of bounds: " + str(i))
+        return not self._valid[i]
+
+    def labels(self: Index) -> list[str]:
+        return self._labels[:]
+
+    def get_locs(self: Index, label: str, dup_policy: str = "all") -> list[int]:
+        if not (label in self._pos_map):
+            raise ColumnNotFoundError("Index label not found: '" + label + "'")
+        locs: list[int] = self._pos_map[label]
+        if dup_policy == "all":
+            return locs[:]
+        if dup_policy == "error":
+            if len(locs) > 1:
+                raise SchemaError("duplicate Index label '" + label + "' with dup_policy='error'")
+            return locs[:]
+        if dup_policy == "first":
+            return [locs[0]]
+        if dup_policy == "last":
+            return [locs[len(locs) - 1]]
+        raise ShapeError("unknown dup_policy: '" + dup_policy + "' (expected all|first|last|error)")
+
+    def slice_bounds_inclusive(self: Index, start_label: str, end_label: str) -> list[int]:
+        """Returns inclusive [start_pos, end_pos] for .loc_slice; requires unique labels."""
+        if not self.is_unique():
+            raise SchemaError("Index.loc_slice requires unique non-null labels")
+        if not (start_label in self._pos_map):
+            raise ColumnNotFoundError("start_label not found in Index: '" + start_label + "'")
+        if not (end_label in self._pos_map):
+            raise ColumnNotFoundError("end_label not found in Index: '" + end_label + "'")
+        s_pos: int = self._pos_map[start_label][0]
+        e_pos: int = self._pos_map[end_label][0]
+        if s_pos > e_pos:
+            return [0, -1]
+        return [s_pos, e_pos]
+
+class MultiIndex:
+    _names: list[str]
+    _levels: list[list[str]]
+    _flat: Index
+
+    def __init__(self: MultiIndex, names: list[str], levels: list[list[str]]) -> None:
+        if len(names) == 0 or len(names) != len(levels):
+            raise ShapeError("MultiIndex names and levels must be non-empty and equal length")
+        n: int = len(levels[0])
+        k: int = 1
+        while k < len(levels):
+            if len(levels[k]) != n:
+                raise ShapeError("all MultiIndex levels must have equal length")
+            k = k + 1
+        self._names = names[:]
+        self._levels = levels
+        keys: list[str] = []
+        i: int = 0
+        while i < n:
+            kp: str = levels[0][i]
+            j: int = 1
+            while j < len(levels):
+                kp = kp + "\x1f" + levels[j][i]
+                j = j + 1
+            keys.append(kp)
+            i = i + 1
+        self._flat = Index(keys, None, "__multiindex")
+
+    def len(self: MultiIndex) -> int:
+        return self._flat.len()
+
+    def names(self: MultiIndex) -> list[str]:
+        return self._names[:]
+
+    def key_at(self: MultiIndex, i: int) -> list[str]:
+        if i < 0 or i >= self.len():
+            raise ShapeError("MultiIndex position out of bounds: " + str(i))
+        out: list[str] = []
+        j: int = 0
+        while j < len(self._levels):
+            out.append(self._levels[j][i])
+            j = j + 1
+        return out
+
+    def get_locs(self: MultiIndex, key_tuple: list[str], dup_policy: str = "all") -> list[int]:
+        if len(key_tuple) != len(self._names):
+            raise ShapeError("MultiIndex key_tuple length mismatch")
+        kp: str = key_tuple[0]
+        j: int = 1
+        while j < len(key_tuple):
+            kp = kp + "\x1f" + key_tuple[j]
+            j = j + 1
+        return self._flat.get_locs(kp, dup_policy)
+
+def _take_rel(rt: RelTable, idxs: list[int]) -> RelTable:
+    cols: list[Series] = []
+    i: int = 0
+    while i < len(rt.cols):
+        cols.append(rt.cols[i].take(idxs))
+        i = i + 1
+    return RelTable(rt.schema, cols, len(idxs))
+
+def _slice_rel(rt: RelTable, start: int, length: int) -> RelTable:
+    cols: list[Series] = []
+    i: int = 0
+    while i < len(rt.cols):
+        cols.append(rt.cols[i].slice(start, length))
+        i = i + 1
+    return RelTable(rt.schema, cols, length)
+
+def _take_rel_with_missing(rt: RelTable, src_idxs: list[int]) -> RelTable:
+    """Builds a RelTable where src_idxs[r] == -1 produces NULL across all columns at row r."""
+    nrows: int = len(src_idxs)
+    out_cols: list[Series] = []
+    out_fields: list[FrameField] = []
+    ci: int = 0
+    while ci < len(rt.cols):
+        s: Series = rt.cols[ci]
+        dt: df_types.DType = s.dtype()
+        cid: int = dt.id_code()
+        if cid == 1:
+            vb: list[bool] = [False] * nrows
+            fb: list[bool] = [False] * nrows
+            r: int = 0
+            while r < nrows:
+                si: int = src_idxs[r]
+                if si >= 0 and s.is_valid(si):
+                    vb[r] = s.get_bool(si)
+                    fb[r] = True
+                r = r + 1
+            out_cols.append(df_series.series_opt_bools(s.name(), vb, fb))
+        elif cid == 11:
+            vf: list[float] = [0.0] * nrows
+            ff: list[bool] = [False] * nrows
+            r2: int = 0
+            while r2 < nrows:
+                si2: int = src_idxs[r2]
+                if si2 >= 0 and s.is_valid(si2):
+                    vf[r2] = s.get_float(si2)
+                    ff[r2] = True
+                r2 = r2 + 1
+            out_cols.append(df_series.series_opt_floats(s.name(), vf, ff))
+        elif cid == 12:
+            vs: list[str] = [""] * nrows
+            fs2: list[bool] = [False] * nrows
+            r3: int = 0
+            while r3 < nrows:
+                si3: int = src_idxs[r3]
+                if si3 >= 0 and s.is_valid(si3):
+                    vs[r3] = s.get_str(si3)
+                    fs2[r3] = True
+                r3 = r3 + 1
+            out_cols.append(series_opt_strs(s.name(), vs, fs2))
+        elif dt.is_integer() or cid == 14 or cid == 15 or cid == 18:
+            vi: list[int] = [0] * nrows
+            fi2: list[bool] = [False] * nrows
+            r4: int = 0
+            while r4 < nrows:
+                si4: int = src_idxs[r4]
+                if si4 >= 0 and s.is_valid(si4):
+                    vi[r4] = s.get_int(si4)
+                    fi2[r4] = True
+                r4 = r4 + 1
+            out_cols.append(df_series.series_opt_ints(s.name(), vi, fi2, dt))
+        else:
+            raise DTypeError("reindex/align unsupported for DType: " + dt.name())
+        out_fields.append(FrameField(s.name(), dt, True))
+        ci = ci + 1
+    return RelTable(FrameSchema(out_fields), out_cols, nrows)
+
+class IndexedFrame:
+    _table: RelTable
+    _index: Index
+
+    def __init__(self: IndexedFrame, rt: RelTable, idx: Index) -> None:
+        if rt.row_count != idx.len():
+            raise ShapeError("IndexedFrame row_count " + str(rt.row_count) + " != Index len " + str(idx.len()))
+        self._table = rt
+        self._index = idx
+
+    def to_rel(self: IndexedFrame) -> RelTable:
+        return self._table
+
+    def index(self: IndexedFrame) -> Index:
+        return self._index
+
+    def row_count(self: IndexedFrame) -> int:
+        return self._table.row_count
+
+    def iloc(self: IndexedFrame, pos: int) -> RelTable:
+        if pos < 0 or pos >= self._table.row_count:
+            raise ShapeError(".iloc position out of bounds: " + str(pos))
+        return _slice_rel(self._table, pos, 1)
+
+    def iloc_slice(self: IndexedFrame, start: int, stop: int) -> IndexedFrame:
+        """Positional half-open slice [start, stop)."""
+        n: int = self._table.row_count
+        s: int = 0 if start < 0 else start
+        e: int = n if stop > n else stop
+        if e <= s:
+            return IndexedFrame(_slice_rel(self._table, 0, 0), Index([], None, self._index.name()))
+        sub_lbls: list[str] = []
+        sub_val: list[bool] = []
+        i: int = s
+        while i < e:
+            sub_lbls.append(self._index.label_at(i))
+            sub_val.append(not self._index.is_null_at(i))
+            i = i + 1
+        return IndexedFrame(_slice_rel(self._table, s, e - s), Index(sub_lbls, sub_val, self._index.name()))
+
+    def loc(self: IndexedFrame, label: str, dup_policy: str = "all") -> IndexedFrame:
+        locs: list[int] = self._index.get_locs(label, dup_policy)
+        sub_lbls: list[str] = []
+        i: int = 0
+        while i < len(locs):
+            sub_lbls.append(label)
+            i = i + 1
+        return IndexedFrame(_take_rel(self._table, locs), Index(sub_lbls, None, self._index.name()))
+
+    def loc_many(self: IndexedFrame, labels: list[str], dup_policy: str = "all") -> IndexedFrame:
+        all_locs: list[int] = []
+        sub_lbls: list[str] = []
+        i: int = 0
+        while i < len(labels):
+            locs: list[int] = self._index.get_locs(labels[i], dup_policy)
+            j: int = 0
+            while j < len(locs):
+                all_locs.append(locs[j])
+                sub_lbls.append(labels[i])
+                j = j + 1
+            i = i + 1
+        return IndexedFrame(_take_rel(self._table, all_locs), Index(sub_lbls, None, self._index.name()))
+
+    def loc_slice(self: IndexedFrame, start_label: str, end_label: str) -> IndexedFrame:
+        """Label-based INCLUSIVE slice [start_label, end_label]."""
+        b: list[int] = self._index.slice_bounds_inclusive(start_label, end_label)
+        if b[1] < b[0]:
+            return IndexedFrame(_slice_rel(self._table, 0, 0), Index([], None, self._index.name()))
+        return self.iloc_slice(b[0], b[1] + 1)
+
+    def reindex(self: IndexedFrame, new_index: Index) -> IndexedFrame:
+        if not self._index.is_unique():
+            raise SchemaError("reindex requires a unique non-null source Index")
+        src_idxs: list[int] = [-1] * new_index.len()
+        i: int = 0
+        while i < new_index.len():
+            if not new_index.is_null_at(i):
+                lbl: str = new_index.label_at(i)
+                if lbl in self._index._pos_map:
+                    src_idxs[i] = self._index._pos_map[lbl][0]
+            i = i + 1
+        return IndexedFrame(_take_rel_with_missing(self._table, src_idxs), new_index)
+
+def _series_str_at(s: Series, i: int) -> str:
+    c: int = s.dtype().id_code()
+    if c == 12 or c == 17:
+        return s.get_str(i)
+    if c == 1:
+        return "true" if s.get_bool(i) else "false"
+    if c == 11:
+        return str(s.get_float(i))
+    if c == 9:
+        return str(s.get_u64(i))
+    if c == 16:
+        return str(s.get_decimal(i))
+    return str(s.get_int(i))
+
+def indexed_from_rel(rt: RelTable, index_col: str, drop: bool = True) -> IndexedFrame:
+    cidx: int = rt.schema.index_of(index_col)
+    if cidx < 0:
+        raise ColumnNotFoundError("index column not found: '" + index_col + "'")
+    s: Series = rt.cols[cidx]
+    lbls: list[str] = [""] * rt.row_count
+    vflags: list[bool] = [True] * rt.row_count
+    i: int = 0
+    while i < rt.row_count:
+        if s.is_null(i):
+            vflags[i] = False
+        else:
+            lbls[i] = _series_str_at(s, i)
+        i = i + 1
+    idx: Index = Index(lbls, vflags, index_col)
+    if not drop:
+        return IndexedFrame(rt, idx)
+    keep_cols: list[Series] = []
+    keep_fields: list[FrameField] = []
+    ci: int = 0
+    while ci < len(rt.cols):
+        if ci != cidx:
+            keep_cols.append(rt.cols[ci])
+            keep_fields.append(rt.schema.field_at(ci))
+        ci = ci + 1
+    return IndexedFrame(RelTable(FrameSchema(keep_fields), keep_cols, rt.row_count), idx)
+
+class AlignedPair:
+    left: IndexedFrame
+    right: IndexedFrame
+
+    def __init__(self: AlignedPair, left: IndexedFrame, right: IndexedFrame) -> None:
+        self.left = left
+        self.right = right
+
+def align_indexed(left: IndexedFrame, right: IndexedFrame, join: str = "outer") -> AlignedPair:
+    if (not left.index().is_unique()) or (not right.index().is_unique()):
+        raise SchemaError("align_indexed requires unique non-null Indexes on both frames")
+    li: Index = left.index()
+    ri: Index = right.index()
+    if join == "exact":
+        if li.len() != ri.len():
+            raise ShapeError("align_indexed(join='exact') index length mismatch")
+        k: int = 0
+        while k < li.len():
+            if li.label_at(k) != ri.label_at(k):
+                raise ShapeError("align_indexed(join='exact') label mismatch at " + str(k))
+            k = k + 1
+        return AlignedPair(left, right)
+
+    target_lbls: list[str] = []
+    if join == "left":
+        target_lbls = li.labels()
+    elif join == "inner":
+        i0: int = 0
+        while i0 < li.len():
+            l0: str = li.label_at(i0)
+            if l0 in ri._pos_map:
+                target_lbls.append(l0)
+            i0 = i0 + 1
+    elif join == "outer":
+        seen: dict[str, bool] = {}
+        i1: int = 0
+        while i1 < li.len():
+            l1: str = li.label_at(i1)
+            seen[l1] = True
+            target_lbls.append(l1)
+            i1 = i1 + 1
+        i2: int = 0
+        while i2 < ri.len():
+            l2: str = ri.label_at(i2)
+            if not (l2 in seen):
+                seen[l2] = True
+                target_lbls.append(l2)
+            i2 = i2 + 1
+    else:
+        raise ShapeError("unknown align join mode: '" + join + "' (expected outer|inner|left|exact)")
+
+    target_idx: Index = Index(target_lbls, None, li.name())
+    return AlignedPair(left.reindex(target_idx), right.reindex(target_idx))

@@ -1,0 +1,43 @@
+# P-CONC probe: spawn/await, TaskGroup, ThreadChannel, nox.thread.start (LLVM & QBE portable)
+import nox.thread
+import nox.tasks
+from nox.tasks import TaskGroup
+
+async def fiber_mul(x: int) -> int:
+    return x * 3
+
+async def worker_chan(tc: ThreadChannel[int]) -> int:
+    acc: int = 0
+    i: int = 0
+    while i < 5:
+        v: int = await tc.recv()
+        acc = acc + v
+        i = i + 1
+    return acc
+
+async def run_probe() -> None:
+    # 1. TaskGroup + spawn
+    g: TaskGroup[int] = TaskGroup[int]()
+    i: int = 0
+    while i < 8:
+        g.add(spawn fiber_mul(i))
+        i = i + 1
+    assert g.wait_all(5000), "TaskGroup wait_all failed"
+    total: int = 0
+    for h in g.handles():
+        total = total + await h.task
+    assert total == 84, "TaskGroup total mismatch"
+
+    # 2. ThreadChannel bounded queue + nox.thread.start (strictly 2 args: fn, arg)
+    tc: ThreadChannel[int] = ThreadChannel[int](2)
+    th: ThreadHandle[int] = nox.thread.start(worker_chan, tc)
+    j: int = 1
+    while j <= 5:
+        await tc.send(j * 10)
+        j = j + 1
+    res: int = await th.join()
+    assert res == 150, "ThreadChannel worker sum failed"
+
+    print("P-CONC OK")
+
+await spawn run_probe()

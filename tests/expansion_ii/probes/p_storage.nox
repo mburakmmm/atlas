@@ -1,0 +1,62 @@
+# P-STORAGE probe: typed lists, D1.2 field alias behavior, Buffer/Span, u8/i8 packing, mem.stats
+import nox.buffer
+from nox.buffer import Buffer, Span
+import nox.binary
+from nox.binary import BinaryReader, BinaryWriter
+import nox.mem
+import nox.strings
+
+class Holder:
+    xs: list[int]
+
+    def __init__(self: Holder) -> None:
+        self.xs = [1, 2]
+
+def run_probe() -> None:
+    # 1. Prealloc & primitive typed lists
+    arr: list[int] = [0] * 100
+    arr[50] = 12345
+    assert arr[50] == 12345, "prealloc assign failed"
+
+    farr: list[float] = [0.0] * 10
+    farr[3] = 2.5
+    assert farr[3] == 2.5, "float list failed"
+
+    # 2. D1.2 list field aliasing vs writeback check
+    h: Holder = Holder()
+    alias_ref: list[int] = h.xs
+    i: int = 0
+    while i < 64:
+        alias_ref.append(i)
+        i = i + 1
+    # Check whether alias_ref growth without writeback leaves h.xs shorter or same!
+    print("D1.2_WITHOUT_WRITEBACK len(h.xs)=" + str(len(h.xs)) + " len(alias)=" + str(len(alias_ref)))
+
+    # 3. Buffer + Span + BinaryReader/Writer
+    buf: Buffer = Buffer(16)
+    buf.set(0, u8(255))
+    sp: Span = buf.span(0, 4)
+    sp.set(1, u8(128))
+    assert buf.get(0) == u8(255), "buffer get failed"
+    assert buf.get(1) == u8(128), "span set -> buffer get failed"
+
+    bw: BinaryWriter = BinaryWriter(buf)
+    bw.seek(4)
+    bw.write_i64_le(-9876543210123)
+    br: BinaryReader = BinaryReader(buf)
+    br.seek(4)
+    val: int = int(br.read_i64_le())
+    assert val == -9876543210123, "BinaryReader i64 failed"
+
+    # 4. Str byte_len vs len (code point vs UTF-8 bytes)
+    s: str = "Ağı"
+    print("STR len=" + str(len(s)) + " byte_len=" + str(nox.strings.byte_len(s)))
+
+    # 5. Mem stats
+    nox.mem.stats()
+    tmp: list[int] = [1, 2, 3, 4]
+    st: nox.mem.MemStats = nox.mem.stats()
+    print("MEM_STATS allocs=" + str(st.allocations) + " bytes=" + str(st.bytes_allocated) + " tmp_len=" + str(len(tmp)))
+    print("P-STORAGE OK")
+
+run_probe()

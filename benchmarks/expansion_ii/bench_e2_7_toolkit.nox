@@ -1,0 +1,185 @@
+# benchmarks/expansion_ii/bench_e2_7_toolkit.nox
+# E2.7 Calibration Benchmark:
+# 1) Rolling Mean & O(n) Monotonic Deque Min (100k rows)
+# 2) EWM Mean (100k rows)
+# 3) Dynamic Resample (100k rows)
+# 4) Partitioned As-Of Join Ex (50k x 25k)
+# 5) Multivariate Correlation Matrix (6 cols x 50k rows, Pearson + Spearman)
+
+import nox.os
+import nox.time
+import atlas
+from atlas import (
+    FrameField, FrameSchema, Series, RelTable, GroupAggSpec,
+    dtype_int64, dtype_float64, dtype_utf8, dtype_datetime,
+    series_ints, series_floats, series_strs, series_datetimes,
+    FixedDuration,
+    rel_resample, rel_join_asof_ex,
+    series_rolling, series_ewm_mean, rel_corr_matrix
+)
+
+def _chk_flt(s: Series) -> int:
+    acc: int = 0
+    n: int = s.len()
+    step: int = 1 if n < 1000 else (n // 1000)
+    i: int = 0
+    while i < n:
+        if s.is_valid(i):
+            acc = (acc * 131 + int(s.get_float(i) * 1000.0)) % 1000000007
+        i = i + step
+    return acc
+
+def _run_rolling(n: int, op: str, win: int) -> None:
+    vals: list[float] = [0.0] * n
+    i: int = 0
+    while i < n:
+        vals[i] = float((i * 37) % 1000) * 0.25
+        i = i + 1
+    s: Series = series_floats("v", vals)
+    mode: str = "roll_" + op + "_w" + str(win)
+    r: int = 0
+    while r < 6:
+        t0: int = nox.time.monotonic_ns()
+        res: Series = series_rolling(s, win, op, 1, False)
+        t1: int = nox.time.monotonic_ns()
+        chk: int = _chk_flt(res)
+        if r >= 1:
+            print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk))
+        r = r + 1
+
+def _run_ewm(n: int) -> None:
+    vals: list[float] = [0.0] * n
+    i: int = 0
+    while i < n:
+        vals[i] = float((i * 19) % 500) + 1.0
+        i = i + 1
+    s: Series = series_floats("v", vals)
+    r: int = 0
+    while r < 6:
+        t0: int = nox.time.monotonic_ns()
+        res: Series = series_ewm_mean(s, 0.25, True, False, 1)
+        t1: int = nox.time.monotonic_ns()
+        chk: int = _chk_flt(res)
+        if r >= 1:
+            print("SAMPLE|ewm_mean|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk))
+        r = r + 1
+
+def _run_resample(n: int) -> None:
+    ts: list[int] = [0] * n
+    vs: list[float] = [0.0] * n
+    i: int = 0
+    while i < n:
+        ts[i] = i * 350
+        vs[i] = float((i * 23) % 200) * 0.5
+        i = i + 1
+    rt: RelTable = RelTable(
+        FrameSchema([FrameField("ts", dtype_datetime("ms", "UTC"), False), FrameField("v", dtype_float64(), False)]),
+        [series_datetimes("ts", ts, "ms", "UTC"), series_floats("v", vs)],
+        n
+    )
+    specs: list[GroupAggSpec] = [GroupAggSpec("mean", "v", "v_mean"), GroupAggSpec("count", "", "cnt")]
+    r: int = 0
+    while r < 6:
+        t0: int = nox.time.monotonic_ns()
+        res: RelTable = rel_resample(rt, "ts", FixedDuration(10000, "ms"), specs, "floor", "zero")
+        t1: int = nox.time.monotonic_ns()
+        chk: int = (res.row_count * 1009 + _chk_flt(res.cols[1])) % 1000000007
+        if r >= 1:
+            print("SAMPLE|resample_10s|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk))
+        r = r + 1
+
+def _run_asof_ex(n: int) -> None:
+    nl: int = n
+    nr: int = n // 2
+    lt: list[int] = [0] * nl
+    lsym: list[str] = [""] * nl
+    lv: list[float] = [0.0] * nl
+    i: int = 0
+    while i < nl:
+        lsym[i] = "SYM" + str(i % 8)
+        lt[i] = (i // 8) * 100 + 50
+        lv[i] = float(i % 100)
+        i = i + 1
+
+    rt_k: list[int] = [0] * nr
+    rsym: list[str] = [""] * nr
+    rpx: list[float] = [0.0] * nr
+    j: int = 0
+    while j < nr:
+        rsym[j] = "SYM" + str(j % 8)
+        rt_k[j] = (j // 8) * 200
+        rpx[j] = float(j % 50) + 10.0
+        j = j + 1
+
+    left: RelTable = RelTable(
+        FrameSchema([FrameField("sym", dtype_utf8(), False), FrameField("ts", dtype_datetime("ms", "UTC"), False), FrameField("qty", dtype_float64(), False)]),
+        [series_strs("sym", lsym), series_datetimes("ts", lt, "ms", "UTC"), series_floats("qty", lv)],
+        nl
+    )
+    right: RelTable = RelTable(
+        FrameSchema([FrameField("sym", dtype_utf8(), False), FrameField("ts", dtype_datetime("ms", "UTC"), False), FrameField("px", dtype_float64(), False)]),
+        [series_strs("sym", rsym), series_datetimes("ts", rt_k, "ms", "UTC"), series_floats("px", rpx)],
+        nr
+    )
+    r: int = 0
+    while r < 6:
+        t0: int = nox.time.monotonic_ns()
+        res: RelTable = rel_join_asof_ex(left, right, "ts", ["sym"], "backward", 500, True, "_r", True)
+        t1: int = nox.time.monotonic_ns()
+        chk: int = (res.row_count * 1009 + _chk_flt(res.cols[res.schema.index_of("px")])) % 1000000007
+        if r >= 1:
+            print("SAMPLE|asof_ex|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk))
+        r = r + 1
+
+def _run_corr_matrix(n: int, method: str) -> None:
+    fields: list[FrameField] = []
+    cols: list[Series] = []
+    k: int = 0
+    while k < 6:
+        vals: list[float] = [0.0] * n
+        i: int = 0
+        while i < n:
+            vals[i] = float(((i * (k + 3)) % 251)) * 0.1 + float(k)
+            i = i + 1
+        nm: str = "c" + str(k)
+        fields.append(FrameField(nm, dtype_float64(), False))
+        cols.append(series_floats(nm, vals))
+        k = k + 1
+    rt: RelTable = RelTable(FrameSchema(fields), cols, n)
+    mode: str = "corr_" + method
+    r: int = 0
+    while r < 6:
+        t0: int = nox.time.monotonic_ns()
+        res: RelTable = rel_corr_matrix(rt, None, method, 64, 100000)
+        t1: int = nox.time.monotonic_ns()
+        chk: int = _chk_flt(res.cols[1]) + _chk_flt(res.cols[2])
+        if r >= 1:
+            print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk))
+        r = r + 1
+
+def _parse_int_arg7(idx: int, def_v: int) -> int:
+    if nox.os.arg_count() > idx:
+        return int(nox.os.arg(idx))
+    return def_v
+
+def run_b7() -> None:
+    mode: str = "roll_mean"
+    if nox.os.arg_count() >= 2:
+        mode = nox.os.arg(1)
+    n: int = _parse_int_arg7(2, 50000)
+    if mode == "roll_mean":
+        _run_rolling(n, "mean", 64)
+    elif mode == "roll_min_deque":
+        _run_rolling(n, "min", 1024)
+    elif mode == "ewm_mean":
+        _run_ewm(n)
+    elif mode == "resample":
+        _run_resample(n)
+    elif mode == "asof_ex":
+        _run_asof_ex(n)
+    elif mode == "corr_pearson":
+        _run_corr_matrix(n, "pearson")
+    elif mode == "corr_spearman":
+        _run_corr_matrix(n, "spearman")
+
+run_b7()

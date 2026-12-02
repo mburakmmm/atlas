@@ -1,0 +1,1239 @@
+# df_spill.nox — Expansion II E2.6 Secure Per-Query Spill Store, Versioned Binary Frame Codec (ATLASSP1),
+# Fault Injection, Validated Orphan Recovery, and Immutable DatasetSnapshot.
+# Pure Nox hosted I/O module (NOT freestanding/wasm); exported via atlas.nox (never atlas_core.nox).
+#
+# Confidentiality & platform limits (explicitly documented):
+# - Private per-query directories use OS default umask via nox.tempfile.mkdtemp (0700/0600 is not
+#   enforced by Nox runtime); opt-in AEAD encryption (xchacha20-poly1305 / chacha20-poly1305 /
+#   aes-256-gcm) with an ephemeral per-query 256-bit key protects spilled payloads on disk.
+# - Plaintext spill is NOT encrypted at rest unless encrypt=True; unencrypted spill is rejected if
+#   caller demands unknown/unavailable encryption (fail closed with UnsupportedFeatureError).
+# - remove_dir / unlink is OS best-effort removal, not hardware secure-erase.
+
+__all__: list[str] = [
+    "SpillConfig", "SpillMetrics", "SpillStore", "SpillRunWriter", "SpillRunReader",
+    "encode_batch_frame", "decode_batch_frame",
+    "sweep_orphan_spill_dirs",
+    "DatasetFileEntry", "DatasetSnapshot", "create_dataset_snapshot"
+]
+
+import nox.fs
+from nox.fs import FileReader, FileWriter, FsError
+import nox.path
+from nox.path import PathError
+import nox.tempfile
+import nox.time
+import nox.bytes
+import nox.strings
+import nox.crypto
+from nox.crypto import CryptoError
+import nox.json
+from nox.json import JsonValue, JsonError
+import nox.wasm
+import nox.decimal
+from nox.decimal import Decimal, parse as dec_parse
+import errors
+from errors import (
+    PlanError, ExecutionError, CancelledQueryError, BudgetExceededError,
+    FormatError, ResourceLimitError, UnsupportedFeatureError, DTypeError, ShapeError
+)
+import df_types
+from df_types import (
+    DType, NullBitmap, FrameField, FrameSchema,
+    checked_add_nonneg, checked_mul_nonneg,
+    dtype_null, dtype_bool, dtype_int8, dtype_int16, dtype_int32, dtype_int64,
+    dtype_uint8, dtype_uint16, dtype_uint32, dtype_uint64, dtype_float64,
+    dtype_utf8, dtype_binary, dtype_date, dtype_datetime, dtype_duration, dtype_decimal, dtype_categorical
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, UInt64ColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, BinaryColumnBuilder, DecimalColumnBuilder, CategoricalColumnBuilder
+)
+import df_series
+from df_series import Series, series_from_chunked, series_all_null
+import df_exec
+from df_exec import QueryContext, RecordBatch, BatchPullResult
+
+# Magic "ATLASSP1" bytes: [65, 84, 76, 65, 83, 83, 80, 49]
+_MAGIC_STR: str = "ATLASSP1"
+_FRAME_VER: int = 1
+_HEADER_BYTES: int = 100   # 8 magic + 4 ver + 4 flags + 8 rows + 4 cols + 8 payload_len + 64 sha256_hex
+_OWNER_FILE: str = ".atlas_spill_owner.json"
+_OWNER_MAGIC: str = "atlas.spill.owner.v1"
+
+# --- 1. Config & Metrics ---
+
+class SpillConfig:
+    spill_root: str
+    max_spill_bytes: int
+    max_spill_files: int
+    max_partitions: int
+    max_open_fds: int
+    encrypt: bool
+    encrypt_algorithm: str
+    max_segment_bytes: int
+    max_segment_rows: int
+    max_segment_cols: int
+    inject_fail_mode: str   # "" | "disk_full" | "permission" | "partial_write" | "corrupt_checksum"
+
+    def __init__(
+        self: SpillConfig,
+        spill_root: str,
+        max_spill_bytes: int = 268435456,
+        max_spill_files: int = 256,
+        max_partitions: int = 128,
+        max_open_fds: int = 16,
+        encrypt: bool = False,
+        encrypt_algorithm: str = "xchacha20-poly1305",
+        max_segment_bytes: int = 67108864,
+        max_segment_rows: int = 10000000,
+        max_segment_cols: int = 4096,
+        inject_fail_mode: str = ""
+    ) -> None:
+        if spill_root == "":
+            raise PlanError("SpillConfig.spill_root cannot be empty")
+        if max_spill_bytes <= 0 or max_spill_files <= 0 or max_partitions <= 0:
+            raise PlanError("SpillConfig quotas (bytes, files, partitions) must be positive")
+        if max_open_fds < 2:
+            raise PlanError("SpillConfig.max_open_fds must be >= 2 for multi-way merge")
+        if max_segment_bytes <= 0 or max_segment_rows <= 0 or max_segment_cols <= 0:
+            raise PlanError("SpillConfig segment limits must be positive")
+        if encrypt:
+            if (
+                encrypt_algorithm != "xchacha20-poly1305"
+                and encrypt_algorithm != "chacha20-poly1305"
+                and encrypt_algorithm != "aes-256-gcm"
+            ):
+                raise UnsupportedFeatureError("unsupported spill encryption algorithm: '" + encrypt_algorithm + "'")
+        if (
+            inject_fail_mode != ""
+            and inject_fail_mode != "disk_full"
+            and inject_fail_mode != "permission"
+            and inject_fail_mode != "partial_write"
+            and inject_fail_mode != "corrupt_checksum"
+        ):
+            raise PlanError("invalid SpillConfig.inject_fail_mode: '" + inject_fail_mode + "'")
+
+        self.spill_root = spill_root
+        self.max_spill_bytes = max_spill_bytes
+        self.max_spill_files = max_spill_files
+        self.max_partitions = max_partitions
+        self.max_open_fds = max_open_fds
+        self.encrypt = encrypt
+        self.encrypt_algorithm = encrypt_algorithm
+        self.max_segment_bytes = max_segment_bytes
+        self.max_segment_rows = max_segment_rows
+        self.max_segment_cols = max_segment_cols
+        self.inject_fail_mode = inject_fail_mode
+
+class SpillMetrics:
+    live_bytes: int
+    bytes_written: int
+    bytes_read: int
+    files_created: int
+    files_removed: int
+    live_files: int
+    open_fds: int
+    peak_open_fds: int
+    frames_written: int
+    frames_read: int
+
+    def __init__(self: SpillMetrics) -> None:
+        self.live_bytes = 0
+        self.bytes_written = 0
+        self.bytes_read = 0
+        self.files_created = 0
+        self.files_removed = 0
+        self.live_files = 0
+        self.open_fds = 0
+        self.peak_open_fds = 0
+        self.frames_written = 0
+        self.frames_read = 0
+
+# --- 2. Binary Primitive Helpers (Little-Endian, Bounds-Checked) ---
+
+def _push_u32_le(out: list[int], v: int) -> None:
+    out.append(v & 255)
+    out.append((v >> 8) & 255)
+    out.append((v >> 16) & 255)
+    out.append((v >> 24) & 255)
+
+def _push_i64_le(out: list[int], v: int) -> None:
+    out.append(v & 255)
+    out.append((v >> 8) & 255)
+    out.append((v >> 16) & 255)
+    out.append((v >> 24) & 255)
+    out.append((v >> 32) & 255)
+    out.append((v >> 40) & 255)
+    out.append((v >> 48) & 255)
+    out.append((v >> 56) & 255)
+
+def _push_u64_le(out: list[int], uv: u64) -> None:
+    out.append(int(uv & u64(255)))
+    out.append(int((uv >> 8) & u64(255)))
+    out.append(int((uv >> 16) & u64(255)))
+    out.append(int((uv >> 24) & u64(255)))
+    out.append(int((uv >> 32) & u64(255)))
+    out.append(int((uv >> 40) & u64(255)))
+    out.append(int((uv >> 48) & u64(255)))
+    out.append(int((uv >> 56) & u64(255)))
+
+def _push_str_bytes(out: list[int], s: str) -> None:
+    bs: list[int] = nox.bytes.list_from_str(s)
+    i: int = 0
+    while i < len(bs):
+        out.append(bs[i])
+        i = i + 1
+
+def _read_u32_le(buf: list[int], pos: int, limit: int) -> int:
+    if pos < 0 or pos + 4 > limit:
+        raise FormatError("truncated u32 in spill frame")
+    return buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16) | (buf[pos + 3] << 24)
+
+def _read_i64_le(buf: list[int], pos: int, limit: int) -> int:
+    if pos < 0 or pos + 8 > limit:
+        raise FormatError("truncated i64 in spill frame")
+    low56: int = (
+        buf[pos]
+        | (buf[pos + 1] << 8)
+        | (buf[pos + 2] << 16)
+        | (buf[pos + 3] << 24)
+        | (buf[pos + 4] << 32)
+        | (buf[pos + 5] << 40)
+        | (buf[pos + 6] << 48)
+    )
+    b7: int = buf[pos + 7]
+    if b7 >= 128:
+        return low56 + ((b7 - 256) << 56)
+    return low56 | (b7 << 56)
+
+def _read_u64_le(buf: list[int], pos: int, limit: int) -> u64:
+    if pos < 0 or pos + 8 > limit:
+        raise FormatError("truncated u64 in spill frame")
+    return (
+        u64(buf[pos])
+        | (u64(buf[pos + 1]) << 8)
+        | (u64(buf[pos + 2]) << 16)
+        | (u64(buf[pos + 3]) << 24)
+        | (u64(buf[pos + 4]) << 32)
+        | (u64(buf[pos + 5]) << 40)
+        | (u64(buf[pos + 6]) << 48)
+        | (u64(buf[pos + 7]) << 56)
+    )
+
+def _dtype_from_code_meta(id_code: int, prec: int, scale: int, tu: str, tz: str) -> DType:
+    if id_code == 0:
+        return dtype_null()
+    if id_code == 1:
+        return dtype_bool()
+    if id_code == 2:
+        return dtype_int8()
+    if id_code == 3:
+        return dtype_int16()
+    if id_code == 4:
+        return dtype_int32()
+    if id_code == 5:
+        return dtype_int64()
+    if id_code == 6:
+        return dtype_uint8()
+    if id_code == 7:
+        return dtype_uint16()
+    if id_code == 8:
+        return dtype_uint32()
+    if id_code == 9:
+        return dtype_uint64()
+    if id_code == 11:
+        return dtype_float64()
+    if id_code == 12:
+        return dtype_utf8()
+    if id_code == 13:
+        return dtype_binary()
+    if id_code == 14:
+        return dtype_date()
+    if id_code == 15:
+        return dtype_datetime(tu, tz)
+    if id_code == 16:
+        return dtype_decimal(prec, scale)
+    if id_code == 17:
+        return dtype_categorical()
+    if id_code == 18:
+        return dtype_duration(tu)
+    raise FormatError("unknown spill dtype id_code: " + str(id_code))
+
+# --- 3. Versioned Bounded Frame Codec (ATLASSP1 v1) ---
+
+def _encode_raw_payload(batch: RecordBatch) -> list[int]:
+    out: list[int] = []
+    ncols: int = batch.schema.width()
+    nrows: int = batch.row_count
+    ci: int = 0
+    while ci < ncols:
+        fld: FrameField = batch.schema.field_at(ci)
+        s: Series = batch.cols[ci]
+        dt: DType = fld.dtype()
+        name_bs: list[int] = nox.bytes.list_from_str(fld.name())
+        if len(name_bs) > 65535:
+            raise FormatError("spill column name too long")
+        _push_u32_le(out, len(name_bs))
+        ni: int = 0
+        while ni < len(name_bs):
+            out.append(name_bs[ni])
+            ni = ni + 1
+        out.append(dt.id_code() & 255)
+        out.append(1 if fld.nullable() else 0)
+        _push_u32_le(out, dt.precision())
+        _push_u32_le(out, dt.scale())
+        tu_bs: list[int] = nox.bytes.list_from_str(dt.time_unit())
+        _push_u32_le(out, len(tu_bs))
+        ti: int = 0
+        while ti < len(tu_bs):
+            out.append(tu_bs[ti])
+            ti = ti + 1
+        tz_bs: list[int] = nox.bytes.list_from_str(dt.timezone())
+        _push_u32_le(out, len(tz_bs))
+        tzi: int = 0
+        while tzi < len(tz_bs):
+            out.append(tz_bs[tzi])
+            tzi = tzi + 1
+
+        # Packed validity bitmap bytes ((nrows + 7) // 8)
+        n_vbytes: int = (nrows + 7) // 8
+        cur_byte: int = 0
+        r_v: int = 0
+        while r_v < nrows:
+            if s.is_valid(r_v):
+                cur_byte = cur_byte | (1 << (r_v % 8))
+            if (r_v % 8) == 7:
+                out.append(cur_byte)
+                cur_byte = 0
+            r_v = r_v + 1
+        if (nrows % 8) != 0:
+            out.append(cur_byte)
+
+        # Typed column values
+        pk: str = dt.physical_kind()
+        if pk == "null":
+            pass
+        elif pk == "int64":
+            r: int = 0
+            while r < nrows:
+                _push_i64_le(out, s.get_int(r) if s.is_valid(r) else 0)
+                r = r + 1
+        elif pk == "u64":
+            r2: int = 0
+            while r2 < nrows:
+                _push_u64_le(out, s.get_u64(r2) if s.is_valid(r2) else u64(0))
+                r2 = r2 + 1
+        elif pk == "float64":
+            r3: int = 0
+            while r3 < nrows:
+                bits: int = nox.wasm.f64_bits(s.get_float(r3)) if s.is_valid(r3) else 0
+                _push_i64_le(out, bits)
+                r3 = r3 + 1
+        elif pk == "bitpack":
+            b_cur: int = 0
+            r4: int = 0
+            while r4 < nrows:
+                if s.is_valid(r4) and s.get_bool(r4):
+                    b_cur = b_cur | (1 << (r4 % 8))
+                if (r4 % 8) == 7:
+                    out.append(b_cur)
+                    b_cur = 0
+                r4 = r4 + 1
+            if (nrows % 8) != 0:
+                out.append(b_cur)
+        elif pk == "utf8_offsets" or pk == "categorical":
+            r5: int = 0
+            while r5 < nrows:
+                if s.is_valid(r5):
+                    s_bs: list[int] = nox.bytes.list_from_str(s.get_str(r5))
+                    _push_u32_le(out, len(s_bs))
+                    si: int = 0
+                    while si < len(s_bs):
+                        out.append(s_bs[si])
+                        si = si + 1
+                else:
+                    _push_u32_le(out, 0)
+                r5 = r5 + 1
+        elif pk == "binary_offsets":
+            r6: int = 0
+            while r6 < nrows:
+                if s.is_valid(r6):
+                    raw_b: list[u8] = s.get_bytes(r6)
+                    _push_u32_le(out, len(raw_b))
+                    bi: int = 0
+                    while bi < len(raw_b):
+                        out.append(int(raw_b[bi]))
+                        bi = bi + 1
+                else:
+                    _push_u32_le(out, 0)
+                r6 = r6 + 1
+        elif pk == "decimal":
+            r7: int = 0
+            while r7 < nrows:
+                if s.is_valid(r7):
+                    d_bs: list[int] = nox.bytes.list_from_str(str(s.get_decimal(r7)))
+                    _push_u32_le(out, len(d_bs))
+                    di: int = 0
+                    while di < len(d_bs):
+                        out.append(d_bs[di])
+                        di = di + 1
+                else:
+                    _push_u32_le(out, 0)
+                r7 = r7 + 1
+        else:
+            raise UnsupportedFeatureError("spill unsupported column physical kind: " + pk)
+        ci = ci + 1
+    return out
+
+def encode_batch_frame(
+    batch: RecordBatch,
+    cfg: SpillConfig,
+    encrypt_key_hex: str = "",
+    aad_str: str = ""
+) -> str:
+    """Encodes RecordBatch into versioned, bounded, SHA-256 checksummed (and optionally AEAD-sealed) ATLASSP1 frame."""
+    if batch.row_count > cfg.max_segment_rows:
+        raise ResourceLimitError("spill batch rows exceed max_segment_rows")
+    if batch.schema.width() > cfg.max_segment_cols:
+        raise ResourceLimitError("spill batch columns exceed max_segment_cols")
+
+    raw_payload: list[int] = _encode_raw_payload(batch)
+    payload_bytes: list[int] = raw_payload
+    flags: int = 0
+
+    if cfg.encrypt:
+        if encrypt_key_hex == "":
+            raise ExecutionError("spill encryption requested without per-query key")
+        flags = 1
+        alg: str = cfg.encrypt_algorithm
+        nonce_len_bytes: int = 24 if alg == "xchacha20-poly1305" else 12
+        nonce_hex: str = nox.crypto.secure_random_hex(nonce_len_bytes)
+        plain_str: str = nox.bytes.str_from_list(raw_payload)
+        sealed_hex: str = nox.crypto.aead_seal(encrypt_key_hex, nonce_hex, plain_str, aad_str, alg)
+        payload_bytes = []
+        n_bs: list[int] = nox.bytes.list_from_str(nonce_hex)
+        _push_u32_le(payload_bytes, len(n_bs))
+        _push_str_bytes(payload_bytes, nonce_hex)
+        s_bs: list[int] = nox.bytes.list_from_str(sealed_hex)
+        _push_u32_le(payload_bytes, len(s_bs))
+        _push_str_bytes(payload_bytes, sealed_hex)
+
+    if len(payload_bytes) > cfg.max_segment_bytes:
+        raise ResourceLimitError(
+            "encoded spill segment size " + str(len(payload_bytes)) +
+            " exceeds max_segment_bytes=" + str(cfg.max_segment_bytes)
+        )
+
+    pre_hdr: list[int] = []
+    _push_str_bytes(pre_hdr, _MAGIC_STR)
+    _push_u32_le(pre_hdr, _FRAME_VER)
+    _push_u32_le(pre_hdr, flags)
+    _push_i64_le(pre_hdr, batch.row_count)
+    _push_u32_le(pre_hdr, batch.schema.width())
+    _push_i64_le(pre_hdr, len(payload_bytes))
+
+    if cfg.inject_fail_mode == "corrupt_checksum":
+        digest: str = "0000000000000000000000000000000000000000000000000000000000000000"
+    else:
+        hash_in: list[int] = pre_hdr[0:len(pre_hdr)]
+        pi: int = 0
+        while pi < len(payload_bytes):
+            hash_in.append(payload_bytes[pi])
+            pi = pi + 1
+        digest = nox.crypto.sha256(nox.bytes.str_from_list(hash_in))
+
+    frame: list[int] = pre_hdr
+    _push_str_bytes(frame, digest)
+    pj: int = 0
+    while pj < len(payload_bytes):
+        frame.append(payload_bytes[pj])
+        pj = pj + 1
+    return nox.bytes.str_from_list(frame)
+
+def _decode_raw_payload(buf: list[int], nrows: int, ncols: int) -> RecordBatch:
+    limit: int = len(buf)
+    pos: int = 0
+    fields: list[FrameField] = []
+    cols: list[Series] = []
+    ci: int = 0
+    while ci < ncols:
+        # Validate column header & metadata before allocating any row buffer
+        nlen: int = _read_u32_le(buf, pos, limit)
+        pos = pos + 4
+        if nlen <= 0 or nlen > 65535 or pos + nlen + 10 > limit:
+            raise FormatError("corrupt spill column name metadata")
+        col_name: str = nox.bytes.str_from_list(buf[pos:pos + nlen])
+        pos = pos + nlen
+
+        dt_code: int = buf[pos]
+        nullable_flag: bool = (buf[pos + 1] != 0)
+        pos = pos + 2
+        prec: int = _read_u32_le(buf, pos, limit)
+        scale: int = _read_u32_le(buf, pos + 4, limit)
+        pos = pos + 8
+
+        tu_len: int = _read_u32_le(buf, pos, limit)
+        pos = pos + 4
+        if tu_len < 0 or tu_len > 64 or pos + tu_len + 4 > limit:
+            raise FormatError("corrupt spill time_unit metadata")
+        tu: str = nox.bytes.str_from_list(buf[pos:pos + tu_len]) if tu_len > 0 else ""
+        pos = pos + tu_len
+
+        tz_len: int = _read_u32_le(buf, pos, limit)
+        pos = pos + 4
+        if tz_len < 0 or tz_len > 256 or pos + tz_len > limit:
+            raise FormatError("corrupt spill timezone metadata")
+        tz: str = nox.bytes.str_from_list(buf[pos:pos + tz_len]) if tz_len > 0 else ""
+        pos = pos + tz_len
+
+        dt: DType = _dtype_from_code_meta(dt_code, prec, scale, tu, tz)
+        fields.append(FrameField(col_name, dt, nullable_flag))
+
+        n_vbytes: int = (nrows + 7) // 8
+        if pos + n_vbytes > limit:
+            raise FormatError("truncated spill validity bitmap")
+        vbytes_start: int = pos
+        pos = pos + n_vbytes
+
+        pk: str = dt.physical_kind()
+        if pk == "null":
+            cols.append(series_all_null(col_name, dt, nrows))
+        elif pk == "int64":
+            need_b: int = checked_mul_nonneg(nrows, 8, "decode_spill_int64")
+            if pos + need_b > limit:
+                raise FormatError("truncated spill int64 payload")
+            ib: IntColumnBuilder = IntColumnBuilder(dt, nrows)
+            r: int = 0
+            while r < nrows:
+                valid: bool = ((buf[vbytes_start + (r // 8)] >> (r % 8)) & 1) == 1
+                v_i: int = _read_i64_le(buf, pos, limit)
+                pos = pos + 8
+                if valid:
+                    ib.append_int(v_i)
+                else:
+                    ib.append_null()
+                r = r + 1
+            cols.append(series_from_chunked(col_name, ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows())))
+        elif pk == "u64":
+            need_u: int = checked_mul_nonneg(nrows, 8, "decode_spill_u64")
+            if pos + need_u > limit:
+                raise FormatError("truncated spill u64 payload")
+            ub64: UInt64ColumnBuilder = UInt64ColumnBuilder(nrows)
+            r2: int = 0
+            while r2 < nrows:
+                valid2: bool = ((buf[vbytes_start + (r2 // 8)] >> (r2 % 8)) & 1) == 1
+                v_u: u64 = _read_u64_le(buf, pos, limit)
+                pos = pos + 8
+                if valid2:
+                    ub64.append_u64(v_u)
+                else:
+                    ub64.append_null()
+                r2 = r2 + 1
+            cols.append(series_from_chunked(col_name, ChunkedArray(dt, [ub64.finish()]).rechunk(default_chunk_rows())))
+        elif pk == "float64":
+            need_f: int = checked_mul_nonneg(nrows, 8, "decode_spill_f64")
+            if pos + need_f > limit:
+                raise FormatError("truncated spill float64 payload")
+            fb: FloatColumnBuilder = FloatColumnBuilder(nrows)
+            r3: int = 0
+            while r3 < nrows:
+                valid3: bool = ((buf[vbytes_start + (r3 // 8)] >> (r3 % 8)) & 1) == 1
+                bits_f: int = _read_i64_le(buf, pos, limit)
+                pos = pos + 8
+                if valid3:
+                    fb.append_float(nox.wasm.f64_from_bits(bits_f))
+                else:
+                    fb.append_null()
+                r3 = r3 + 1
+            cols.append(series_from_chunked(col_name, ChunkedArray(dt, [fb.finish()]).rechunk(default_chunk_rows())))
+        elif pk == "bitpack":
+            need_b2: int = (nrows + 7) // 8
+            if pos + need_b2 > limit:
+                raise FormatError("truncated spill bool payload")
+            bb: BoolColumnBuilder = BoolColumnBuilder(nrows)
+            r4: int = 0
+            while r4 < nrows:
+                valid4: bool = ((buf[vbytes_start + (r4 // 8)] >> (r4 % 8)) & 1) == 1
+                val4: bool = ((buf[pos + (r4 // 8)] >> (r4 % 8)) & 1) == 1
+                if valid4:
+                    bb.append_bool(val4)
+                else:
+                    bb.append_null()
+                r4 = r4 + 1
+            pos = pos + need_b2
+            cols.append(series_from_chunked(col_name, ChunkedArray(dt, [bb.finish()]).rechunk(default_chunk_rows())))
+        elif pk == "utf8_offsets":
+            ub: Utf8ColumnBuilder = Utf8ColumnBuilder(nrows, False)
+            r5: int = 0
+            while r5 < nrows:
+                slen: int = _read_u32_le(buf, pos, limit)
+                pos = pos + 4
+                if slen < 0 or pos + slen > limit:
+                    raise FormatError("truncated spill utf8 element")
+                valid5: bool = ((buf[vbytes_start + (r5 // 8)] >> (r5 % 8)) & 1) == 1
+                s_val: str = nox.bytes.str_from_list(buf[pos:pos + slen]) if slen > 0 else ""
+                pos = pos + slen
+                if valid5:
+                    ub.append_str(s_val)
+                else:
+                    ub.append_null()
+                r5 = r5 + 1
+            cols.append(series_from_chunked(col_name, ChunkedArray(dt, [ub.finish()]).rechunk(default_chunk_rows())))
+        elif pk == "categorical":
+            cb: CategoricalColumnBuilder = CategoricalColumnBuilder()
+            r5c: int = 0
+            while r5c < nrows:
+                slen_c: int = _read_u32_le(buf, pos, limit)
+                pos = pos + 4
+                if slen_c < 0 or pos + slen_c > limit:
+                    raise FormatError("truncated spill categorical element")
+                valid_c: bool = ((buf[vbytes_start + (r5c // 8)] >> (r5c % 8)) & 1) == 1
+                s_val_c: str = nox.bytes.str_from_list(buf[pos:pos + slen_c]) if slen_c > 0 else ""
+                pos = pos + slen_c
+                if valid_c:
+                    cb.append_str(s_val_c)
+                else:
+                    cb.append_null()
+                r5c = r5c + 1
+            cols.append(series_from_chunked(col_name, ChunkedArray(dt, [cb.finish()]).rechunk(default_chunk_rows())))
+        elif pk == "binary_offsets":
+            bnb: BinaryColumnBuilder = BinaryColumnBuilder(nrows)
+            r6: int = 0
+            while r6 < nrows:
+                blen: int = _read_u32_le(buf, pos, limit)
+                pos = pos + 4
+                if blen < 0 or pos + blen > limit:
+                    raise FormatError("truncated spill binary element")
+                valid6: bool = ((buf[vbytes_start + (r6 // 8)] >> (r6 % 8)) & 1) == 1
+                raw_b: list[u8] = []
+                bi: int = 0
+                while bi < blen:
+                    raw_b.append(u8(buf[pos + bi]))
+                    bi = bi + 1
+                pos = pos + blen
+                if valid6:
+                    bnb.append_bytes(raw_b)
+                else:
+                    bnb.append_null()
+                r6 = r6 + 1
+            cols.append(series_from_chunked(col_name, ChunkedArray(dt, [bnb.finish()]).rechunk(default_chunk_rows())))
+        elif pk == "decimal":
+            db: DecimalColumnBuilder = DecimalColumnBuilder(dt, nrows)
+            r7: int = 0
+            while r7 < nrows:
+                dlen: int = _read_u32_le(buf, pos, limit)
+                pos = pos + 4
+                if dlen < 0 or pos + dlen > limit:
+                    raise FormatError("truncated spill decimal element")
+                valid7: bool = ((buf[vbytes_start + (r7 // 8)] >> (r7 % 8)) & 1) == 1
+                d_str: str = nox.bytes.str_from_list(buf[pos:pos + dlen]) if dlen > 0 else ""
+                pos = pos + dlen
+                if valid7:
+                    db.append_decimal(dec_parse(d_str))
+                else:
+                    db.append_null()
+                r7 = r7 + 1
+            cols.append(series_from_chunked(col_name, ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows())))
+        else:
+            raise FormatError("unsupported spill physical column kind: " + pk)
+        ci = ci + 1
+
+    if pos != limit:
+        raise FormatError("trailing garbage bytes at end of spill payload")
+    return RecordBatch(FrameSchema(fields), cols, nrows)
+
+def decode_batch_frame(
+    frame_str: str,
+    cfg: SpillConfig,
+    encrypt_key_hex: str = "",
+    aad_str: str = ""
+) -> RecordBatch:
+    """Validates header bounds, SHA-256 digest, and optional AEAD tag BEFORE allocating column buffers."""
+    raw: list[int] = nox.bytes.list_from_str(frame_str)
+    tot: int = len(raw)
+    if tot < _HEADER_BYTES:
+        raise FormatError("spill frame shorter than ATLASSP1 header (" + str(tot) + " < " + str(_HEADER_BYTES) + ")")
+
+    magic: str = nox.bytes.str_from_list(raw[0:8])
+    if magic != _MAGIC_STR:
+        raise FormatError("invalid spill frame magic: '" + magic + "'")
+
+    ver: int = _read_u32_le(raw, 8, tot)
+    if ver != _FRAME_VER:
+        raise FormatError("unsupported spill frame version: " + str(ver))
+
+    flags: int = _read_u32_le(raw, 12, tot)
+    if flags != 0 and flags != 1:
+        raise FormatError("unsupported spill frame flags: " + str(flags))
+
+    nrows: int = _read_i64_le(raw, 16, tot)
+    ncols: int = _read_u32_le(raw, 24, tot)
+    payload_len: int = _read_i64_le(raw, 28, tot)
+
+    if nrows < 0 or nrows > cfg.max_segment_rows:
+        raise FormatError("spill frame row_count out of bounds: " + str(nrows))
+    if ncols < 0 or ncols > cfg.max_segment_cols:
+        raise FormatError("spill frame col_count out of bounds: " + str(ncols))
+    if payload_len < 0 or payload_len > cfg.max_segment_bytes:
+        raise FormatError("spill frame payload_len out of bounds: " + str(payload_len))
+    if tot != _HEADER_BYTES + payload_len:
+        raise FormatError(
+            "spill frame length mismatch: actual=" + str(tot) +
+            " expected=" + str(_HEADER_BYTES + payload_len)
+        )
+
+    digest_expected: str = nox.bytes.str_from_list(raw[36:100])
+    hash_in: list[int] = raw[0:36]
+    pi: int = _HEADER_BYTES
+    while pi < tot:
+        hash_in.append(raw[pi])
+        pi = pi + 1
+    digest_actual: str = nox.crypto.sha256(nox.bytes.str_from_list(hash_in))
+    if digest_actual != digest_expected:
+        raise FormatError("spill frame SHA-256 checksum mismatch")
+
+    payload: list[int] = raw[_HEADER_BYTES:tot]
+    if (flags & 1) == 1:
+        if encrypt_key_hex == "":
+            raise FormatError("encrypted spill frame missing key")
+        plim: int = len(payload)
+        nlen: int = _read_u32_le(payload, 0, plim)
+        if nlen <= 0 or 4 + nlen + 4 > plim:
+            raise FormatError("corrupt encrypted spill nonce header")
+        nonce_hex: str = nox.bytes.str_from_list(payload[4:4 + nlen])
+        slen: int = _read_u32_le(payload, 4 + nlen, plim)
+        if slen <= 0 or 4 + nlen + 4 + slen != plim:
+            raise FormatError("corrupt encrypted spill ciphertext length")
+        sealed_hex: str = nox.bytes.str_from_list(payload[8 + nlen:plim])
+        plain_str: str = ""
+        try:
+            plain_str = nox.crypto.aead_open(encrypt_key_hex, nonce_hex, sealed_hex, aad_str, cfg.encrypt_algorithm)
+        except CryptoError as ce:
+            raise FormatError("spill AEAD authentication failed: " + str(ce))
+        payload = nox.bytes.list_from_str(plain_str)
+
+    return _decode_raw_payload(payload, nrows, ncols)
+
+# --- 4. Secure Per-Query SpillStore, SpillRunWriter, SpillRunReader ---
+
+def _validate_segment_id(seg_id: str) -> None:
+    if seg_id == "":
+        raise PlanError("spill segment ID cannot be empty")
+    raw_b: list[int] = nox.bytes.list_from_str(seg_id)
+    i: int = 0
+    n: int = len(raw_b)
+    while i < n:
+        b: int = raw_b[i]
+        if b == 47 or b == 92 or b == 0:
+            raise PlanError("invalid character in spill segment ID: '" + seg_id + "'")
+        i = i + 1
+    if seg_id == "." or seg_id == ".." or nox.strings.contains(seg_id, ".."):
+        raise PlanError("path traversal segment rejected in spill ID: '" + seg_id + "'")
+
+def _write_owner_marker(query_dir: str, query_id: int, created_ms: int, active: bool) -> None:
+    act_s: str = "true" if active else "false"
+    body: str = (
+        "{\"magic\":\"" + _OWNER_MAGIC + "\",\"query_id\":" + str(query_id) +
+        ",\"created_ms\":" + str(created_ms) + ",\"active\":" + act_s + "}"
+    )
+    owner_p: str = nox.path.join(query_dir, _OWNER_FILE)
+    nox.fs.write_string_atomic(owner_p, body)
+
+class SpillStore:
+    config: SpillConfig
+    query_id: int
+    metrics: SpillMetrics
+    query_dir: str
+    _canonical_root: str
+    _ephemeral_key_hex: str
+    _seq: int
+    _closed: bool
+    _owned_files: dict[str, bool]
+
+    def __init__(self: SpillStore, config: SpillConfig, query_id: int = 1) -> None:
+        if query_id <= 0:
+            raise PlanError("SpillStore.query_id must be positive")
+        if config.inject_fail_mode == "permission":
+            raise ExecutionError("spill directory creation permission denied (injected)")
+        can_root: str = ""
+        try:
+            can_root = nox.path.canonicalize(config.spill_root)
+        except PathError as pe:
+            raise ExecutionError("spill_root does not exist or cannot be canonicalized: '" + config.spill_root + "': " + str(pe))
+        if not nox.fs.is_dir(can_root):
+            raise ExecutionError("spill_root is not a directory: '" + can_root + "'")
+
+        qdir: str = nox.tempfile.mkdtemp("atlas_spill_q" + str(query_id) + "_", "", can_root)
+        self.config = config
+        self.query_id = query_id
+        self.metrics = SpillMetrics()
+        self._canonical_root = can_root
+        self.query_dir = qdir
+        self._ephemeral_key_hex = nox.crypto.secure_random_hex(32) if config.encrypt else ""
+        self._seq = 0
+        self._closed = False
+        self._owned_files = {}
+        try:
+            _write_owner_marker(qdir, query_id, nox.time.now_ms(), True)
+        except FsError as fe:
+            if nox.fs.is_dir(qdir):
+                nox.fs.remove_dir_all(qdir)
+            raise ExecutionError("failed to initialize spill owner marker: " + str(fe))
+
+    def is_closed(self: SpillStore) -> bool:
+        return self._closed
+
+    def new_segment_id(self: SpillStore, prefix: str = "seg") -> str:
+        _validate_segment_id(prefix)
+        self._seq = self._seq + 1
+        return prefix + "_" + str(self.query_id) + "_" + str(self._seq)
+
+    def segment_path(self: SpillStore, seg_id: str, ext: str = ".sp") -> str:
+        _validate_segment_id(seg_id)
+        try:
+            return nox.path.safe_join(self.query_dir, seg_id + ext)
+        except PathError as pe:
+            raise ExecutionError("unsafe spill path rejected: " + str(pe))
+
+    def _check_inject_write(self: SpillStore, stage: str) -> None:
+        m: str = self.config.inject_fail_mode
+        if m == "disk_full":
+            raise ExecutionError("no space left on spill device (injected) at " + stage)
+        if m == "permission":
+            raise ExecutionError("spill write permission denied (injected) at " + stage)
+
+    def reserve_disk_bytes(self: SpillStore, nbytes: int, is_new_file: bool = False) -> None:
+        if self._closed:
+            raise ExecutionError("SpillStore already closed")
+        self._check_inject_write("reserve_disk_bytes")
+        next_b: int = checked_add_nonneg(self.metrics.live_bytes, nbytes, "SpillStore.live_bytes")
+        if next_b > self.config.max_spill_bytes:
+            raise ResourceLimitError(
+                "spill byte quota exceeded: needed=" + str(next_b) +
+                " max_spill_bytes=" + str(self.config.max_spill_bytes)
+            )
+        if is_new_file:
+            next_f: int = self.metrics.live_files + 1
+            if next_f > self.config.max_spill_files:
+                raise ResourceLimitError(
+                    "spill file quota exceeded: needed=" + str(next_f) +
+                    " max_spill_files=" + str(self.config.max_spill_files)
+                )
+            self.metrics.live_files = next_f
+            self.metrics.files_created = self.metrics.files_created + 1
+        self.metrics.live_bytes = next_b
+        self.metrics.bytes_written = checked_add_nonneg(self.metrics.bytes_written, nbytes, "SpillStore.bytes_written")
+
+    def acquire_fd(self: SpillStore) -> None:
+        if self._closed:
+            raise ExecutionError("SpillStore already closed")
+        if self.config.inject_fail_mode == "permission":
+            raise ExecutionError("spill open permission denied (injected)")
+        if self.metrics.open_fds + 1 > self.config.max_open_fds:
+            raise ResourceLimitError(
+                "spill open file descriptor cap exceeded (" + str(self.metrics.open_fds + 1) +
+                " > max_open_fds=" + str(self.config.max_open_fds) + ")"
+            )
+        self.metrics.open_fds = self.metrics.open_fds + 1
+        if self.metrics.open_fds > self.metrics.peak_open_fds:
+            self.metrics.peak_open_fds = self.metrics.open_fds
+
+    def release_fd(self: SpillStore) -> None:
+        if self.metrics.open_fds > 0:
+            self.metrics.open_fds = self.metrics.open_fds - 1
+
+    def remove_segment(self: SpillStore, seg_id: str) -> None:
+        p: str = self.segment_path(seg_id, ".sp")
+        if p in self._owned_files or nox.fs.exists(p):
+            sz: int = 0
+            if nox.fs.is_file(p):
+                sz = nox.fs.metadata(p).size
+                nox.fs.remove_file(p)
+            if p in self._owned_files:
+                self._owned_files[p] = False
+            if self.metrics.live_files > 0:
+                self.metrics.live_files = self.metrics.live_files - 1
+            if sz >= self.metrics.live_bytes:
+                self.metrics.live_bytes = 0
+            else:
+                self.metrics.live_bytes = self.metrics.live_bytes - sz
+            self.metrics.files_removed = self.metrics.files_removed + 1
+
+    def open_writer(self: SpillStore, seg_id: str) -> SpillRunWriter:
+        return SpillRunWriter(self, seg_id)
+
+    def open_reader(self: SpillStore, seg_id: str) -> SpillRunReader:
+        return SpillRunReader(self, seg_id)
+
+    def cleanup(self: SpillStore) -> None:
+        """Idempotently removes ONLY files created inside private query_dir and query_dir itself; never removes spill_root."""
+        if self._closed:
+            return
+        self._closed = True
+        if nox.fs.is_dir(self.query_dir):
+            # Delete children explicitly via verified query_dir rather than sweeping spill_root
+            entries: list[str] = nox.fs.read_dir(self.query_dir)
+            i: int = 0
+            while i < len(entries):
+                nm: str = entries[i]
+                child: str = nox.path.join(self.query_dir, nm)
+                if nox.fs.is_dir(child):
+                    nox.fs.remove_dir_all(child)
+                elif nox.fs.exists(child):
+                    nox.fs.remove_file(child)
+                i = i + 1
+            nox.fs.remove_dir(self.query_dir)
+        self.metrics.live_bytes = 0
+        self.metrics.live_files = 0
+        self.metrics.open_fds = 0
+
+class SpillRunWriter:
+    store: SpillStore
+    seg_id: str
+    tmp_path: str
+    final_path: str
+    rows_written: int
+    bytes_written: int
+    _fw: FileWriter | None
+    _fd_held: bool
+    _reserved_new_file: bool
+    _finished: bool
+    _aborted: bool
+    _counted_in_ctx: bool
+
+    def __init__(self: SpillRunWriter, store: SpillStore, seg_id: str) -> None:
+        self.store = store
+        self.seg_id = seg_id
+        self.tmp_path = store.segment_path(seg_id, ".tmp")
+        self.final_path = store.segment_path(seg_id, ".sp")
+        self.rows_written = 0
+        self.bytes_written = 0
+        self._fw = None
+        self._fd_held = False
+        self._reserved_new_file = False
+        self._finished = False
+        self._aborted = False
+        self._counted_in_ctx = False
+
+        store._check_inject_write("open_writer")
+        store.reserve_disk_bytes(0, True)
+        self._reserved_new_file = True
+        store.acquire_fd()
+        self._fd_held = True
+        try:
+            self._fw = nox.fs.open_write(self.tmp_path)
+        except FsError as fe:
+            self._release_fd_safe()
+            raise ExecutionError("failed to open spill writer '" + seg_id + "': " + str(fe))
+
+    def _release_fd_safe(self: SpillRunWriter) -> None:
+        fw_opt: FileWriter | None = self._fw
+        if fw_opt != None:
+            fw_opt.close()
+            self._fw = None
+        if self._fd_held:
+            self._fd_held = False
+            self.store.release_fd()
+
+    def write_batch(self: SpillRunWriter, ctx: QueryContext, batch: RecordBatch, now_ns: int = 0) -> None:
+        ctx.check_alive(now_ns)
+        if self._finished or self._aborted:
+            raise ExecutionError("cannot write_batch to finished/aborted SpillRunWriter")
+        fw_opt: FileWriter | None = self._fw
+        if fw_opt == None:
+            raise ExecutionError("SpillRunWriter file handle not open")
+
+        frame: str = encode_batch_frame(batch, self.store.config, self.store._ephemeral_key_hex, self.seg_id)
+        flen: int = nox.strings.byte_len(frame)
+        len_hdr: list[int] = []
+        _push_u32_le(len_hdr, flen)
+        chunk: str = nox.bytes.str_from_list(len_hdr) + frame
+        if self.store.config.inject_fail_mode == "partial_write":
+            half_n: int = nox.strings.byte_len(chunk) // 2
+            raw_c: list[int] = nox.bytes.list_from_str(chunk)
+            fw_opt.write(nox.bytes.str_from_list(raw_c[0:half_n]))
+            self.abort()
+            raise ExecutionError("injected partial_write failure on spill segment '" + self.seg_id + "'")
+
+        tot_w: int = 4 + flen
+        try:
+            self.store.reserve_disk_bytes(tot_w, False)
+            fw_opt.write(chunk)
+        except FsError as fe:
+            self.abort()
+            raise ExecutionError("spill write error on '" + self.seg_id + "': " + str(fe))
+        except AtlasError as ae:
+            self.abort()
+            raise ae
+
+        self.rows_written = self.rows_written + batch.row_count
+        self.bytes_written = self.bytes_written + tot_w
+        self.store.metrics.frames_written = self.store.metrics.frames_written + 1
+        ctx.metrics.spill_bytes = ctx.metrics.spill_bytes + tot_w
+        if not self._counted_in_ctx:
+            self._counted_in_ctx = True
+            ctx.metrics.spill_files = ctx.metrics.spill_files + 1
+
+    def finish(self: SpillRunWriter) -> str:
+        if self._aborted:
+            raise ExecutionError("cannot finish aborted SpillRunWriter")
+        if self._finished:
+            return self.seg_id
+        self._release_fd_safe()
+        try:
+            nox.fs.rename(self.tmp_path, self.final_path)
+            self.store._owned_files[self.final_path] = True
+            self._finished = True
+            return self.seg_id
+        except FsError as fe:
+            if nox.fs.exists(self.tmp_path):
+                nox.fs.remove_file(self.tmp_path)
+            raise ExecutionError("failed atomic spill commit for '" + self.seg_id + "': " + str(fe))
+
+    def abort(self: SpillRunWriter) -> None:
+        if self._aborted or self._finished:
+            return
+        self._aborted = True
+        self._release_fd_safe()
+        if nox.fs.exists(self.tmp_path):
+            nox.fs.remove_file(self.tmp_path)
+        if self._reserved_new_file and self.store.metrics.live_files > 0:
+            self.store.metrics.live_files = self.store.metrics.live_files - 1
+        if self.bytes_written >= self.store.metrics.live_bytes:
+            self.store.metrics.live_bytes = 0
+        else:
+            self.store.metrics.live_bytes = self.store.metrics.live_bytes - self.bytes_written
+
+class SpillRunReader:
+    store: SpillStore
+    seg_id: str
+    path: str
+    _fr: FileReader | None
+    _fd_held: bool
+    _closed: bool
+
+    def __init__(self: SpillRunReader, store: SpillStore, seg_id: str) -> None:
+        self.store = store
+        self.seg_id = seg_id
+        self.path = store.segment_path(seg_id, ".sp")
+        self._fr = None
+        self._fd_held = False
+        self._closed = False
+
+        if not nox.fs.is_file(self.path):
+            raise ExecutionError("spill segment file missing: '" + seg_id + "'")
+        store.acquire_fd()
+        self._fd_held = True
+        try:
+            self._fr = nox.fs.open_read(self.path)
+        except FsError as fe:
+            self.close()
+            raise ExecutionError("failed to open spill reader '" + seg_id + "': " + str(fe))
+
+    def next_batch(self: SpillRunReader, ctx: QueryContext, now_ns: int = 0) -> BatchPullResult:
+        ctx.check_alive(now_ns)
+        if self._closed:
+            return BatchPullResult("eos", None)
+        fr_opt: FileReader | None = self._fr
+        if fr_opt == None:
+            return BatchPullResult("eos", None)
+
+        hdr_str: str = ""
+        try:
+            hdr_str = fr_opt.read_chunk(4)
+        except FsError as fe:
+            raise FormatError("spill reader header I/O error: " + str(fe))
+        hdr_blen: int = nox.strings.byte_len(hdr_str)
+        if hdr_blen == 0:
+            return BatchPullResult("eos", None)
+        if hdr_blen < 4:
+            raise FormatError("truncated spill record length prefix")
+
+        hdr_bs: list[int] = nox.bytes.list_from_str(hdr_str)
+        flen: int = _read_u32_le(hdr_bs, 0, 4)
+        max_frame: int = _HEADER_BYTES + self.store.config.max_segment_bytes
+        if flen < _HEADER_BYTES or flen > max_frame:
+            raise FormatError("spill frame byte length out of allowed bounds: " + str(flen))
+
+        ctx.reserve_bytes(flen, "SpillRunReader.frame")
+        frame_str: str = ""
+        try:
+            frame_str = fr_opt.read_chunk(flen)
+        except FsError as fe:
+            ctx.release_bytes(flen)
+            raise FormatError("spill reader frame I/O error: " + str(fe))
+
+        actual_blen: int = nox.strings.byte_len(frame_str)
+        if actual_blen != flen:
+            ctx.release_bytes(flen)
+            raise FormatError(
+                "truncated spill frame body: expected " + str(flen) + " got " + str(actual_blen)
+            )
+
+        rb: RecordBatch = decode_batch_frame(frame_str, self.store.config, self.store._ephemeral_key_hex, self.seg_id)
+        ctx.release_bytes(flen)
+        ctx.reserve_bytes(rb.logical_bytes(), "SpillRunReader.batch")
+        self.store.metrics.bytes_read = checked_add_nonneg(self.store.metrics.bytes_read, 4 + flen, "SpillStore.bytes_read")
+        self.store.metrics.frames_read = self.store.metrics.frames_read + 1
+        return BatchPullResult("batch", rb)
+
+    def close(self: SpillRunReader) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        fr_opt: FileReader | None = self._fr
+        if fr_opt != None:
+            fr_opt.close()
+            self._fr = None
+        if self._fd_held:
+            self._fd_held = False
+            self.store.release_fd()
+
+# --- 5. Validated Orphan Recovery (Strict Ownership, Age & Active Marker Check) ---
+
+def sweep_orphan_spill_dirs(spill_root: str, min_age_ms: int = 3600000, now_ms: int = 0) -> int:
+    """Safely sweeps ONLY verified Atlas spill directories exceeding min_age_ms or marked inactive."""
+    if min_age_ms < 0:
+        raise PlanError("sweep_orphan_spill_dirs min_age_ms cannot be negative")
+    can_root: str = ""
+    try:
+        can_root = nox.path.canonicalize(spill_root)
+    except PathError:
+        return 0
+    if not nox.fs.is_dir(can_root):
+        return 0
+
+    cur_ms: int = nox.time.now_ms() if now_ms == 0 else now_ms
+    swept: int = 0
+    entries: list[str] = nox.fs.read_dir(can_root)
+    i: int = 0
+    while i < len(entries):
+        nm: str = entries[i]
+        if nox.strings.starts_with(nm, "atlas_spill_q"):
+            sub: str = nox.path.join(can_root, nm)
+            owner_p: str = nox.path.join(sub, _OWNER_FILE)
+            if nox.fs.is_dir(sub) and nox.fs.is_file(owner_p):
+                should_sweep: bool = False
+                try:
+                    raw_m: str = nox.fs.read_to_string(owner_p)
+                    jv: JsonValue = nox.json.parse(raw_m)
+                    if nox.json.is_object(jv):
+                        m_val: JsonValue = nox.json.get_or_null(jv, "magic")
+                        c_val: JsonValue = nox.json.get_or_null(jv, "created_ms")
+                        a_val: JsonValue = nox.json.get_or_null(jv, "active")
+                        if nox.json.is_string(m_val) and nox.json.as_string(m_val) == _OWNER_MAGIC and nox.json.is_number(c_val):
+                            created_ms: int = nox.json.as_int(c_val)
+                            is_active: bool = nox.json.as_bool(a_val) if nox.json.is_bool(a_val) else True
+                            if (not is_active) or (cur_ms - created_ms >= min_age_ms):
+                                should_sweep = True
+                except JsonError:
+                    should_sweep = False
+                except FsError:
+                    should_sweep = False
+                if should_sweep:
+                    nox.fs.remove_dir_all(sub)
+                    swept = swept + 1
+        i = i + 1
+    return swept
+
+# --- 6. Immutable Dataset Snapshot & Change Detection (E2.6.5) ---
+
+class DatasetFileEntry:
+    path: str
+    size: int
+    modified_ms: int
+    sha256_hex: str
+
+    def __init__(self: DatasetFileEntry, path: str, size: int, modified_ms: int, sha256_hex: str) -> None:
+        self.path = path
+        self.size = size
+        self.modified_ms = modified_ms
+        self.sha256_hex = sha256_hex
+
+class DatasetSnapshot:
+    root_dir: str
+    entries: list[DatasetFileEntry]
+
+    def __init__(self: DatasetSnapshot, root_dir: str, entries: list[DatasetFileEntry]) -> None:
+        self.root_dir = root_dir
+        self.entries = entries
+
+    def len(self: DatasetSnapshot) -> int:
+        return len(self.entries)
+
+    def paths(self: DatasetSnapshot) -> list[str]:
+        out: list[str] = []
+        i: int = 0
+        while i < len(self.entries):
+            out.append(self.entries[i].path)
+            i = i + 1
+        return out
+
+    def verify_unchanged(self: DatasetSnapshot) -> None:
+        i: int = 0
+        while i < len(self.entries):
+            ent: DatasetFileEntry = self.entries[i]
+            if not nox.fs.is_file(ent.path):
+                raise ExecutionError("dataset input disappeared during query: '" + ent.path + "'")
+            md: nox.fs.FileMetadata = nox.fs.metadata(ent.path)
+            if md.size != ent.size or md.modified_ms != ent.modified_ms:
+                raise ExecutionError("dataset input metadata changed mid-query: '" + ent.path + "'")
+            dig: str = nox.crypto.sha256(nox.fs.read_to_string(ent.path))
+            if dig != ent.sha256_hex:
+                raise ExecutionError("dataset input checksum changed mid-query: '" + ent.path + "'")
+            i = i + 1
+
+def create_dataset_snapshot(root_dir: str, rel_paths: list[str], exclude_dir: str = "") -> DatasetSnapshot:
+    """Resolves, sorts, and snapshots immutable dataset files; temp/spill dirs can never become inputs."""
+    can_root: str = ""
+    try:
+        can_root = nox.path.canonicalize(root_dir)
+    except PathError as pe:
+        raise ExecutionError("dataset root_dir invalid: '" + root_dir + "': " + str(pe))
+
+    can_excl: str = ""
+    if exclude_dir != "":
+        excl_probe: str = exclude_dir
+        if not nox.strings.starts_with(exclude_dir, "/"):
+            try:
+                excl_probe = nox.path.safe_join(can_root, exclude_dir)
+            except PathError:
+                excl_probe = exclude_dir
+        try:
+            can_excl = nox.path.canonicalize(excl_probe)
+        except PathError:
+            can_excl = excl_probe
+
+    resolved: list[str] = []
+    seen: dict[str, bool] = {}
+    i: int = 0
+    while i < len(rel_paths):
+        rp: str = rel_paths[i]
+        safe_p: str = ""
+        try:
+            safe_p = nox.path.safe_join(can_root, rp)
+        except PathError as pe2:
+            raise ExecutionError("unsafe dataset path rejected '" + rp + "': " + str(pe2))
+        if can_excl != "":
+            if safe_p == can_excl or nox.strings.starts_with(safe_p, can_excl + "/"):
+                raise ExecutionError("spill/temp output path cannot be scanned as dataset input: '" + rp + "'")
+        if not nox.fs.is_file(safe_p):
+            raise ExecutionError("dataset input file not found: '" + rp + "'")
+        if not (safe_p in seen):
+            seen[safe_p] = True
+            resolved.append(safe_p)
+        i = i + 1
+
+    sorted_paths: list[str] = sorted(resolved)
+    entries: list[DatasetFileEntry] = []
+    j: int = 0
+    while j < len(sorted_paths):
+        p: str = sorted_paths[j]
+        md: nox.fs.FileMetadata = nox.fs.metadata(p)
+        dig: str = nox.crypto.sha256(nox.fs.read_to_string(p))
+        entries.append(DatasetFileEntry(p, md.size, md.modified_ms, dig))
+        j = j + 1
+    return DatasetSnapshot(can_root, entries)

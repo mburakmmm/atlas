@@ -1,0 +1,145 @@
+# df_parquet_io.nox — Expansion II E2.10 Hosted Atomic File I/O & GZIP/ZSTD Codec Bridge for Parquet.
+# Hosted-only module exported via atlas.nox only (never imported by atlas_core.nox or freestanding core).
+
+__all__: list[str] = [
+    "hosted_parquet_ext_codec",
+    "write_parquet", "sink_parquet",
+    "read_parquet", "read_parquet_with_stats",
+    "read_parquet_metadata", "scan_parquet"
+]
+
+import nox.fs
+from nox.fs import FileWriter, FsError
+import nox.bytes
+import nox.gzip
+import nox.zstd
+import errors
+from errors import FormatError, ResourceLimitError, CsvImportError, UnsupportedFeatureError
+import df_groupby
+from df_groupby import RelTable
+import df_io_batch
+from df_io_batch import canonicalize_confined_path
+import df_parquet
+from df_parquet import (
+    ParquetLimits, ParquetExtCodec, ParquetWriteOptions, ParquetScanOptions,
+    ParquetFileMeta, ParquetReadResult, ParquetBatchReader,
+    encode_parquet_bytes, decode_parquet_metadata, decode_parquet_bytes,
+    open_parquet_batch_reader
+)
+
+def _u8_to_ints(src: list[u8]) -> list[int]:
+    n: int = len(src)
+    out: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        out[i] = int(src[i])
+        i = i + 1
+    return out
+
+def _ints_to_u8(src: list[int]) -> list[u8]:
+    n: int = len(src)
+    out: list[u8] = [u8(0)] * n
+    i: int = 0
+    while i < n:
+        out[i] = u8(src[i])
+        i = i + 1
+    return out
+
+def _ext_decompress(codec: int, comp: list[u8], expected_uncomp: int) -> list[u8]:
+    if codec == 2:
+        # GZIP
+        dec_ints: list[int] = nox.gzip.decompress_bytes(_u8_to_ints(comp))
+        return _ints_to_u8(dec_ints)
+    if codec == 6:
+        # ZSTD
+        raw_s: str = nox.bytes.str_from_list(_u8_to_ints(comp))
+        dec_s: str = nox.zstd.decompress(raw_s)
+        return _ints_to_u8(nox.bytes.list_from_str(dec_s))
+    raise UnsupportedFeatureError("unsupported hosted Parquet codec id: " + str(codec))
+
+def _ext_compress(codec: int, raw: list[u8]) -> list[u8]:
+    if codec == 2:
+        comp_ints: list[int] = nox.gzip.compress_bytes(_u8_to_ints(raw))
+        return _ints_to_u8(comp_ints)
+    if codec == 6:
+        raw_s: str = nox.bytes.str_from_list(_u8_to_ints(raw))
+        comp_s: str = nox.zstd.compress(raw_s, 3)
+        return _ints_to_u8(nox.bytes.list_from_str(comp_s))
+    raise UnsupportedFeatureError("unsupported hosted Parquet codec id: " + str(codec))
+
+def hosted_parquet_ext_codec() -> ParquetExtCodec:
+    return ParquetExtCodec(_ext_decompress, _ext_compress)
+
+def _read_parquet_file_u8(path: str, root_dir: str, lim: ParquetLimits) -> list[u8]:
+    safe_p: str = canonicalize_confined_path(root_dir, path)
+    try:
+        sz: int = nox.fs.metadata(safe_p).size
+        if sz > lim.max_page_bytes * 4 + lim.max_footer_bytes:
+            raise ResourceLimitError("Parquet file size " + str(sz) + " exceeds safety limit")
+        raw_s: str = nox.fs.read_to_string(safe_p)
+    except FsError as fe:
+        raise FormatError("could not read Parquet file '" + safe_p + "': " + str(fe)) from fe
+    return _ints_to_u8(nox.bytes.list_from_str(raw_s))
+
+def _write_parquet_file_u8_atomic(path: str, raw: list[u8], opts: ParquetWriteOptions) -> int:
+    safe_p: str = canonicalize_confined_path(opts.root_dir, path)
+    if (not opts.overwrite) and nox.fs.exists(safe_p):
+        raise CsvImportError("Parquet destination already exists (overwrite=False): '" + safe_p + "'")
+    payload: str = nox.bytes.str_from_list(_u8_to_ints(raw))
+    tmp_p: str = safe_p + ".atlas-tmp"
+    fw: FileWriter | None = None
+    try:
+        fw_open: FileWriter = nox.fs.open_write(tmp_p)
+        fw = fw_open
+        fw_open.write(payload)
+        fw_open.close()
+        fw = None
+        nox.fs.rename(tmp_p, safe_p)
+    except Exception as e:
+        fw_cur: FileWriter | None = fw
+        if fw_cur != None:
+            fw_cur.close()
+        if nox.fs.exists(tmp_p):
+            nox.fs.remove_file(tmp_p)
+        raise e
+    return len(raw)
+
+def write_parquet(rt: RelTable, path: str, opts: ParquetWriteOptions | None = None) -> int:
+    use_opts: ParquetWriteOptions = ParquetWriteOptions() if opts == None else opts
+    raw: list[u8] = encode_parquet_bytes(rt, use_opts, hosted_parquet_ext_codec())
+    return _write_parquet_file_u8_atomic(path, raw, use_opts)
+
+def sink_parquet(rt: RelTable, path: str, opts: ParquetWriteOptions | None = None) -> int:
+    return write_parquet(rt, path, opts)
+
+def read_parquet_metadata(path: str, limits: ParquetLimits | None = None, root_dir: str = "") -> ParquetFileMeta:
+    lim: ParquetLimits = ParquetLimits() if limits == None else limits
+    return decode_parquet_metadata(_read_parquet_file_u8(path, root_dir, lim), lim)
+
+def read_parquet_with_stats(
+    path: str,
+    opts: ParquetScanOptions | None = None,
+    limits: ParquetLimits | None = None,
+    root_dir: str = ""
+) -> ParquetReadResult:
+    lim: ParquetLimits = ParquetLimits() if limits == None else limits
+    raw: list[u8] = _read_parquet_file_u8(path, root_dir, lim)
+    return decode_parquet_bytes(raw, opts, lim, hosted_parquet_ext_codec())
+
+def read_parquet(
+    path: str,
+    opts: ParquetScanOptions | None = None,
+    limits: ParquetLimits | None = None,
+    root_dir: str = ""
+) -> RelTable:
+    return read_parquet_with_stats(path, opts, limits, root_dir).table
+
+def scan_parquet(
+    path: str,
+    opts: ParquetScanOptions | None = None,
+    limits: ParquetLimits | None = None,
+    root_dir: str = ""
+) -> ParquetBatchReader:
+    lim: ParquetLimits = ParquetLimits() if limits == None else limits
+    raw: list[u8] = _read_parquet_file_u8(path, root_dir, lim)
+    return open_parquet_batch_reader(raw, opts, lim, hosted_parquet_ext_codec())

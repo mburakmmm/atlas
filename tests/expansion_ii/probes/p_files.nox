@@ -1,0 +1,44 @@
+# P-FILES probe: streaming open_read/read_chunk/seek, atomic write, safe_join symlink/.. check, tempfile cleanup
+import nox.fs
+import nox.path
+from nox.path import PathError
+import nox.tempfile
+from nox.tempfile import TemporaryDirectory
+
+def run_probe() -> None:
+    with TemporaryDirectory(prefix="atlas_probe_") as tmp:
+        # 1. Atomic write + chunked read + seek
+        target: str = nox.path.join(tmp.path, "sample.txt")
+        nox.fs.write_string_atomic(target, "0123456789ABCDEF")
+        assert nox.fs.exists(target), "atomic file missing"
+
+        with nox.fs.open_read(target) as f:
+            c1: str = f.read_chunk(6)
+            assert c1 == "012345", "chunk1 mismatch"
+            f.seek(10)
+            c2: str = f.read_chunk(6)
+            assert c2 == "ABCDEF", "seek chunk2 mismatch"
+
+        # 2. Path traversal rejection via safe_join
+        rejected: bool = False
+        try:
+            _bad: str = nox.path.safe_join(tmp.path, "../escape.txt")
+        except PathError:
+            rejected = True
+        assert rejected, "safe_join did not reject traversal"
+
+        # safe_join requires parent directory of non-existent target to exist
+        missing_parent_rejected: bool = False
+        try:
+            _sub: str = nox.path.safe_join(tmp.path, "nonexistent_dir/new_file.txt")
+        except PathError:
+            missing_parent_rejected = True
+        assert missing_parent_rejected, "expected safe_join to fail when parent dir is missing"
+
+        safe_ok: str = nox.path.safe_join(tmp.path, "new_file.txt")
+        assert nox.path.basename(safe_ok) == "new_file.txt", "safe_join basename failed"
+
+    assert not nox.fs.exists(tmp.path), "TemporaryDirectory cleanup failed"
+    print("P-FILES OK")
+
+run_probe()

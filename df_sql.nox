@@ -1,0 +1,1077 @@
+# df_sql.nox — Expansion II E2.11 Pure-Nox Declarative SQL Binder, Planner & Executor (atlas_sql_v1).
+# Lowers read-only SQL directly onto Atlas ColExpr + LogicalPlan + optimize_plan + execute_plan_with_context.
+# 100% --profile freestanding & wasm32-wasi portable (zero eval, zero embedded DB, zero native deps).
+
+__all__: list[str] = [
+    "SqlParam", "sql_param_null", "sql_param_int", "sql_param_float",
+    "sql_param_bool", "sql_param_str", "sql_param_decimal",
+    "sql_dialect_capabilities", "SqlRegistry",
+    "plan_sql_with_registry", "explain_sql_with_registry", "execute_sql_with_registry"
+]
+
+import nox.strings
+import nox.decimal
+from nox.decimal import Decimal
+import errors
+from errors import SqlError, SchemaError, ColumnNotFoundError, ResourceLimitError, UnsupportedFeatureError
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema,
+    dtype_null, dtype_bool, dtype_int32, dtype_int64,
+    dtype_float64, dtype_utf8, dtype_date, dtype_datetime, dtype_decimal
+)
+import df_series
+from df_series import Series, series_ints, series_all_null
+import df_expr
+from df_expr import (
+    ColExpr, col, lit_int, lit_float, lit_bool, lit_str, lit_decimal, lit_null,
+    expr_add, expr_sub, expr_mul, expr_div, expr_floordiv, expr_mod,
+    expr_eq, expr_neq, expr_lt, expr_lte, expr_gt, expr_gte,
+    when, coalesce
+)
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec
+import df_relational
+from df_relational import WindowOpSpec
+import df_plan
+from df_plan import (
+    LogicalPlan, PlanNode,
+    plan_from_rel, plan_add_projection, plan_add_with_columns, plan_add_filter,
+    plan_add_aggregate, plan_add_join, plan_add_sort,
+    plan_add_limit, plan_add_slice, plan_add_distinct,
+    plan_add_union, plan_add_window
+)
+import df_optimizer
+from df_optimizer import OptimizerConfig, PlanExecResult, optimize_plan, execute_plan
+import df_exec
+from df_exec import CancelToken, ExecutionOptions, execution_options_unbounded, QueryContext, execute_plan_with_context
+import df_sql_ast
+from df_sql_ast import (
+    SqlLimits, SqlExpr, SqlSelectItem, SqlTableRef, SqlJoin,
+    SqlOrderItem, SqlCte, SqlSelect, SqlQuery, parse_sql_query
+)
+
+# --- 1. Typed Parameters ---
+
+class SqlParam:
+    kind: str    # "null" | "int" | "float" | "bool" | "str" | "decimal"
+    val_i: int
+    val_f: float
+    val_b: bool
+    val_s: str
+    val_d: Decimal
+    dec_prec: int
+    dec_scale: int
+
+    def __init__(
+        self: SqlParam,
+        kind: str,
+        val_i: int = 0,
+        val_f: float = 0.0,
+        val_b: bool = False,
+        val_s: str = "",
+        val_d: Decimal | None = None,
+        dec_prec: int = 38,
+        dec_scale: int = 10
+    ) -> None:
+        self.kind = kind
+        self.val_i = val_i
+        self.val_f = val_f
+        self.val_b = val_b
+        self.val_s = val_s
+        self.val_d = nox.decimal.from_int(0) if val_d == None else val_d
+        self.dec_prec = dec_prec
+        self.dec_scale = dec_scale
+
+def sql_param_null() -> SqlParam:
+    return SqlParam("null")
+
+def sql_param_int(v: int) -> SqlParam:
+    return SqlParam("int", v)
+
+def sql_param_float(v: float) -> SqlParam:
+    return SqlParam("float", 0, v)
+
+def sql_param_bool(v: bool) -> SqlParam:
+    return SqlParam("bool", 0, 0.0, v)
+
+def sql_param_str(v: str) -> SqlParam:
+    return SqlParam("str", 0, 0.0, False, v)
+
+def sql_param_decimal(d: Decimal, precision: int = 38, scale: int = 10) -> SqlParam:
+    return SqlParam("decimal", 0, 0.0, False, "", d, precision, scale)
+
+def _param_to_col_expr(p: SqlParam) -> ColExpr:
+    if p.kind == "null":
+        return lit_null()
+    if p.kind == "int":
+        return lit_int(p.val_i)
+    if p.kind == "float":
+        return lit_float(p.val_f)
+    if p.kind == "bool":
+        return lit_bool(p.val_b)
+    if p.kind == "str":
+        return lit_str(p.val_s)
+    if p.kind == "decimal":
+        return lit_decimal(p.val_d, p.dec_prec, p.dec_scale)
+    raise SqlError("unknown SqlParam kind: " + p.kind)
+
+def sql_dialect_capabilities() -> dict[str, str]:
+    """Documents the atlas_sql_v1 read-only SQL dialect supported and rejected features."""
+    return {
+        "dialect": "atlas_sql_v1",
+        "statements": "single read-only SELECT / WITH (non-recursive) / UNION [ALL|DISTINCT]",
+        "clauses": "SELECT [DISTINCT], FROM, JOIN (INNER/LEFT/RIGHT/FULL/CROSS/SEMI/ANTI ON|USING), WHERE, GROUP BY, HAVING, ORDER BY [ASC|DESC] [NULLS FIRST|LAST], LIMIT, OFFSET",
+        "expressions": "arithmetic, comparisons, Kleene 3VL AND/OR/NOT, IS [NOT] NULL, [NOT] IN, [NOT] BETWEEN, [NOT] LIKE/ILIKE, CASE WHEN, CAST, COALESCE, NULLIF, ABS/FLOOR/CEIL/ROUND/SQRT/LOWER/UPPER/TRIM/LENGTH/SUBSTR/CONTAINS",
+        "aggregates": "COUNT(*), COUNT(col), COUNT(DISTINCT col), SUM, AVG, MIN, MAX, VAR/VARIANCE, STD/STDDEV",
+        "windows": "ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, SUM OVER ([PARTITION BY] [ORDER BY])",
+        "parameters": "typed positional (? / $1) and named (:name) placeholders (zero string interpolation)",
+        "rejected": "DDL/DML/transactions, multi-statement (;), WITH RECURSIVE, correlated subqueries, file/network/eval functions"
+    }
+
+# --- 2. Binder Scope & Column Resolution ---
+
+class _SqlScope:
+    schema: FrameSchema
+    alias_cols: dict[str, dict[str, str]]   # alias -> {orig_col -> actual_col_in_schema}
+    unqual_targets: dict[str, list[str]]    # orig_col -> list of actual_cols
+
+    def __init__(self: _SqlScope, fs: FrameSchema, alias: str) -> None:
+        self.schema = fs
+        self.alias_cols = {}
+        self.unqual_targets = {}
+        amap: dict[str, str] = {}
+        i: int = 0
+        while i < fs.width():
+            nm: str = fs.field_at(i).name()
+            amap[nm] = nm
+            self.unqual_targets[nm] = [nm]
+            i = i + 1
+        self.alias_cols[alias] = amap
+
+    def resolve(self: _SqlScope, table_ref: str, name: str, line: int, col_pos: int) -> str:
+        if table_ref != "":
+            if not (table_ref in self.alias_cols):
+                raise SqlError("unknown table/alias '" + table_ref + "' (at line " + str(line) + ", col " + str(col_pos) + ")")
+            am: dict[str, str] = self.alias_cols[table_ref]
+            if not (name in am):
+                raise SqlError("column '" + table_ref + "." + name + "' not found (at line " + str(line) + ", col " + str(col_pos) + ")")
+            return am[name]
+        if name in self.unqual_targets:
+            cands: list[str] = self.unqual_targets[name]
+            if len(cands) > 1:
+                raise SqlError("ambiguous column reference '" + name + "' (at line " + str(line) + ", col " + str(col_pos) + ")")
+            return cands[0]
+        if self.schema.index_of(name) >= 0:
+            return name
+        raise SqlError("column '" + name + "' not found (at line " + str(line) + ", col " + str(col_pos) + ")")
+
+    def add_joined_scope(
+        self: _SqlScope,
+        new_fs: FrameSchema,
+        right_scope: _SqlScope,
+        right_alias: str,
+        suffix: str
+    ) -> None:
+        # Map right alias columns to actual columns in new_fs
+        ramap: dict[str, str] = {}
+        if right_alias in right_scope.alias_cols:
+            orig_rmap: dict[str, str] = right_scope.alias_cols[right_alias]
+            for k in orig_rmap:
+                r_col: str = orig_rmap[k]
+                actual: str = r_col
+                if (r_col in self.unqual_targets) and (new_fs.index_of(r_col + suffix) >= 0):
+                    actual = r_col + suffix
+                elif new_fs.index_of(r_col) < 0 and new_fs.index_of(r_col + suffix) >= 0:
+                    actual = r_col + suffix
+                ramap[k] = actual
+                if k in self.unqual_targets:
+                    arr: list[str] = self.unqual_targets[k]
+                    arr.append(actual)
+                else:
+                    self.unqual_targets[k] = [actual]
+        self.schema = new_fs
+        self.alias_cols[right_alias] = ramap
+
+# --- 3. Helper: LIKE -> Regex, CAST Type Mapping & AST Inspection ---
+
+def _sql_like_to_regex(pat: str) -> str:
+    parts: list[str] = ["^"]
+    i: int = 0
+    n: int = len(pat)
+    while i < n:
+        ch: str = pat[i]
+        if ch == "%":
+            parts.append(".*")
+        elif ch == "_":
+            parts.append(".")
+        elif ch == "." or ch == "^" or ch == "$" or ch == "+" or ch == "*" or ch == "?" or ch == "(" or ch == ")" or ch == "[" or ch == "]" or ch == "{" or ch == "}" or ch == "|" or ch == "\\":
+            parts.append("\\" + ch)
+        else:
+            parts.append(ch)
+        i = i + 1
+    parts.append("$")
+    return nox.strings.join(parts, "")
+
+def _parse_sql_cast_type(tname: str, line: int, col_pos: int) -> DType:
+    up: str = nox.strings.upper(tname)
+    if up == "INT" or up == "INTEGER" or up == "BIGINT" or up == "INT64" or up == "SMALLINT" or up == "TINYINT":
+        return dtype_int64()
+    if up == "INT32":
+        return dtype_int32()
+    if up == "FLOAT" or up == "DOUBLE" or up == "REAL" or up == "FLOAT64":
+        return dtype_float64()
+    if up == "TEXT" or up == "VARCHAR" or up == "CHAR" or up == "STRING" or up == "UTF8":
+        return dtype_utf8()
+    if up == "BOOL" or up == "BOOLEAN":
+        return dtype_bool()
+    if up == "DATE":
+        return dtype_date()
+    if up == "TIMESTAMP" or up == "DATETIME":
+        return dtype_datetime("ms", "UTC")
+    if nox.strings.starts_with(up, "DECIMAL"):
+        if up == "DECIMAL":
+            return dtype_decimal(38, 10)
+        lp: int = up.find("(")
+        rp: int = up.find(")")
+        if lp > 0 and rp > lp:
+            inner: str = up[lp + 1:rp]
+            cm: int = inner.find(",")
+            if cm > 0:
+                return dtype_decimal(int(inner[0:cm]), int(inner[cm + 1:len(inner)]))
+            return dtype_decimal(int(inner), 0)
+    raise SqlError("unsupported CAST target type '" + tname + "' (at line " + str(line) + ", col " + str(col_pos) + ")")
+
+def _is_agg_name(low: str) -> bool:
+    return (
+        low == "count" or low == "sum" or low == "avg" or low == "mean"
+        or low == "min" or low == "max" or low == "var" or low == "variance"
+        or low == "std" or low == "stddev"
+    )
+
+def _expr_has_agg(e: SqlExpr) -> bool:
+    if e.kind == "call" and _is_agg_name(e.name):
+        return True
+    i: int = 0
+    while i < len(e.args):
+        if _expr_has_agg(e.args[i]):
+            return True
+        i = i + 1
+    return False
+
+def _expr_has_window(e: SqlExpr) -> bool:
+    if e.kind == "window":
+        return True
+    i: int = 0
+    while i < len(e.args):
+        if _expr_has_window(e.args[i]):
+            return True
+        i = i + 1
+    return False
+
+def _check_no_subquery_in_expr(e: SqlExpr) -> None:
+    if e.kind == "in_subq":
+        raise SqlError("IN (SELECT ...) is only supported in WHERE predicates (at line " + str(e.line) + ", col " + str(e.col) + ")")
+    i: int = 0
+    while i < len(e.args):
+        _check_no_subquery_in_expr(e.args[i])
+        i = i + 1
+
+# --- 4. Expression Lowering (SqlExpr -> ColExpr) ---
+
+class _SqlAggCollector:
+    specs: list[GroupAggSpec]
+    pre_exprs: list[ColExpr]
+    counter: int
+
+    def __init__(self: _SqlAggCollector) -> None:
+        self.specs = []
+        self.pre_exprs = []
+        self.counter = 0
+
+def _lower_scalar_call(
+    e: SqlExpr,
+    scope: _SqlScope,
+    pos_params: list[SqlParam],
+    named_params: dict[str, SqlParam],
+    agg_map: dict[str, str] | None,
+    agg_col: _SqlAggCollector | None
+) -> ColExpr:
+    fn: str = e.name
+    n: int = len(e.args)
+    if fn == "coalesce":
+        if n == 0:
+            raise SqlError("COALESCE requires at least 1 argument")
+        ce_args: list[ColExpr] = []
+        i: int = 0
+        while i < n:
+            ce_args.append(_lower_expr(e.args[i], scope, pos_params, named_params, agg_map, agg_col))
+            i = i + 1
+        return coalesce(ce_args)
+    if fn == "nullif":
+        if n != 2:
+            raise SqlError("NULLIF requires 2 arguments")
+        a: ColExpr = _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col)
+        b: ColExpr = _lower_expr(e.args[1], scope, pos_params, named_params, agg_map, agg_col)
+        return when(a.eq_(b)).then(lit_null()).otherwise(a)
+    if fn == "abs" and n == 1:
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).abs()
+    if fn == "floor" and n == 1:
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).floor()
+    if fn == "ceil" and n == 1:
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).ceil()
+    if fn == "sqrt" and n == 1:
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).sqrt()
+    if fn == "round" and (n == 1 or n == 2):
+        dec: int = 0
+        if n == 2:
+            if e.args[1].kind != "int":
+                raise SqlError("ROUND second argument must be an integer literal")
+            dec = e.args[1].lit_i
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).round(dec)
+    if fn == "lower" and n == 1:
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).str_tr_lower()
+    if fn == "upper" and n == 1:
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).str_tr_upper()
+    if fn == "trim" and n == 1:
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).str_trim()
+    if (fn == "length" or fn == "char_length") and n == 1:
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).str_len()
+    if fn == "contains" and n == 2 and e.args[1].kind == "str":
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).str_contains(e.args[1].lit_s)
+    if (fn == "substr" or fn == "substring") and n == 3 and e.args[1].kind == "int" and e.args[2].kind == "int":
+        # SQL SUBSTR is 1-based; Atlas str_slice is 0-based
+        st0: int = e.args[1].lit_i - 1
+        if st0 < 0:
+            st0 = 0
+        return _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col).str_slice(st0, e.args[2].lit_i)
+    if fn == "concat" and n == 2:
+        c0: ColExpr = _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col)
+        c1: ColExpr = _lower_expr(e.args[1], scope, pos_params, named_params, agg_map, agg_col)
+        return c0.str_concat(c1, "")
+    raise SqlError("unsupported SQL function '" + fn + "' with " + str(n) + " arg(s) (at line " + str(e.line) + ", col " + str(e.col) + ")")
+
+def _register_agg_call(
+    e: SqlExpr,
+    scope: _SqlScope,
+    pos_params: list[SqlParam],
+    named_params: dict[str, SqlParam],
+    agg_col: _SqlAggCollector
+) -> str:
+    out_nm: str = "__sql_agg_" + str(agg_col.counter)
+    agg_col.counter = agg_col.counter + 1
+    fn: str = e.name
+    op: str = fn
+    if fn == "avg":
+        op = "mean"
+    elif fn == "var":
+        op = "variance"
+    elif fn == "stddev":
+        op = "std"
+
+    if fn == "count":
+        if len(e.args) == 1 and e.args[0].kind == "star":
+            if e.distinct:
+                raise SqlError("COUNT(DISTINCT *) is invalid")
+            agg_col.specs.append(GroupAggSpec("count", "", out_nm))
+            return out_nm
+        if len(e.args) != 1:
+            raise SqlError("COUNT requires 1 argument")
+        op = "n_unique" if e.distinct else "count_valid"
+    elif len(e.args) != 1:
+        raise SqlError(fn + " requires 1 argument")
+
+    arg_e: SqlExpr = e.args[0]
+    if arg_e.kind == "col":
+        tcol: str = scope.resolve(arg_e.table_ref, arg_e.name, arg_e.line, arg_e.col)
+        agg_col.specs.append(GroupAggSpec(op, tcol, out_nm))
+        return out_nm
+    # Pre-compute expression argument before GroupBy
+    pre_nm: str = "__sql_agg_arg_" + str(len(agg_col.pre_exprs))
+    ce: ColExpr = _lower_expr(arg_e, scope, pos_params, named_params, None, None)
+    agg_col.pre_exprs.append(ce.alias(pre_nm))
+    agg_col.specs.append(GroupAggSpec(op, pre_nm, out_nm))
+    return out_nm
+
+def _lower_expr(
+    e: SqlExpr,
+    scope: _SqlScope,
+    pos_params: list[SqlParam],
+    named_params: dict[str, SqlParam],
+    agg_map: dict[str, str] | None,
+    agg_col: _SqlAggCollector | None
+) -> ColExpr:
+    k: str = e.kind
+    if k == "int":
+        return lit_int(e.lit_i)
+    if k == "float":
+        return lit_float(e.lit_f)
+    if k == "bool":
+        return lit_bool(e.lit_b)
+    if k == "str":
+        return lit_str(e.lit_s)
+    if k == "null":
+        return lit_null()
+    if k == "param_pos":
+        idx: int = e.lit_i - 1
+        if idx < 0 or idx >= len(pos_params):
+            raise SqlError("missing positional SQL parameter $" + str(e.lit_i) + " (at line " + str(e.line) + ", col " + str(e.col) + ")")
+        return _param_to_col_expr(pos_params[idx])
+    if k == "param_name":
+        if not (e.name in named_params):
+            raise SqlError("missing named SQL parameter :" + e.name + " (at line " + str(e.line) + ", col " + str(e.col) + ")")
+        return _param_to_col_expr(named_params[e.name])
+    if k == "col":
+        actual: str = scope.resolve(e.table_ref, e.name, e.line, e.col)
+        return col(actual)
+    if k == "unary":
+        ch: ColExpr = _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col)
+        if e.op == "-":
+            return ch.neg()
+        if e.op == "NOT":
+            return ch.not_()
+        if e.op == "IS_NULL":
+            return ch.is_null()
+        if e.op == "IS_NOT_NULL":
+            return ch.is_not_null()
+        raise SqlError("unsupported unary op: " + e.op)
+    if k == "bin":
+        l: ColExpr = _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col)
+        r: ColExpr = _lower_expr(e.args[1], scope, pos_params, named_params, agg_map, agg_col)
+        op: str = e.op
+        if op == "+":
+            return expr_add(l, r)
+        if op == "-":
+            return expr_sub(l, r)
+        if op == "*":
+            return expr_mul(l, r)
+        if op == "/":
+            return expr_div(l, r)
+        if op == "%":
+            return expr_mod(l, r)
+        if op == "||":
+            return l.str_concat(r, "")
+        if op == "=" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=":
+            if l.kind == "lit_null" or r.kind == "lit_null":
+                return lit_null(dtype_bool())
+            if op == "=":
+                return expr_eq(l, r)
+            if op == "!=":
+                return expr_neq(l, r)
+            if op == "<":
+                return expr_lt(l, r)
+            if op == "<=":
+                return expr_lte(l, r)
+            if op == ">":
+                return expr_gt(l, r)
+            return expr_gte(l, r)
+        if op == "AND":
+            return l.and_(r)
+        if op == "OR":
+            return l.or_(r)
+        if op == "LIKE" or op == "ILIKE":
+            if e.args[1].kind != "str" and e.args[1].kind != "param_pos" and e.args[1].kind != "param_name":
+                raise SqlError("LIKE/ILIKE pattern must be a string literal or parameter")
+            pat_s: str = r.lit_s
+            rx: str = _sql_like_to_regex(nox.strings.lower(pat_s) if op == "ILIKE" else pat_s)
+            lhs_s: ColExpr = l.str_tr_lower() if op == "ILIKE" else l
+            m: ColExpr = lhs_s.str_regex_match(rx)
+            return m.not_() if e.negated else m
+        raise SqlError("unsupported binary op: " + op)
+    if k == "between":
+        v: ColExpr = _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col)
+        lo: ColExpr = _lower_expr(e.args[1], scope, pos_params, named_params, agg_map, agg_col)
+        hi: ColExpr = _lower_expr(e.args[2], scope, pos_params, named_params, agg_map, agg_col)
+        cond: ColExpr = expr_gte(v, lo).and_(expr_lte(v, hi))
+        return cond.not_() if e.negated else cond
+    if k == "in_list":
+        lhs_in: ColExpr = _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col)
+        first_it: ColExpr = _lower_expr(e.args[1], scope, pos_params, named_params, agg_map, agg_col)
+        cur_or: ColExpr = lit_null(dtype_bool()) if (lhs_in.kind == "lit_null" or first_it.kind == "lit_null") else expr_eq(lhs_in, first_it)
+        ii: int = 2
+        while ii < len(e.args):
+            nxt_it: ColExpr = _lower_expr(e.args[ii], scope, pos_params, named_params, agg_map, agg_col)
+            nxt_eq: ColExpr = lit_null(dtype_bool()) if (lhs_in.kind == "lit_null" or nxt_it.kind == "lit_null") else expr_eq(lhs_in, nxt_it)
+            cur_or = cur_or.or_(nxt_eq)
+            ii = ii + 1
+        return cur_or.not_() if e.negated else cur_or
+    if k == "cast":
+        inner: ColExpr = _lower_expr(e.args[0], scope, pos_params, named_params, agg_map, agg_col)
+        return inner.cast(_parse_sql_cast_type(e.name, e.line, e.col))
+    if k == "case":
+        # args = [w0, t0, w1, t1, ..., else_e]
+        n_args: int = len(e.args)
+        acc: ColExpr = _lower_expr(e.args[n_args - 1], scope, pos_params, named_params, agg_map, agg_col)
+        idx_c: int = n_args - 3
+        while idx_c >= 0:
+            wc: ColExpr = _lower_expr(e.args[idx_c], scope, pos_params, named_params, agg_map, agg_col)
+            tc: ColExpr = _lower_expr(e.args[idx_c + 1], scope, pos_params, named_params, agg_map, agg_col)
+            acc = when(wc).then(tc).otherwise(acc)
+            idx_c = idx_c - 2
+        return acc
+    if k == "call":
+        if _is_agg_name(e.name):
+            if agg_col == None:
+                raise SqlError("aggregate function '" + e.name + "' is not allowed in this clause (at line " + str(e.line) + ", col " + str(e.col) + ")")
+            ac: _SqlAggCollector = agg_col
+            out_nm: str = _register_agg_call(e, scope, pos_params, named_params, ac)
+            return col(out_nm)
+        return _lower_scalar_call(e, scope, pos_params, named_params, agg_map, agg_col)
+    if k == "in_subq":
+        raise SqlError("IN (SELECT ...) is only supported as a top-level WHERE predicate (at line " + str(e.line) + ", col " + str(e.col) + ")")
+    if k == "window":
+        raise SqlError("window function OVER (...) is only supported in SELECT list (at line " + str(e.line) + ", col " + str(e.col) + ")")
+    raise SqlError("unsupported SQL expression kind: " + k)
+
+# --- 5. Join ON Equality Extraction ---
+
+def _extract_join_keys(
+    on_expr: SqlExpr,
+    left_scope: _SqlScope,
+    right_scope: _SqlScope,
+    left_on: list[str],
+    right_on: list[str]
+) -> None:
+    if on_expr.kind == "bin" and on_expr.op == "AND":
+        _extract_join_keys(on_expr.args[0], left_scope, right_scope, left_on, right_on)
+        _extract_join_keys(on_expr.args[1], left_scope, right_scope, left_on, right_on)
+        return
+    if on_expr.kind == "bin" and on_expr.op == "=":
+        a: SqlExpr = on_expr.args[0]
+        b: SqlExpr = on_expr.args[1]
+        if a.kind == "col" and b.kind == "col":
+            a_in_l: bool = (a.table_ref in left_scope.alias_cols) or (a.table_ref == "" and (a.name in left_scope.unqual_targets))
+            b_in_r: bool = (b.table_ref in right_scope.alias_cols) or (b.table_ref == "" and (b.name in right_scope.unqual_targets))
+            if a_in_l and b_in_r:
+                left_on.append(left_scope.resolve(a.table_ref, a.name, a.line, a.col))
+                right_on.append(right_scope.resolve(b.table_ref, b.name, b.line, b.col))
+                return
+            b_in_l: bool = (b.table_ref in left_scope.alias_cols) or (b.table_ref == "" and (b.name in left_scope.unqual_targets))
+            a_in_r: bool = (a.table_ref in right_scope.alias_cols) or (a.table_ref == "" and (a.name in right_scope.unqual_targets))
+            if b_in_l and a_in_r:
+                left_on.append(left_scope.resolve(b.table_ref, b.name, b.line, b.col))
+                right_on.append(right_scope.resolve(a.table_ref, a.name, a.line, a.col))
+                return
+    raise SqlError("JOIN ON supports equi-join column predicates joined by AND (at line " + str(on_expr.line) + ", col " + str(on_expr.col) + ")")
+
+# --- 6. SQL Registry, Planner & Executor ---
+
+class _BoundPlan:
+    plan: LogicalPlan
+    scope: _SqlScope
+    is_ungrouped_agg: bool
+    agg_specs: list[GroupAggSpec]
+    out_names: list[str]
+
+    def __init__(self: _BoundPlan, plan: LogicalPlan, scope: _SqlScope) -> None:
+        self.plan = plan
+        self.scope = scope
+        self.is_ungrouped_agg = False
+        self.agg_specs = []
+        self.out_names = []
+
+class SqlRegistry:
+    _tables: dict[str, LogicalPlan]
+
+    def __init__(self: SqlRegistry) -> None:
+        self._tables = {}
+
+    def register_rel(self: SqlRegistry, name: str, rt: RelTable, replace: bool = False) -> None:
+        if name == "":
+            raise SqlError("table name cannot be empty")
+        if (name in self._tables) and (not replace):
+            raise SqlError("SQL table already registered: '" + name + "'")
+        self._tables[name] = plan_from_rel(rt)
+
+    def register_plan(self: SqlRegistry, name: str, p: LogicalPlan, replace: bool = False) -> None:
+        if name == "":
+            raise SqlError("table name cannot be empty")
+        if (name in self._tables) and (not replace):
+            raise SqlError("SQL table already registered: '" + name + "'")
+        self._tables[name] = p
+
+    def unregister(self: SqlRegistry, name: str) -> None:
+        if not (name in self._tables):
+            raise SqlError("SQL table not registered: '" + name + "'")
+        new_t: dict[str, LogicalPlan] = {}
+        for k in self._tables:
+            if k != name:
+                new_t[k] = self._tables[k]
+        self._tables = new_t
+
+    def has_table(self: SqlRegistry, name: str) -> bool:
+        return name in self._tables
+
+    def table_names(self: SqlRegistry) -> list[str]:
+        out: list[str] = []
+        for k in self._tables:
+            out.append(k)
+        return sorted(out)
+
+    def _resolve_table_ref(
+        self: SqlRegistry,
+        tref: SqlTableRef,
+        ctes: dict[str, _BoundPlan],
+        pos_params: list[SqlParam],
+        named_params: dict[str, SqlParam]
+    ) -> _BoundPlan:
+        if tref.kind == "subquery":
+            subq_opt: SqlQuery | None = tref.subquery
+            if subq_opt == None:
+                raise SqlError("missing subquery in FROM")
+            bp: _BoundPlan = self._lower_query_inner(subq_opt, ctes, pos_params, named_params)
+            fs: FrameSchema = bp.plan.collect_schema()
+            return _BoundPlan(bp.plan, _SqlScope(fs, tref.alias))
+        if tref.name in ctes:
+            cp: _BoundPlan = ctes[tref.name]
+            fs2: FrameSchema = cp.plan.collect_schema()
+            return _BoundPlan(cp.plan, _SqlScope(fs2, tref.alias))
+        if tref.name in self._tables:
+            tp: LogicalPlan = self._tables[tref.name]
+            fs3: FrameSchema = tp.collect_schema()
+            return _BoundPlan(tp, _SqlScope(fs3, tref.alias))
+        raise SqlError("unknown SQL table or CTE '" + tref.name + "' (at line " + str(tref.line) + ", col " + str(tref.col) + ")")
+
+    def _apply_where_with_subq(
+        self: SqlRegistry,
+        cur_p: LogicalPlan,
+        scope: _SqlScope,
+        w_expr: SqlExpr,
+        ctes: dict[str, _BoundPlan],
+        pos_params: list[SqlParam],
+        named_params: dict[str, SqlParam]
+    ) -> LogicalPlan:
+        # Handle top-level AND / IN (SELECT ...) / NOT IN (SELECT ...)
+        if w_expr.kind == "bin" and w_expr.op == "AND":
+            p1: LogicalPlan = self._apply_where_with_subq(cur_p, scope, w_expr.args[0], ctes, pos_params, named_params)
+            return self._apply_where_with_subq(p1, scope, w_expr.args[1], ctes, pos_params, named_params)
+        if w_expr.kind == "in_subq":
+            lhs_e: ColExpr = _lower_expr(w_expr.args[0], scope, pos_params, named_params, None, None)
+            if w_expr.args[0].kind != "col":
+                raise SqlError("IN (SELECT ...) requires a column on the left-hand side")
+            lcol: str = lhs_e.col_name
+            subq_opt2: SqlQuery | None = w_expr.subquery
+            if subq_opt2 == None:
+                raise SqlError("missing subquery in IN")
+            sub_bp: _BoundPlan = self._lower_query_inner(subq_opt2, ctes, pos_params, named_params)
+            sub_fs: FrameSchema = sub_bp.plan.collect_schema()
+            if sub_fs.width() != 1:
+                raise SqlError("IN (SELECT ...) subquery must return exactly 1 column")
+            rcol: str = sub_fs.field_at(0).name()
+            if not w_expr.negated:
+                sub_dist: LogicalPlan = plan_add_distinct(sub_bp.plan, [rcol])
+                return plan_add_join(cur_p, sub_dist, "semi", [lcol], [rcol], "_subq", False)
+            # NOT IN: exclude NULLs on lhs and perform anti-join
+            p_nn: LogicalPlan = plan_add_filter(cur_p, col(lcol).is_not_null())
+            sub_nn: LogicalPlan = plan_add_filter(sub_bp.plan, col(rcol).is_not_null())
+            return plan_add_join(p_nn, sub_nn, "anti", [lcol], [rcol], "_subq", False)
+        _check_no_subquery_in_expr(w_expr)
+        pred: ColExpr = _lower_expr(w_expr, scope, pos_params, named_params, None, None)
+        return plan_add_filter(cur_p, pred)
+
+    def _lower_select(
+        self: SqlRegistry,
+        sel: SqlSelect,
+        ctes: dict[str, _BoundPlan],
+        pos_params: list[SqlParam],
+        named_params: dict[str, SqlParam]
+    ) -> _BoundPlan:
+        if sel.from_ref == None:
+            raise SqlError("SELECT without FROM is not supported (register a table or use FROM)")
+        fref: SqlTableRef = sel.from_ref
+        base: _BoundPlan = self._resolve_table_ref(fref, ctes, pos_params, named_params)
+        cur_p: LogicalPlan = base.plan
+        scope: _SqlScope = base.scope
+
+        # 1. JOINs
+        ji: int = 0
+        while ji < len(sel.joins):
+            jn: SqlJoin = sel.joins[ji]
+            rbp: _BoundPlan = self._resolve_table_ref(jn.right, ctes, pos_params, named_params)
+            lon: list[str] = []
+            ron: list[str] = []
+            if jn.how != "cross":
+                if len(jn.using_cols) > 0:
+                    ui: int = 0
+                    while ui < len(jn.using_cols):
+                        uc: str = jn.using_cols[ui]
+                        lon.append(scope.resolve("", uc, jn.right.line, jn.right.col))
+                        ron.append(rbp.scope.resolve("", uc, jn.right.line, jn.right.col))
+                        ui = ui + 1
+                elif jn.on_expr != None:
+                    _extract_join_keys(jn.on_expr, scope, rbp.scope, lon, ron)
+            sfx: str = "_r" + str(ji)
+            cur_p = plan_add_join(cur_p, rbp.plan, jn.how, lon, ron, sfx, False)
+            if jn.how != "semi" and jn.how != "anti":
+                scope.add_joined_scope(cur_p.collect_schema(), rbp.scope, jn.right.alias, sfx)
+            else:
+                scope.schema = cur_p.collect_schema()
+            ji = ji + 1
+
+        # 2. WHERE
+        if sel.where_expr != None:
+            cur_p = self._apply_where_with_subq(cur_p, scope, sel.where_expr, ctes, pos_params, named_params)
+
+        # 3. Check Window or Aggregate
+        has_agg: bool = len(sel.group_by) > 0 or (sel.having_expr != None)
+        has_win: bool = False
+        ii: int = 0
+        while ii < len(sel.items):
+            if _expr_has_agg(sel.items[ii].expr):
+                has_agg = True
+            if _expr_has_window(sel.items[ii].expr):
+                has_win = True
+            ii = ii + 1
+        if has_agg and has_win:
+            raise SqlError("combining GROUP BY aggregates and OVER window functions in the same SELECT requires a CTE/subquery")
+
+        # 4. Window functions
+        win_col_names: list[str] = []
+        if has_win:
+            wi: int = 0
+            while wi < len(sel.items):
+                itw: SqlSelectItem = sel.items[wi]
+                if itw.expr.kind == "window":
+                    we: SqlExpr = itw.expr
+                    out_wnm: str = itw.alias if itw.alias != "" else we.name
+                    wkind: str = we.name
+                    if wkind == "sum":
+                        wkind = "cumsum"
+                    tcol_w: str = ""
+                    off_w: int = 1
+                    if wkind == "lag" or wkind == "lead" or wkind == "cumsum":
+                        if len(we.args) == 0 or we.args[0].kind != "col":
+                            raise SqlError(we.name + " OVER() requires a column argument")
+                        tcol_w = scope.resolve(we.args[0].table_ref, we.args[0].name, we.line, we.col)
+                        if len(we.args) >= 2 and we.args[1].kind == "int":
+                            off_w = we.args[1].lit_i
+                    pcols: list[str] = []
+                    pi: int = 0
+                    while pi < len(we.part_by):
+                        pe: SqlExpr = we.part_by[pi]
+                        if pe.kind != "col":
+                            raise SqlError("PARTITION BY supports column references")
+                        pcols.append(scope.resolve(pe.table_ref, pe.name, pe.line, pe.col))
+                        pi = pi + 1
+                    ocols: list[str] = []
+                    oasc: bool = True
+                    oi: int = 0
+                    while oi < len(we.order_by):
+                        oe: SqlOrderItem = we.order_by[oi]
+                        if oe.expr.kind != "col":
+                            raise SqlError("window ORDER BY supports column references")
+                        ocols.append(scope.resolve(oe.expr.table_ref, oe.expr.name, oe.expr.line, oe.expr.col))
+                        if oi == 0:
+                            oasc = oe.ascending
+                        oi = oi + 1
+                    p_opt: list[str] | None = None
+                    if len(pcols) > 0:
+                        p_opt = pcols
+                    o_opt: list[str] | None = None
+                    if len(ocols) > 0:
+                        o_opt = ocols
+                    cur_p = plan_add_window(
+                        cur_p, p_opt, o_opt, oasc,
+                        [WindowOpSpec(wkind, tcol_w, out_wnm, off_w)]
+                    )
+                    win_col_names.append(out_wnm)
+                else:
+                    win_col_names.append("")
+                wi = wi + 1
+            scope = _SqlScope(cur_p.collect_schema(), "__win")
+
+        # 5. GROUP BY / Aggregates / HAVING
+        agg_col: _SqlAggCollector = _SqlAggCollector()
+        is_ungrouped_agg: bool = False
+        if has_agg:
+            gkeys: list[str] = []
+            if len(sel.group_by) == 0:
+                is_ungrouped_agg = True
+                first_col: str = cur_p.collect_schema().field_at(0).name()
+                grp_const: ColExpr = col(first_col).is_null().and_(col(first_col).is_not_null()).alias("__sql_grp_k")
+                cur_p = plan_add_with_columns(cur_p, [grp_const])
+                gkeys.append("__sql_grp_k")
+            else:
+                gi: int = 0
+                while gi < len(sel.group_by):
+                    ge: SqlExpr = sel.group_by[gi]
+                    if ge.kind == "col":
+                        gkeys.append(scope.resolve(ge.table_ref, ge.name, ge.line, ge.col))
+                    else:
+                        gk_nm: str = "__sql_gkey_" + str(gi)
+                        gce: ColExpr = _lower_expr(ge, scope, pos_params, named_params, None, None)
+                        cur_p = plan_add_with_columns(cur_p, [gce.alias(gk_nm)])
+                        gkeys.append(gk_nm)
+                    gi = gi + 1
+
+            # Collect aggregates from SELECT and HAVING
+            sel_lowered: list[ColExpr] = []
+            si_a: int = 0
+            while si_a < len(sel.items):
+                it_a: SqlSelectItem = sel.items[si_a]
+                if it_a.expr.kind == "star":
+                    raise SqlError("SELECT * cannot be used with GROUP BY")
+                sel_lowered.append(_lower_expr(it_a.expr, scope, pos_params, named_params, None, agg_col))
+                si_a = si_a + 1
+            hav_lowered: ColExpr | None = None
+            if sel.having_expr != None:
+                hav_lowered = _lower_expr(sel.having_expr, scope, pos_params, named_params, None, agg_col)
+
+            if len(agg_col.pre_exprs) > 0:
+                cur_p = plan_add_with_columns(cur_p, agg_col.pre_exprs)
+            cur_p = plan_add_aggregate(cur_p, gkeys, None, agg_col.specs, False, True, 0)
+            scope = _SqlScope(cur_p.collect_schema(), "__agg")
+            if hav_lowered != None:
+                cur_p = plan_add_filter(cur_p, hav_lowered)
+
+            # Project SELECT items
+            proj_exprs: list[ColExpr] = []
+            out_names: list[str] = []
+            si_b: int = 0
+            while si_b < len(sel.items):
+                it_b: SqlSelectItem = sel.items[si_b]
+                ce_b: ColExpr = sel_lowered[si_b]
+                onm: str = it_b.alias if it_b.alias != "" else (it_b.expr.name if it_b.expr.kind == "col" else ce_b.output_name())
+                if onm == "":
+                    onm = "col_" + str(si_b)
+                proj_exprs.append(ce_b.alias(onm))
+                out_names.append(onm)
+                si_b = si_b + 1
+            # Keep ORDER BY columns if sorting before final projection
+            cur_p = plan_add_projection(cur_p, proj_exprs)
+            scope = _SqlScope(cur_p.collect_schema(), "__proj")
+        else:
+            # Non-aggregate SELECT projection
+            proj_exprs2: list[ColExpr] = []
+            extra_sort_cols: list[str] = []
+            seen_out: dict[str, bool] = {}
+            cur_fs: FrameSchema = cur_p.collect_schema()
+            si_c: int = 0
+            while si_c < len(sel.items):
+                it_c: SqlSelectItem = sel.items[si_c]
+                if it_c.expr.kind == "star":
+                    if it_c.expr.table_ref != "":
+                        tr_s: str = it_c.expr.table_ref
+                        if not (tr_s in scope.alias_cols):
+                            raise SqlError("unknown table alias '" + tr_s + "' in " + tr_s + ".*")
+                        am_s: dict[str, str] = scope.alias_cols[tr_s]
+                        for orig_k in am_s:
+                            proj_exprs2.append(col(am_s[orig_k]).alias(orig_k))
+                            seen_out[orig_k] = True
+                    else:
+                        fi_s: int = 0
+                        while fi_s < cur_fs.width():
+                            fn_s: str = cur_fs.field_at(fi_s).name()
+                            proj_exprs2.append(col(fn_s))
+                            seen_out[fn_s] = True
+                            fi_s = fi_s + 1
+                elif it_c.expr.kind == "window":
+                    wnm: str = win_col_names[si_c]
+                    proj_exprs2.append(col(wnm))
+                    seen_out[wnm] = True
+                else:
+                    ce_c: ColExpr = _lower_expr(it_c.expr, scope, pos_params, named_params, None, None)
+                    onm2: str = it_c.alias if it_c.alias != "" else (it_c.expr.name if it_c.expr.kind == "col" else ce_c.output_name())
+                    if onm2 == "":
+                        onm2 = "col_" + str(si_c)
+                    proj_exprs2.append(ce_c.alias(onm2))
+                    seen_out[onm2] = True
+                si_c = si_c + 1
+
+            # Include ORDER BY columns referenced from input but dropped by SELECT projection
+            if len(sel.order_by) > 0:
+                oi_k: int = 0
+                while oi_k < len(sel.order_by):
+                    oe_k: SqlOrderItem = sel.order_by[oi_k]
+                    if oe_k.expr.kind == "col" and (not (oe_k.expr.name in seen_out)):
+                        res_k: str = scope.resolve(oe_k.expr.table_ref, oe_k.expr.name, oe_k.expr.line, oe_k.expr.col)
+                        if not (res_k in seen_out):
+                            proj_exprs2.append(col(res_k))
+                            extra_sort_cols.append(res_k)
+                            seen_out[res_k] = True
+                    oi_k = oi_k + 1
+
+            cur_p = plan_add_projection(cur_p, proj_exprs2)
+            scope = _SqlScope(cur_p.collect_schema(), "__proj")
+
+            if sel.distinct:
+                cur_p = plan_add_distinct(cur_p)
+
+            if len(sel.order_by) > 0:
+                cur_p = self._apply_order_by(cur_p, scope, sel.order_by)
+
+            if len(extra_sort_cols) > 0:
+                # Drop extra sort-only columns after sorting
+                keep_cols: list[ColExpr] = []
+                fs_after: FrameSchema = cur_p.collect_schema()
+                ki_s: int = 0
+                while ki_s < fs_after.width():
+                    knm: str = fs_after.field_at(ki_s).name()
+                    is_ex: bool = False
+                    exi: int = 0
+                    while exi < len(extra_sort_cols):
+                        if extra_sort_cols[exi] == knm:
+                            is_ex = True
+                        exi = exi + 1
+                    if not is_ex:
+                        keep_cols.append(col(knm))
+                    ki_s = ki_s + 1
+                cur_p = plan_add_projection(cur_p, keep_cols)
+
+        if has_agg:
+            if sel.distinct:
+                cur_p = plan_add_distinct(cur_p)
+            if len(sel.order_by) > 0:
+                cur_p = self._apply_order_by(cur_p, scope, sel.order_by)
+
+        if sel.limit_val >= 0 or sel.offset_val > 0:
+            if sel.offset_val == 0:
+                cur_p = plan_add_limit(cur_p, sel.limit_val)
+            else:
+                lim_eff: int = sel.limit_val if sel.limit_val >= 0 else 1000000000
+                cur_p = plan_add_slice(cur_p, sel.offset_val, lim_eff)
+
+        bp_out: _BoundPlan = _BoundPlan(cur_p, scope)
+        bp_out.is_ungrouped_agg = is_ungrouped_agg
+        bp_out.agg_specs = agg_col.specs
+        return bp_out
+
+    def _apply_order_by(self: SqlRegistry, cur_p: LogicalPlan, scope: _SqlScope, ob: list[SqlOrderItem]) -> LogicalPlan:
+        by_cols: list[str] = []
+        asc_flags: list[bool] = []
+        nf: bool = False
+        i: int = 0
+        while i < len(ob):
+            item: SqlOrderItem = ob[i]
+            if item.expr.kind != "col":
+                raise SqlError("ORDER BY supports column/alias names (at line " + str(item.expr.line) + ", col " + str(item.expr.col) + ")")
+            if item.expr.table_ref != "" and (not (item.expr.table_ref in scope.alias_cols)) and scope.schema.index_of(item.expr.name) >= 0:
+                by_cols.append(item.expr.name)
+            else:
+                by_cols.append(scope.resolve(item.expr.table_ref, item.expr.name, item.expr.line, item.expr.col))
+            asc_flags.append(item.ascending)
+            if i == 0 and item.has_nulls_spec:
+                nf = item.nulls_first
+            i = i + 1
+        return plan_add_sort(cur_p, by_cols, asc_flags, nf)
+
+    def _lower_query_inner(
+        self: SqlRegistry,
+        q: SqlQuery,
+        outer_ctes: dict[str, _BoundPlan],
+        pos_params: list[SqlParam],
+        named_params: dict[str, SqlParam]
+    ) -> _BoundPlan:
+        ctes: dict[str, _BoundPlan] = {}
+        for k in outer_ctes:
+            ctes[k] = outer_ctes[k]
+        ci: int = 0
+        while ci < len(q.ctes):
+            cte: SqlCte = q.ctes[ci]
+            cbp: _BoundPlan = self._lower_query_inner(cte.query, ctes, pos_params, named_params)
+            ctes[cte.name] = cbp
+            ci = ci + 1
+
+        if len(q.branches) == 1:
+            return self._lower_select(q.branches[0], ctes, pos_params, named_params)
+
+        branch_plans: list[LogicalPlan] = []
+        bi: int = 0
+        while bi < len(q.branches):
+            bp: _BoundPlan = self._lower_select(q.branches[bi], ctes, pos_params, named_params)
+            branch_plans.append(bp.plan)
+            bi = bi + 1
+
+        # Fold UNION / UNION ALL left-to-right
+        cur_u: LogicalPlan = branch_plans[0]
+        ui: int = 1
+        while ui < len(branch_plans):
+            cur_u = plan_add_union([cur_u, branch_plans[ui]], "vertical")
+            if not q.union_all[ui - 1]:
+                cur_u = plan_add_distinct(cur_u)
+            ui = ui + 1
+
+        u_scope: _SqlScope = _SqlScope(cur_u.collect_schema(), "__union")
+        if len(q.order_by) > 0:
+            cur_u = self._apply_order_by(cur_u, u_scope, q.order_by)
+        if q.limit_val >= 0 or q.offset_val > 0:
+            if q.offset_val == 0:
+                cur_u = plan_add_limit(cur_u, q.limit_val)
+            else:
+                lim_eff: int = q.limit_val if q.limit_val >= 0 else 1000000000
+                cur_u = plan_add_slice(cur_u, q.offset_val, lim_eff)
+        return _BoundPlan(cur_u, u_scope)
+
+    def plan_sql_bound(
+        self: SqlRegistry,
+        sql: str,
+        pos_params: list[SqlParam] | None = None,
+        named_params: dict[str, SqlParam] | None = None,
+        limits: SqlLimits | None = None
+    ) -> _BoundPlan:
+        q: SqlQuery = parse_sql_query(sql, limits)
+        pp: list[SqlParam] = [] if pos_params == None else pos_params
+        np: dict[str, SqlParam] = {} if named_params == None else named_params
+        return self._lower_query_inner(q, {}, pp, np)
+
+def plan_sql_with_registry(
+    reg: SqlRegistry,
+    sql: str,
+    pos_params: list[SqlParam] | None = None,
+    named_params: dict[str, SqlParam] | None = None,
+    limits: SqlLimits | None = None
+) -> LogicalPlan:
+    return reg.plan_sql_bound(sql, pos_params, named_params, limits).plan
+
+def explain_sql_with_registry(
+    reg: SqlRegistry,
+    sql: str,
+    pos_params: list[SqlParam] | None = None,
+    named_params: dict[str, SqlParam] | None = None,
+    optimized: bool = True,
+    limits: SqlLimits | None = None
+) -> str:
+    p: LogicalPlan = plan_sql_with_registry(reg, sql, pos_params, named_params, limits)
+    if optimized:
+        opt_p: LogicalPlan = optimize_plan(p, None)
+        return opt_p.explain_text()
+    return p.explain_text()
+
+def execute_sql_with_registry(
+    reg: SqlRegistry,
+    sql: str,
+    pos_params: list[SqlParam] | None = None,
+    named_params: dict[str, SqlParam] | None = None,
+    exec_opts: ExecutionOptions | None = None,
+    limits: SqlLimits | None = None,
+    cancel_token: CancelToken | None = None
+) -> RelTable:
+    bp: _BoundPlan = reg.plan_sql_bound(sql, pos_params, named_params, limits)
+    opt_p: LogicalPlan = optimize_plan(bp.plan, None)
+    rt: RelTable = RelTable(FrameSchema([]), [], 0)
+    if exec_opts != None or cancel_token != None:
+        ctx: QueryContext = QueryContext(exec_opts, 1, cancel_token)
+        rt = execute_plan_with_context(opt_p, ctx).table
+    else:
+        rt = execute_plan(opt_p).table
+
+    # SQL standard: ungrouped aggregate over 0 rows returns 1 row (COUNT=0, others=NULL)
+    if bp.is_ungrouped_agg and rt.row_count == 0 and len(bp.agg_specs) > 0:
+        out_fs: FrameSchema = rt.schema
+        out_cols: list[Series] = []
+        ci: int = 0
+        while ci < out_fs.width():
+            f: FrameField = out_fs.field_at(ci)
+            # Check if this output corresponds to a count aggregate
+            is_cnt: bool = False
+            if ci < len(bp.agg_specs):
+                sp: GroupAggSpec = bp.agg_specs[ci]
+                if sp.op == "count" or sp.op == "count_valid" or sp.op == "n_unique":
+                    is_cnt = True
+            if is_cnt:
+                out_cols.append(series_ints(f.name(), [0]))
+            else:
+                out_cols.append(series_all_null(f.name(), f.dtype(), 1))
+            ci = ci + 1
+        return RelTable(out_fs, out_cols, 1)
+    return rt

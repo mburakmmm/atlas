@@ -1,0 +1,58 @@
+# examples/lazy_optimizer_workflow.nox — Worked E2.4 LazyFrame + Optimizer + Explain + Profile example.
+# Run with: noxc run examples/lazy_optimizer_workflow.nox
+
+import nox.strings
+import atlas
+from atlas import (
+    FrameField, FrameSchema, DataFrame, RelTable,
+    ScanSourceSpec, LazyFrame, LazyCollectResult,
+    OptimizerConfig, ExecutionProfile,
+    dtype_int64, dtype_float64, dtype_utf8,
+    series_ints, series_floats, series_strs,
+    dataframe_from_series, lazy_frame, make_scan_spec, scan_lazy_source,
+    col, lit_int, lit_float, lit_str, expr_sum, expr_mean
+)
+
+# 1. Wide source (5 columns) backing a lazy Scan descriptor
+rt_wide: RelTable = RelTable(
+    FrameSchema([
+        FrameField("order_id", dtype_int64(), False),
+        FrameField("region", dtype_utf8(), False),
+        FrameField("amount", dtype_float64(), False),
+        FrameField("notes", dtype_utf8(), False),
+        FrameField("audit_tag", dtype_utf8(), False)
+    ]),
+    [
+        series_ints("order_id", [101, 102, 103, 104, 105]),
+        series_strs("region", ["EU", "US", "EU", "APAC", "EU"]),
+        series_floats("amount", [120.0, 80.0, 250.0, 300.0, 95.0]),
+        series_strs("notes", ["n1", "n2", "n3", "n4", "n5"]),
+        series_strs("audit_tag", ["a1", "a2", "a3", "a4", "a5"])
+    ],
+    5
+)
+scan_spec: ScanSourceSpec = make_scan_spec("memory", "orders_wide", "", rt_wide.schema, 5, 1024, True, True, True, True, rt_wide)
+
+# 2. Construct LazyFrame plan without scanning
+q: LazyFrame = (
+    scan_lazy_source(scan_spec)
+    .filter(col("region").eq_(lit_str("EU")))
+    .with_columns([col("amount").mul(lit_float(1.1)).alias("gross")])
+    .group_by(["region"])
+    .agg([expr_sum(col("gross")).alias("total_gross")])
+    .sort(["total_gross"], [False])
+    .limit(5)
+)
+
+# 3. Bounded schema planning + unoptimized vs optimized explain
+print("Planned schema cols=" + nox.strings.join(q.collect_schema().names(), ","))
+print(q.explain(False))
+print(q.explain(True))
+
+# 4. Compare unoptimized vs optimized decoded column counts via ExecutionProfile
+res_raw: LazyCollectResult = q.collect_with_profile(False)
+res_opt: LazyCollectResult = q.collect_with_profile(True)
+print("Unoptimized decoded_cols=" + str(res_raw.profile.decoded_columns_count))
+print("Optimized decoded_cols=" + str(res_opt.profile.decoded_columns_count))
+print(res_opt.profile.to_text())
+print("lazy_optimizer_workflow complete")

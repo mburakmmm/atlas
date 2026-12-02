@@ -1,0 +1,105 @@
+{
+  "phase": "E2.9",
+  "generated_at_utc": "2026-12-01T08:43:04.868749+00:00",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "backend": "llvm --release",
+  "results": [
+    {
+      "mode": "arrow_file_encode",
+      "rows": 50000,
+      "bytes": 1364346,
+      "throughput_mb_s": 72.7,
+      "min_ms": 17.608,
+      "median_ms": 17.898,
+      "p95_ms": 18.162,
+      "max_ms": 18.162,
+      "os_peak_rss_bytes": 14467072,
+      "checksum": 42294936
+    },
+    {
+      "mode": "arrow_file_decode",
+      "rows": 50000,
+      "bytes": 1364346,
+      "throughput_mb_s": 104.84,
+      "min_ms": 12.227,
+      "median_ms": 12.411,
+      "p95_ms": 13.084,
+      "max_ms": 13.084,
+      "os_peak_rss_bytes": 14483456,
+      "checksum": 50499999
+    },
+    {
+      "mode": "arrow_stream_encode",
+      "rows": 50000,
+      "bytes": 1363952,
+      "throughput_mb_s": 72.55,
+      "min_ms": 17.404,
+      "median_ms": 17.929,
+      "p95_ms": 18.276,
+      "max_ms": 18.276,
+      "os_peak_rss_bytes": 14401536,
+      "checksum": 42282767
+    },
+    {
+      "mode": "arrow_stream_decode",
+      "rows": 50000,
+      "bytes": 1363952,
+      "throughput_mb_s": 107.36,
+      "min_ms": 11.615,
+      "median_ms": 12.116,
+      "p95_ms": 12.401,
+      "max_ms": 12.401,
+      "os_peak_rss_bytes": 14499840,
+      "checksum": 50499999
+    },
+    {
+      "mode": "arrow_file_encode",
+      "rows": 100000,
+      "bytes": 2727626,
+      "throughput_mb_s": 72.65,
+      "min_ms": 35.19,
+      "median_ms": 35.806,
+      "p95_ms": 36.539,
+      "max_ms": 36.539,
+      "os_peak_rss_bytes": 27623424,
+      "checksum": 84556712
+    },
+    {
+      "mode": "arrow_file_decode",
+      "rows": 100000,
+      "bytes": 2727626,
+      "throughput_mb_s": 106.14,
+      "min_ms": 23.975,
+      "median_ms": 24.507,
+      "p95_ms": 25.258,
+      "max_ms": 25.258,
+      "os_peak_rss_bytes": 32800768,
+      "checksum": 100999999
+    },
+    {
+      "mode": "arrow_stream_encode",
+      "rows": 100000,
+      "bytes": 2727232,
+      "throughput_mb_s": 72.22,
+      "min_ms": 35.583,
+      "median_ms": 36.014,
+      "p95_ms": 37.017,
+      "max_ms": 37.017,
+      "os_peak_rss_bytes": 27607040,
+      "checksum": 84544447
+    },
+    {
+      "mode": "arrow_stream_decode",
+      "rows": 100000,
+      "bytes": 2727232,
+      "throughput_mb_s": 106.69,
+      "min_ms": 24.13,
+      "median_ms": 24.378,
+      "p95_ms": 24.714,
+      "max_ms": 24.714,
+      "os_peak_rss_bytes": 32964608,
+      "checksum": 100999999
+    }
+  ]
+}

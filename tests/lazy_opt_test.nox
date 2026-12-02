@@ -1,0 +1,354 @@
+# tests/lazy_opt_test.nox — Expansion II E2.4 LazyFrame, Plan DAG, Optimizer Passes, Forbidden Rewrite Guards & Profile Suite.
+# Verified across LLVM, QBE, and wasm32-wasi via atlas_core.
+# Includes >= 1000 seeded randomized differential plans (optimize=True vs optimize=False parity).
+
+import nox.test
+import nox.property
+from nox.property import Rng
+import values
+from values import float_nan, is_nan
+import atlas_core
+from atlas_core import (
+    DType, dtype_int64, dtype_float64, dtype_bool, dtype_utf8,
+    FrameField, FrameSchema, NullBitmap, bitmap_from_bools,
+    Series, DataFrame, RelTable, ListColumn, GroupAggSpec, WindowOpSpec,
+    series_ints, series_floats, series_bools, series_strs,
+    series_opt_ints, series_opt_floats, series_opt_strs,
+    dataframe_from_series,
+    col, lit_int, lit_float, lit_bool, lit_str, lit_null,
+    expr_sum, expr_mean, expr_min, expr_max, expr_count,
+    when, coalesce, udf_expr, UdfSpec,
+    ScanSourceSpec, PlanNode, LogicalPlan, make_scan_spec,
+    plan_to_json, plan_validate_serialized_json,
+    OptimizerConfig, OperatorProfile, ExecutionProfile,
+    LazyCollectResult, LazyGroupBy, LazyFrame,
+    lazy_frame, scan_lazy_source, concat_lazy,
+    PlanError, DTypeError, ColumnNotFoundError, ShapeError, SchemaError,
+    AggregationError, ResourceLimitError, UnsupportedFeatureError
+)
+
+def _abs_f_lt(a: float, b: float) -> float:
+    return (a - b) if a >= b else (b - a)
+
+def _frames_exact_equal(a: DataFrame, b: DataFrame) -> bool:
+    if a.height() != b.height() or a.width() != b.width():
+        return False
+    w: int = a.width()
+    n: int = a.height()
+    ci: int = 0
+    while ci < w:
+        sa: Series = a.column_at(ci)
+        sb: Series = b.column_at(ci)
+        if sa.name() != sb.name() or (not sa.dtype().equals(sb.dtype())):
+            return False
+        ri: int = 0
+        c_code: int = sa.dtype().id_code()
+        while ri < n:
+            if sa.is_null(ri) != sb.is_null(ri):
+                return False
+            if sa.is_valid(ri):
+                if c_code == 1:
+                    if sa.get_bool(ri) != sb.get_bool(ri):
+                        return False
+                elif c_code == 11:
+                    fa: float = sa.get_float(ri)
+                    fb: float = sb.get_float(ri)
+                    if is_nan(fa) != is_nan(fb):
+                        return False
+                    if (not is_nan(fa)) and _abs_f_lt(fa, fb) > 1e-12:
+                        return False
+                elif c_code == 12:
+                    if sa.get_str(ri) != sb.get_str(ri):
+                        return False
+                else:
+                    if sa.get_int(ri) != sb.get_int(ri):
+                        return False
+            ri = ri + 1
+        ci = ci + 1
+    return True
+
+def test_lazy_no_scan_on_plan_build_and_collect_schema() -> None:
+    # Build ScanSourceSpec WITH NO IN-MEMORY TABLE (if plan construction or collect_schema touched data, it would throw!)
+    fs: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("dept", dtype_utf8(), True),
+        FrameField("salary", dtype_float64(), True)
+    ])
+    spec: ScanSourceSpec = make_scan_spec("csv_lazy", "employees", "virtual://employees.csv", fs, 50000, 1200000)
+    lf: LazyFrame = (
+        scan_lazy_source(spec)
+        .filter(col("salary").gt(lit_float(1000.0)))
+        .with_columns([col("salary").mul(lit_float(1.1)).alias("adjusted")])
+        .select([col("dept"), col("adjusted")])
+        .group_by(["dept"])
+        .agg([expr_mean(col("adjusted")).alias("avg_adj")])
+        .sort(["avg_adj"], [False])
+        .limit(10)
+    )
+    # Bounded collect_schema succeeds with ZERO execution / ZERO scan!
+    planned_fs: FrameSchema = lf.collect_schema()
+    assert planned_fs.width() == 2
+    assert planned_fs.field_at(0).name() == "dept"
+    assert planned_fs.field_at(1).name() == "avg_adj"
+    assert planned_fs.field_at(1).dtype().equals(dtype_float64())
+
+    # Explain raw vs optimized + JSON explain + safe serialization without callbacks
+    txt_raw: str = lf.explain(False)
+    txt_opt: str = lf.explain(True)
+    assert "UNOPTIMIZED" in txt_raw
+    assert "OPTIMIZED" in txt_opt
+    assert "pushed_cols=" in txt_opt
+    assert "pushed_pred=" in txt_opt
+    assert "[top_k_fused]" in txt_opt
+
+    exp_json: str = lf.explain_json(True)
+    assert "\"rule_trace\"" in exp_json
+
+    plan_json: str = lf.to_json(True)
+    ver: str = plan_validate_serialized_json(plan_json)
+    assert ver == "atlas.plan.v1"
+
+    # Negative: missing column caught during bounded plan bind without touching data
+    bad_err: bool = False
+    try:
+        _bad: LazyFrame = scan_lazy_source(spec).filter(col("ghost").gt(lit_int(1)))
+    except ColumnNotFoundError:
+        bad_err = True
+    assert bad_err
+
+def test_pushdown_reduces_decoded_columns_and_scan_rows() -> None:
+    # 5-column wide source; query needs only `id` and `v` after filter on `k`
+    rt: RelTable = RelTable(
+        FrameSchema([
+            FrameField("id", dtype_int64(), False),
+            FrameField("k", dtype_utf8(), False),
+            FrameField("v", dtype_int64(), False),
+            FrameField("unused1", dtype_utf8(), False),
+            FrameField("unused2", dtype_float64(), False)
+        ]),
+        [
+            series_ints("id", [1, 2, 3, 4, 5, 6]),
+            series_strs("k", ["a", "b", "a", "b", "a", "c"]),
+            series_ints("v", [10, 20, 30, 40, 50, 60]),
+            series_strs("unused1", ["u1", "u2", "u3", "u4", "u5", "u6"]),
+            series_floats("unused2", [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+        ],
+        6
+    )
+    spec: ScanSourceSpec = make_scan_spec("memory", "wide_tbl", "", rt.schema, 6, 512, True, True, True, True, rt)
+    q: LazyFrame = (
+        scan_lazy_source(spec)
+        .filter(col("k").eq_(lit_str("a")))
+        .select([col("id"), col("v")])
+    )
+    res_unopt: LazyCollectResult = q.collect_with_profile(False)
+    res_opt: LazyCollectResult = q.collect_with_profile(True)
+
+    assert _frames_exact_equal(res_unopt.frame, res_opt.frame)
+    # Unoptimized decoded ALL 5 columns; optimized decoded ONLY 3 needed columns (`id`, `k`, `v`), skipping `unused1` and `unused2`!
+    assert res_unopt.profile.decoded_columns_count == 5
+    assert res_opt.profile.decoded_columns_count == 3
+    assert res_opt.profile.decoded_columns_count < res_unopt.profile.decoded_columns_count
+    assert res_opt.profile.total_elapsed_ns >= 0
+
+def test_duplicate_pure_scan_dedup_and_cse_cache_hit() -> None:
+    df: DataFrame = dataframe_from_series([
+        series_ints("id", [1, 2, 3]),
+        series_ints("val", [10, 20, 30])
+    ])
+    # Same DataFrameSource snapshot in two independent LazyFrame branches joined together
+    lf1: LazyFrame = lazy_frame(df)
+    lf2: LazyFrame = lazy_frame(df)
+    joined: LazyFrame = lf1.join(lf2, ["id"], None, None, "inner", "_r")
+    res_unopt: LazyCollectResult = joined.collect_with_profile(False)
+    res_opt: LazyCollectResult = joined.collect_with_profile(True)
+    assert _frames_exact_equal(res_unopt.frame, res_opt.frame)
+    assert res_opt.frame.height() == 3
+    # Pure source dedup hits memo cache on second join branch!
+    assert res_opt.profile.cache_hits >= 1
+    assert res_opt.profile.decoded_columns_count < res_unopt.profile.decoded_columns_count
+
+def test_constant_folding_and_3vl_boolean_simplification() -> None:
+    df: DataFrame = dataframe_from_series([
+        series_opt_ints("x", [1, 0, 5, 10], [True, False, True, True])
+    ])
+    # Kleene 3VL: (True & (x > 2)) OR (False & False) -> x > 2, while Null row stays rejected!
+    q: LazyFrame = (
+        lazy_frame(df)
+        .filter(
+            (lit_bool(True).and_(col("x").gt(lit_int(1 + 1))))
+            .or_(lit_bool(False).and_(col("x").eq_(lit_int(999))))
+        )
+        .select([col("x")])
+    )
+    r_unopt: DataFrame = q.collect(False)
+    r_opt: DataFrame = q.collect(True)
+    assert _frames_exact_equal(r_unopt, r_opt)
+    assert r_opt.height() == 2
+    assert r_opt.column("x").get_int(0) == 5
+
+    # NaN != Null preserved strictly across optimization
+    df_nan: DataFrame = dataframe_from_series([
+        series_opt_floats("f", [1.5, float_nan(), 0.0, 2.5], [True, True, False, True])
+    ])
+    qn: LazyFrame = lazy_frame(df_nan).filter(col("f").is_nan())
+    rn_u: DataFrame = qn.collect(False)
+    rn_o: DataFrame = qn.collect(True)
+    assert _frames_exact_equal(rn_u, rn_o)
+    assert rn_o.height() == 1
+
+def _double_fn(cols: list[Series]) -> Series:
+    s0: Series = cols[0]
+    vals: list[int] = []
+    i: int = 0
+    while i < s0.len():
+        vals.append(s0.get_int(i) * 2)
+        i = i + 1
+    return series_ints("dbl", vals)
+
+def test_forbidden_rewrites_negative_cases() -> None:
+    # 1. FORBIDDEN: Pushing filter on nullable right column below LEFT JOIN!
+    l_df: DataFrame = dataframe_from_series([series_ints("id", [1, 2]), series_strs("ln", ["a", "b"])])
+    r_df: DataFrame = dataframe_from_series([series_ints("id", [1]), series_ints("rv", [100])])
+    q_outer: LazyFrame = lazy_frame(l_df).join(lazy_frame(r_df), ["id"], None, None, "left").filter(col("rv").is_null())
+    # Must match Null row id=2! If optimizer falsely pushed `rv.is_null()` below left join into right table, unmatched row id=2 would have rv=Null only AFTER left join, or worse return 0 rows!
+    ro_u: DataFrame = q_outer.collect(False)
+    ro_o: DataFrame = q_outer.collect(True)
+    assert _frames_exact_equal(ro_u, ro_o)
+    assert ro_o.height() == 1
+    assert ro_o.column("id").get_int(0) == 2
+
+    # 2. FORBIDDEN: Pushing Limit before Sort!
+    s_df: DataFrame = dataframe_from_series([series_ints("v", [30, 10, 50, 20, 40])])
+    q_lim: LazyFrame = lazy_frame(s_df).sort(["v"], [True]).limit(2)
+    rl_u: DataFrame = q_lim.collect(False)
+    rl_o: DataFrame = q_lim.collect(True)
+    assert _frames_exact_equal(rl_u, rl_o)
+    assert rl_o.column("v").get_int(0) == 10
+    assert rl_o.column("v").get_int(1) == 20
+
+    # 3. FORBIDDEN: Exception visibility change!
+    # Row 0 has z=0, row 1 has z=2. WithColumns computes (10 // z) BEFORE Filter(z > 0).
+    # Optimizer MUST NOT drop or reorder Filter(z > 0) below WithColumns(10 // z), so BOTH optimized & unoptimized MUST raise AggregationError!
+    e_df: DataFrame = dataframe_from_series([series_ints("z", [0, 2])])
+    q_err: LazyFrame = (
+        lazy_frame(e_df)
+        .with_columns([lit_int(10).floordiv(col("z")).alias("divz")])
+        .filter(col("z").gt(lit_int(0)))
+        .select([col("z")])
+    )
+    err_unopt: bool = False
+    err_opt: bool = False
+    try:
+        _eu: DataFrame = q_err.collect(False)
+    except AggregationError:
+        err_unopt = True
+    try:
+        _eo: DataFrame = q_err.collect(True)
+    except AggregationError:
+        err_opt = True
+    assert err_unopt and err_opt
+
+    # 4. FORBIDDEN: Moving filter past UdfBarrier + rejecting callback serialization
+    uspec: UdfSpec = UdfSpec("dbl", [dtype_int64()], dtype_int64(), _double_fn, False, False, False, True)
+    udf_df: DataFrame = dataframe_from_series([series_ints("k", [1, 2, 3])])
+    q_udf: LazyFrame = (
+        lazy_frame(udf_df)
+        .with_udf_barrier(uspec, ["k"], True, True)
+        .filter(col("k").gt(lit_int(1)))
+    )
+    ru_u: DataFrame = q_udf.collect(False)
+    ru_o: DataFrame = q_udf.collect(True)
+    assert _frames_exact_equal(ru_u, ru_o)
+    assert ru_o.column("dbl").get_int(0) == 4
+
+    ser_err: bool = False
+    try:
+        _bad_s: str = q_udf.to_json(False)
+    except PlanError:
+        ser_err = True
+    assert ser_err
+
+    # Also test plan_validate_serialized_json rejects tampered callback payload & invalid version
+    tamper_err: bool = False
+    try:
+        _tv: str = plan_validate_serialized_json("{\"version\":\"atlas.plan.v1\",\"nodes\":[{\"kind\":\"Scan\",\"has_callback\":true}]}")
+    except PlanError:
+        tamper_err = True
+    assert tamper_err
+
+def test_randomized_1000_seeded_plans_optimize_parity() -> None:
+    # Build deterministic base DataFrames covering ints, floats, strings, nulls
+    rng: Rng = Rng(20260417, 100)
+    t_left: DataFrame = dataframe_from_series([
+        series_opt_ints("id", [1, 2, 3, 2, 4, 0, 5, 1], [True, True, True, True, True, False, True, True]),
+        series_strs("grp", ["A", "B", "A", "B", "C", "A", "C", "B"]),
+        series_ints("x", [10, -5, 25, 0, 15, 7, 30, 12]),
+        series_floats("w", [1.5, 2.5, 3.0, 4.0, 5.5, 6.0, 7.5, 8.0])
+    ])
+    t_right: DataFrame = dataframe_from_series([
+        series_ints("id", [1, 2, 4, 6]),
+        series_ints("tag", [100, 200, 400, 600])
+    ])
+    rt_left: RelTable = RelTable(t_left.schema(), t_left.columns(), t_left.height())
+    spec_left: ScanSourceSpec = make_scan_spec("memory", "rand_l", "", rt_left.schema, 8, 512, True, True, True, True, rt_left)
+
+    trial: int = 0
+    while trial < 1050:
+        use_scan: bool = (rng.int_range(0, 1) == 0)
+        lf: LazyFrame = scan_lazy_source(spec_left) if use_scan else lazy_frame(t_left)
+
+        # Optional 3VL/const-fold filter
+        f_mode: int = rng.int_range(0, 4)
+        thresh: int = rng.int_range(-5, 20)
+        if f_mode == 0:
+            lf = lf.filter(col("x").gt(lit_int(thresh)))
+        elif f_mode == 1:
+            lf = lf.filter(lit_bool(True).and_(col("x").gte(lit_int(thresh))))
+        elif f_mode == 2:
+            lf = lf.filter(col("id").is_not_null().or_(col("x").lt(lit_int(thresh))))
+        elif f_mode == 3:
+            lf = lf.filter(col("x").gt(lit_int(thresh)).and_(col("w").gt(lit_float(2.0))))
+
+        # Optional WithColumns
+        if rng.int_range(0, 2) == 0:
+            c_add: int = rng.int_range(1, 5)
+            lf = lf.with_columns([col("x").add(lit_int(c_add)).alias("x2")])
+
+        # Optional Join OR GroupBy
+        op_mode: int = rng.int_range(0, 3)
+        if op_mode == 0:
+            j_how: str = "inner" if (rng.int_range(0, 1) == 0) else "left"
+            lf = lf.join(lazy_frame(t_right), ["id"], None, None, j_how, "_r")
+            if rng.int_range(0, 1) == 0:
+                lf = lf.filter(col("x").gt(lit_int(0)))
+        elif op_mode == 1:
+            lf = lf.group_by(["grp"], (rng.int_range(0, 1) == 0), True).agg([
+                expr_sum(col("x")).alias("sx"),
+                expr_mean(col("w")).alias("mw")
+            ])
+        elif op_mode == 2:
+            lf = lf.select([col("grp"), col("x"), col("w")])
+
+        # Optional Sort + Limit (tests Top-K fusion + Sort stability parity!)
+        if op_mode != 1:
+            if rng.int_range(0, 1) == 0:
+                lf = lf.sort(["x"], [rng.int_range(0, 1) == 0])
+        else:
+            lf = lf.sort(["grp"], [True])
+
+        if rng.int_range(0, 1) == 0:
+            lf = lf.limit(rng.int_range(1, 6))
+
+        df_unopt: DataFrame = lf.collect(False)
+        df_opt: DataFrame = lf.collect(True)
+        assert _frames_exact_equal(df_unopt, df_opt), "Optimizer parity mismatch on seeded plan #" + str(trial)
+        trial = trial + 1
+
+test_lazy_no_scan_on_plan_build_and_collect_schema()
+test_pushdown_reduces_decoded_columns_and_scan_rows()
+test_duplicate_pure_scan_dedup_and_cse_cache_hit()
+test_constant_folding_and_3vl_boolean_simplification()
+test_forbidden_rewrites_negative_cases()
+test_randomized_1000_seeded_plans_optimize_parity()
+print("lazy_opt_test passed (1050 seeded differential plans + unit/negative guards)")

@@ -1,0 +1,90 @@
+# P-TYPES probe: enums, match, generics, type alias, walrus, optional narrowing, exception chaining
+
+enum TagKind:
+    IntKind
+    FloatKind
+    StrKind
+
+enum Payload:
+    Empty
+    Num(val: int)
+    Text(s: str)
+
+class LocalBox[T]:
+    item: T
+
+    def __init__(self: LocalBox, item: T) -> None:
+        self.item = item
+
+    def get(self: LocalBox) -> T:
+        return self.item
+
+class Inner:
+    name: str
+    def __init__(self: Inner, name: str) -> None:
+        self.name = name
+
+class Outer:
+    inner: Inner | None
+    def __init__(self: Outer, inner: Inner | None) -> None:
+        self.inner = inner
+
+type IntPair = list[int]
+
+class ProbeErrA(Exception):
+    pass
+
+class ProbeErrB(Exception):
+    pass
+
+def classify(k: TagKind) -> int:
+    match k:
+        case TagKind.IntKind:
+            return 10
+        case TagKind.FloatKind:
+            return 20
+        case TagKind.StrKind:
+            return 30
+
+def unpack_payload(p: Payload) -> str:
+    match p:
+        case Payload.Empty:
+            return "empty"
+        case Payload.Num(v):
+            return "num:" + str(v)
+        case Payload.Text(s):
+            return "text:" + s
+
+def run_probe() -> None:
+    assert classify(TagKind.FloatKind) == 20, "unit enum match failed"
+    assert unpack_payload(Payload.Num(42)) == "num:42", "data enum match failed"
+    assert unpack_payload(Payload.Text("ok")) == "text:ok", "data enum text failed"
+
+    b: LocalBox[int] = LocalBox[int](99)
+    assert b.get() == 99, "local generic box failed"
+
+    pair: IntPair = [1, 2]
+    assert len(pair) == 2, "type alias failed"
+
+    # walrus / short decl inside fn (note `:=` works only inside functions/methods)
+    x := 7
+    assert x == 7, "short decl failed"
+
+    # attribute optional narrowing
+    o: Outer = Outer(Inner("atlas"))
+    if o.inner is not None:
+        assert o.inner.name == "atlas", "attr optional narrowing failed"
+
+    # exception chaining
+    caught: str = ""
+    try:
+        try:
+            raise ProbeErrA("root cause")
+        except ProbeErrA as a:
+            raise ProbeErrB("outer wrap") from a
+    except ProbeErrB as b_err:
+        caught = b_err.cause
+    assert caught == "root cause", "exception cause failed: " + caught
+    print("P-TYPES OK")
+
+run_probe()

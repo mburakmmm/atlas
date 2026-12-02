@@ -1,0 +1,1959 @@
+# df_kernels.nox — Expansion II vectorized compute kernels, Semantic Registry,
+# checked arithmetic, Kleene 3VL boolean logic, string/temporal/decimal/stats kernels,
+# and scalar reference oracles for differential testing.
+# Pure Nox, 100% freestanding & wasm32-wasi portable (fast-math OFF, zero per-Cell boxing in numeric hot paths).
+
+__all__: list[str] = [
+    "KernelMeta", "TryCastResult", "semantic_registry_lookup",
+    "checked_floordiv_int64", "checked_mod_int64",
+    "kernel_binary_arith", "scalar_oracle_binary_arith",
+    "kernel_unary_math", "scalar_oracle_unary_math",
+    "kernel_clip", "kernel_round",
+    "kernel_compare", "scalar_oracle_compare",
+    "kernel_kleene_and", "kernel_kleene_or", "kernel_kleene_not",
+    "kernel_is_null", "kernel_is_not_null", "kernel_is_nan", "kernel_is_not_nan", "kernel_is_finite",
+    "kernel_fill_null", "kernel_fill_nan",
+    "kernel_sum", "kernel_mean", "kernel_min", "kernel_max",
+    "kernel_variance", "kernel_std", "kernel_count_valid", "kernel_count_rows",
+    "kernel_any", "kernel_all", "kernel_cumsum", "kernel_diff",
+    "kernel_str_len", "kernel_str_byte_len", "kernel_str_contains", "kernel_str_starts_with", "kernel_str_ends_with",
+    "kernel_str_trim", "kernel_str_casefold", "kernel_str_tr_lower", "kernel_str_tr_upper",
+    "kernel_str_replace", "kernel_str_slice", "kernel_str_split", "kernel_str_concat", "kernel_str_regex_match",
+    "kernel_dt_part",
+    "kernel_where", "kernel_coalesce", "kernel_cast", "kernel_try_cast",
+    "mask_to_selection_indices", "series_filter_mask", "stable_sort_indices_multi"
+]
+
+import nox.mathx
+import nox.decimal
+from nox.decimal import Decimal
+import nox.strings
+import nox.regex
+import nox.time
+import errors
+from errors import AtlasError, DTypeError, ShapeError, TypeConversionError, AggregationError, UnsupportedFeatureError, ResourceLimitError, SortError
+import values
+from values import checked_add_int64, checked_sub_int64, checked_mul_int64, checked_div_int64, is_nan, is_inf, float_nan, INT64_MIN
+import df_types
+from df_types import (
+    DType, dtype_null, dtype_bool, dtype_int64, dtype_float64, dtype_utf8, dtype_decimal,
+    dtype_datetime, checked_mul_nonneg, bitmap_all_valid
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray, IntColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, DecimalColumnBuilder, default_chunk_rows, chunk_from_ints, chunk_from_floats
+)
+import df_series
+from df_series import Series, series_from_chunked, series_all_null, series_ints, series_floats, series_bools
+
+# --- 1. Semantic Registry ---
+
+class KernelMeta:
+    op_name: str
+    accepted_dtypes: str
+    result_dtype: str
+    broadcast_rule: str
+    null_policy: str
+    nan_policy: str
+    overflow_policy: str
+    ordering: str
+    empty_policy: str
+    deterministic: bool
+    error_class: str
+    streaming_state_bytes: int
+    pushdown_safe: bool
+
+    def __init__(
+        self: KernelMeta,
+        op_name: str,
+        accepted_dtypes: str,
+        result_dtype: str,
+        broadcast_rule: str,
+        null_policy: str,
+        nan_policy: str,
+        overflow_policy: str,
+        ordering: str,
+        empty_policy: str,
+        deterministic: bool,
+        error_class: str,
+        streaming_state_bytes: int,
+        pushdown_safe: bool
+    ) -> None:
+        self.op_name = op_name
+        self.accepted_dtypes = accepted_dtypes
+        self.result_dtype = result_dtype
+        self.broadcast_rule = broadcast_rule
+        self.null_policy = null_policy
+        self.nan_policy = nan_policy
+        self.overflow_policy = overflow_policy
+        self.ordering = ordering
+        self.empty_policy = empty_policy
+        self.deterministic = deterministic
+        self.error_class = error_class
+        self.streaming_state_bytes = streaming_state_bytes
+        self.pushdown_safe = pushdown_safe
+
+def semantic_registry_lookup(op_name: str) -> KernelMeta:
+    if op_name == "add" or op_name == "sub" or op_name == "mul":
+        return KernelMeta(op_name, "Int*|UInt*|Float64|Decimal", "promoted_numeric", "scalar_or_len1", "propagate_null", "ieee754", "checked_i64_or_promote_f64", "preserve", "empty_empty", True, "TypeConversionError/DTypeError", 0, True)
+    if op_name == "div":
+        return KernelMeta("div", "Int*|UInt*|Float64", "Float64", "scalar_or_len1", "propagate_null", "ieee754_div0_inf_nan", "checked_zero", "preserve", "empty_empty", True, "AggregationError/DTypeError", 0, True)
+    if op_name == "floordiv" or op_name == "mod":
+        return KernelMeta(op_name, "Int*|UInt*", "Int64", "scalar_or_len1", "propagate_null", "n/a", "checked_MIN_neg1_and_zero", "preserve", "empty_empty", True, "AggregationError", 0, True)
+    if op_name == "and" or op_name == "or" or op_name == "not":
+        return KernelMeta(op_name, "Bool", "Bool", "scalar_or_len1", "kleene_3vl", "n/a", "none", "preserve", "empty_empty", True, "DTypeError", 0, True)
+    if op_name == "eq" or op_name == "neq" or op_name == "lt" or op_name == "lte" or op_name == "gt" or op_name == "gte":
+        return KernelMeta(op_name, "ComparableSameFamily", "Bool", "scalar_or_len1", "3vl_unknown_null", "ieee754_nan_unordered", "none", "preserve", "empty_empty", True, "DTypeError", 0, True)
+    if op_name == "is_null" or op_name == "is_not_null" or op_name == "is_nan" or op_name == "is_finite":
+        return KernelMeta(op_name, "Any/Float64", "Bool(non_null)", "elementwise", "explicit_non_null_bool", "NaN!=Null", "none", "preserve", "empty_empty", True, "DTypeError", 0, True)
+    if op_name == "sum" or op_name == "mean" or op_name == "min" or op_name == "max" or op_name == "variance" or op_name == "std":
+        return KernelMeta(op_name, "Numeric", "scalar_1row", "reduction", "skip_null", "propagate_ieee754", "checked_i64_sum", "order_independent_neumaier_welford", "null_on_empty_or_insufficient_ddof", True, "AggregationError/DTypeError", 64, False)
+    if op_name == "cumsum" or op_name == "diff":
+        return KernelMeta(op_name, "Int*|Float64", "Int64|Float64", "elementwise", "null_propagated_or_skipped_state", "ieee754", "checked_i64", "row_order_dependent", "empty_empty", True, "DTypeError", 16, False)
+    if nox.strings.starts_with(op_name, "str_"):
+        return KernelMeta(op_name, "Utf8", "Utf8|Bool|Int64", "scalar_or_len1", "propagate_null", "n/a", "none", "preserve", "empty_empty", True, "DTypeError/ResourceLimitError", 0, True)
+    if nox.strings.starts_with(op_name, "dt_"):
+        return KernelMeta(op_name, "DateTime|Date", "Int64", "elementwise", "propagate_null", "n/a", "none", "preserve", "empty_empty", True, "DTypeError", 0, True)
+    return KernelMeta(op_name, "Any", "Any", "explicit", "explicit", "explicit", "explicit", "preserve", "empty_empty", True, "DTypeError", 0, False)
+
+# --- 2. Checked Integer FloorDiv / Mod (fast-math OFF) ---
+
+def checked_floordiv_int64(a: int, b: int, ctx: str) -> int:
+    if b == 0:
+        raise AggregationError(ctx + ": integer division by zero")
+    if a == INT64_MIN and b == -1:
+        raise AggregationError(ctx + ": int64 overflow on INT64_MIN // -1")
+    return a // b
+
+def checked_mod_int64(a: int, b: int, ctx: str) -> int:
+    if b == 0:
+        raise AggregationError(ctx + ": integer modulo by zero")
+    if a == INT64_MIN and b == -1:
+        raise AggregationError(ctx + ": int64 overflow on INT64_MIN % -1")
+    return a % b
+
+def _broadcast_check(na: int, nb: int, ctx: str) -> int:
+    if na == nb:
+        return na
+    if na == 1 and nb >= 0:
+        return nb
+    if nb == 1 and na >= 0:
+        return na
+    raise ShapeError(ctx + ": incompatible broadcast lengths " + str(na) + " vs " + str(nb))
+
+def _resolve_idx(i: int, n: int) -> int:
+    if n == 1:
+        return 0
+    return i
+
+def _is_int_family(dt: DType) -> bool:
+    return dt.is_signed_int() or (dt.is_unsigned_int() and dt.id_code() != 9)
+
+def _abs_float(x: float) -> float:
+    if x < 0.0:
+        return -x
+    return x
+
+def _round_half_even(x: float, decimals: int) -> float:
+    if is_nan(x) or is_inf(x):
+        return x
+    if decimals < 0 or decimals > 12:
+        raise DTypeError("round decimals out of range [0..12]: " + str(decimals))
+    scale: float = 1.0
+    i: int = 0
+    while i < decimals:
+        scale = scale * 10.0
+        i = i + 1
+    scaled: float = x * scale
+    if scaled >= 0.0:
+        fl: float = nox.mathx.floor(scaled)
+        frac: float = scaled - fl
+        if frac > 0.5:
+            return (fl + 1.0) / scale
+        if frac < 0.5:
+            return fl / scale
+        if (int(fl) % 2) != 0:
+            return (fl + 1.0) / scale
+        return fl / scale
+    cl: float = nox.mathx.ceil(scaled)
+    frac2: float = cl - scaled
+    if frac2 > 0.5:
+        return (cl - 1.0) / scale
+    if frac2 < 0.5:
+        return cl / scale
+    if (int(-cl) % 2) != 0:
+        return (cl - 1.0) / scale
+    return cl / scale
+
+# --- 3. Numeric Binary Kernels + Scalar Reference Oracle ---
+
+def scalar_oracle_binary_arith(op: str, a: Series, b: Series) -> Series:
+    """Reference element-by-element scalar oracle for differential testing."""
+    n: int = _broadcast_check(a.len(), b.len(), "scalar_oracle_binary_arith(" + op + ")")
+    da: DType = a.dtype()
+    db: DType = b.dtype()
+    if da.id_code() == 16 and db.id_code() == 16:
+        dec_b: DecimalColumnBuilder = DecimalColumnBuilder(da, n)
+        i0: int = 0
+        while i0 < n:
+            ia0: int = _resolve_idx(i0, a.len())
+            ib0: int = _resolve_idx(i0, b.len())
+            if a.is_null(ia0) or b.is_null(ib0):
+                dec_b.append_null()
+            elif op == "add":
+                dec_b.append_decimal(a.get_decimal(ia0) + b.get_decimal(ib0))
+            elif op == "sub":
+                dec_b.append_decimal(a.get_decimal(ia0) - b.get_decimal(ib0))
+            elif op == "mul":
+                dec_b.append_decimal(a.get_decimal(ia0) * b.get_decimal(ib0))
+            else:
+                raise UnsupportedFeatureError("Decimal binary op unsupported: " + op)
+            i0 = i0 + 1
+        return series_from_chunked(a.name(), ChunkedArray(da, [dec_b.finish()]).rechunk(default_chunk_rows()))
+
+    if not (_is_int_family(da) or da.id_code() == 11) or not (_is_int_family(db) or db.id_code() == 11):
+        raise DTypeError("numeric binary op '" + op + "' incompatible dtypes: " + da.name() + ", " + db.name())
+
+    use_float: bool = (op == "div") or (op == "pow") or (da.id_code() == 11) or (db.id_code() == 11)
+    if use_float:
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        i1: int = 0
+        while i1 < n:
+            ia1: int = _resolve_idx(i1, a.len())
+            ib1: int = _resolve_idx(i1, b.len())
+            if a.is_null(ia1) or b.is_null(ib1):
+                fb.append_null()
+            else:
+                va: float = a.get_float(ia1)
+                vb: float = b.get_float(ib1)
+                if op == "add":
+                    fb.append_float(va + vb)
+                elif op == "sub":
+                    fb.append_float(va - vb)
+                elif op == "mul":
+                    fb.append_float(va * vb)
+                elif op == "div":
+                    if vb == 0.0:
+                        raise AggregationError("float division by zero in strict div")
+                    fb.append_float(va / vb)
+                elif op == "pow":
+                    fb.append_float(nox.mathx.pow(va, vb))
+                else:
+                    raise DTypeError("unsupported float binary op: " + op)
+            i1 = i1 + 1
+        return series_from_chunked(a.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+    ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+    i2: int = 0
+    while i2 < n:
+        ia2: int = _resolve_idx(i2, a.len())
+        ib2: int = _resolve_idx(i2, b.len())
+        if a.is_null(ia2) or b.is_null(ib2):
+            ib.append_null()
+        else:
+            x: int = a.get_int(ia2)
+            y: int = b.get_int(ib2)
+            if op == "add":
+                ib.append_int(checked_add_int64(x, y, "kernel.add"))
+            elif op == "sub":
+                ib.append_int(checked_sub_int64(x, y, "kernel.sub"))
+            elif op == "mul":
+                ib.append_int(checked_mul_int64(x, y, "kernel.mul"))
+            elif op == "floordiv":
+                ib.append_int(checked_floordiv_int64(x, y, "kernel.floordiv"))
+            elif op == "mod":
+                ib.append_int(checked_mod_int64(x, y, "kernel.mod"))
+            else:
+                raise DTypeError("unsupported integer binary op: " + op)
+        i2 = i2 + 1
+    return series_from_chunked(a.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_binary_arith(op: str, a: Series, b: Series) -> Series:
+    """Batch-dispatched vectorized arithmetic with fast single-chunk dense paths."""
+    n: int = _broadcast_check(a.len(), b.len(), "kernel_binary_arith(" + op + ")")
+    da: DType = a.dtype()
+    db: DType = b.dtype()
+    ca_arr: ChunkedArray = a.chunked()
+    cb_arr: ChunkedArray = b.chunked()
+    # Fast dense batch path when both are single dense int64 or float64 chunks with 0 nulls and equal len
+    if (
+        ca_arr.num_chunks() == 1 and cb_arr.num_chunks() == 1
+        and a.len() == b.len() and a.null_count() == 0 and b.null_count() == 0
+    ):
+        ck_a: ColChunk = ca_arr.chunk(0)
+        ck_b: ColChunk = cb_arr.chunk(0)
+        if _is_int_family(da) and _is_int_family(db) and op != "div" and op != "pow":
+            ra: list[int] = ck_a.raw_ints_unsafe()
+            rb: list[int] = ck_b.raw_ints_unsafe()
+            out_i: list[int] = [0] * n
+            k: int = 0
+            if op == "add":
+                while k < n:
+                    out_i[k] = checked_add_int64(ra[k], rb[k], "kernel.add")
+                    k = k + 1
+            elif op == "sub":
+                while k < n:
+                    out_i[k] = checked_sub_int64(ra[k], rb[k], "kernel.sub")
+                    k = k + 1
+            elif op == "mul":
+                while k < n:
+                    out_i[k] = checked_mul_int64(ra[k], rb[k], "kernel.mul")
+                    k = k + 1
+            elif op == "floordiv":
+                while k < n:
+                    out_i[k] = checked_floordiv_int64(ra[k], rb[k], "kernel.floordiv")
+                    k = k + 1
+            elif op == "mod":
+                while k < n:
+                    out_i[k] = checked_mod_int64(ra[k], rb[k], "kernel.mod")
+                    k = k + 1
+            else:
+                return scalar_oracle_binary_arith(op, a, b)
+            return series_ints(a.name(), out_i)
+
+        if da.id_code() == 11 and db.id_code() == 11 and (op == "add" or op == "sub" or op == "mul" or op == "div" or op == "pow"):
+            fa: list[float] = ck_a.raw_floats_unsafe()
+            fb: list[float] = ck_b.raw_floats_unsafe()
+            out_f: list[float] = [0.0] * n
+            k2: int = 0
+            if op == "add":
+                while k2 < n:
+                    out_f[k2] = fa[k2] + fb[k2]
+                    k2 = k2 + 1
+            elif op == "sub":
+                while k2 < n:
+                    out_f[k2] = fa[k2] - fb[k2]
+                    k2 = k2 + 1
+            elif op == "mul":
+                while k2 < n:
+                    out_f[k2] = fa[k2] * fb[k2]
+                    k2 = k2 + 1
+            elif op == "div":
+                while k2 < n:
+                    dv: float = fb[k2]
+                    if dv == 0.0:
+                        raise AggregationError("float division by zero in strict div")
+                    out_f[k2] = fa[k2] / dv
+                    k2 = k2 + 1
+            elif op == "pow":
+                while k2 < n:
+                    out_f[k2] = nox.mathx.pow(fa[k2], fb[k2])
+                    k2 = k2 + 1
+            return series_floats(a.name(), out_f)
+
+    # Chunk-level dense scalar-broadcast fast path (`a op scalar` across all chunks with 0 nulls)
+    if n > 0 and b.len() == 1 and b.null_count() == 0 and a.null_count() == 0:
+        if _is_int_family(da) and _is_int_family(db) and op != "div" and op != "pow":
+            sv_i: int = b.get_int(0)
+            out_chunks_i: list[ColChunk] = []
+            ci_a: int = 0
+            nc_a: int = ca_arr.num_chunks()
+            while ci_a < nc_a:
+                ck_ai: ColChunk = ca_arr.chunk(ci_a)
+                clen: int = ck_ai.len()
+                raw_i: list[int] = ck_ai.raw_ints_unsafe()
+                oi: list[int] = [0] * clen
+                ki: int = 0
+                if op == "add":
+                    while ki < clen:
+                        oi[ki] = checked_add_int64(raw_i[ki], sv_i, "kernel.add")
+                        ki = ki + 1
+                elif op == "sub":
+                    while ki < clen:
+                        oi[ki] = checked_sub_int64(raw_i[ki], sv_i, "kernel.sub")
+                        ki = ki + 1
+                elif op == "mul":
+                    while ki < clen:
+                        oi[ki] = checked_mul_int64(raw_i[ki], sv_i, "kernel.mul")
+                        ki = ki + 1
+                elif op == "floordiv":
+                    while ki < clen:
+                        oi[ki] = checked_floordiv_int64(raw_i[ki], sv_i, "kernel.floordiv")
+                        ki = ki + 1
+                elif op == "mod":
+                    while ki < clen:
+                        oi[ki] = checked_mod_int64(raw_i[ki], sv_i, "kernel.mod")
+                        ki = ki + 1
+                else:
+                    return scalar_oracle_binary_arith(op, a, b)
+                out_chunks_i.append(chunk_from_ints(dtype_int64(), oi))
+                ci_a = ci_a + 1
+            return series_from_chunked(a.name(), ChunkedArray(dtype_int64(), out_chunks_i))
+
+        if (da.id_code() == 11 or _is_int_family(da)) and (db.id_code() == 11 or _is_int_family(db)) and da.id_code() == 11 and (op == "add" or op == "sub" or op == "mul" or op == "div" or op == "pow"):
+            sv_f: float = b.get_float(0)
+            if op == "div" and sv_f == 0.0:
+                raise AggregationError("float division by zero in strict div")
+            out_chunks_f: list[ColChunk] = []
+            ci_f: int = 0
+            nc_f: int = ca_arr.num_chunks()
+            while ci_f < nc_f:
+                ck_af: ColChunk = ca_arr.chunk(ci_f)
+                clen_f: int = ck_af.len()
+                raw_f: list[float] = ck_af.raw_floats_unsafe()
+                of: list[float] = [0.0] * clen_f
+                kf: int = 0
+                if op == "add":
+                    while kf < clen_f:
+                        of[kf] = raw_f[kf] + sv_f
+                        kf = kf + 1
+                elif op == "sub":
+                    while kf < clen_f:
+                        of[kf] = raw_f[kf] - sv_f
+                        kf = kf + 1
+                elif op == "mul":
+                    while kf < clen_f:
+                        of[kf] = raw_f[kf] * sv_f
+                        kf = kf + 1
+                elif op == "div":
+                    while kf < clen_f:
+                        of[kf] = raw_f[kf] / sv_f
+                        kf = kf + 1
+                else:
+                    while kf < clen_f:
+                        of[kf] = nox.mathx.pow(raw_f[kf], sv_f)
+                        kf = kf + 1
+                out_chunks_f.append(chunk_from_floats(of))
+                ci_f = ci_f + 1
+            return series_from_chunked(a.name(), ChunkedArray(dtype_float64(), out_chunks_f))
+
+    return scalar_oracle_binary_arith(op, a, b)
+
+# --- 4. Unary Math, Clip & Round Kernels ---
+
+def scalar_oracle_unary_math(op: str, s: Series) -> Series:
+    dt: DType = s.dtype()
+    n: int = s.len()
+    if dt.id_code() == 16 and (op == "abs" or op == "neg" or op == "sign"):
+        db: DecimalColumnBuilder = DecimalColumnBuilder(dt, n)
+        z: Decimal = nox.decimal.from_int(0)
+        i0: int = 0
+        while i0 < n:
+            if s.is_null(i0):
+                db.append_null()
+            else:
+                d: Decimal = s.get_decimal(i0)
+                if op == "abs":
+                    if d < z:
+                        db.append_decimal(z - d)
+                    else:
+                        db.append_decimal(d)
+                elif op == "neg":
+                    db.append_decimal(z - d)
+                else:
+                    if d > z:
+                        db.append_decimal(nox.decimal.from_int(1))
+                    elif d < z:
+                        db.append_decimal(nox.decimal.from_int(-1))
+                    else:
+                        db.append_decimal(z)
+            i0 = i0 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+
+    int_preserving: bool = _is_int_family(dt) and (op == "abs" or op == "neg" or op == "sign")
+    if int_preserving:
+        ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+        i1: int = 0
+        while i1 < n:
+            if s.is_null(i1):
+                ib.append_null()
+            else:
+                v: int = s.get_int(i1)
+                if op == "abs":
+                    if v == INT64_MIN:
+                        raise AggregationError("int64 abs overflow on INT64_MIN")
+                    if v < 0:
+                        ib.append_int(-v)
+                    else:
+                        ib.append_int(v)
+                elif op == "neg":
+                    if v == INT64_MIN:
+                        raise AggregationError("int64 neg overflow on INT64_MIN")
+                    ib.append_int(-v)
+                else:
+                    if v > 0:
+                        ib.append_int(1)
+                    elif v < 0:
+                        ib.append_int(-1)
+                    else:
+                        ib.append_int(0)
+            i1 = i1 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+
+    if not (_is_int_family(dt) or dt.id_code() == 11):
+        raise DTypeError("unary math '" + op + "' requires numeric dtype, got " + dt.name())
+    fb: FloatColumnBuilder = FloatColumnBuilder(n)
+    i2: int = 0
+    while i2 < n:
+        if s.is_null(i2):
+            fb.append_null()
+        else:
+            x: float = s.get_float(i2)
+            if op == "abs":
+                fb.append_float(_abs_float(x))
+            elif op == "neg":
+                fb.append_float(-x)
+            elif op == "sign":
+                if is_nan(x):
+                    fb.append_float(float_nan())
+                elif x > 0.0:
+                    fb.append_float(1.0)
+                elif x < 0.0:
+                    fb.append_float(-1.0)
+                else:
+                    fb.append_float(0.0)
+            elif op == "floor":
+                fb.append_float(nox.mathx.floor(x))
+            elif op == "ceil":
+                fb.append_float(nox.mathx.ceil(x))
+            elif op == "sqrt":
+                if x < 0.0:
+                    fb.append_float(float_nan())
+                else:
+                    fb.append_float(nox.mathx.sqrt(x))
+            elif op == "log":
+                if x <= 0.0:
+                    fb.append_float(float_nan())
+                else:
+                    fb.append_float(nox.mathx.log(x))
+            elif op == "exp":
+                fb.append_float(nox.mathx.exp(x))
+            else:
+                raise DTypeError("unknown unary math op: " + op)
+        i2 = i2 + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_unary_math(op: str, s: Series) -> Series:
+    return scalar_oracle_unary_math(op, s)
+
+def kernel_clip(s: Series, lo: float, hi: float) -> Series:
+    if lo > hi:
+        raise DTypeError("clip lower bound > upper bound")
+    dt: DType = s.dtype()
+    n: int = s.len()
+    if _is_int_family(dt):
+        ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+        loi: int = int(lo)
+        hii: int = int(hi)
+        i: int = 0
+        while i < n:
+            if s.is_null(i):
+                ib.append_null()
+            else:
+                v: int = s.get_int(i)
+                if v < loi:
+                    ib.append_int(loi)
+                elif v > hii:
+                    ib.append_int(hii)
+                else:
+                    ib.append_int(v)
+            i = i + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+    if dt.id_code() == 11:
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        j: int = 0
+        while j < n:
+            if s.is_null(j):
+                fb.append_null()
+            else:
+                fv: float = s.get_float(j)
+                if is_nan(fv):
+                    fb.append_float(float_nan())
+                elif fv < lo:
+                    fb.append_float(lo)
+                elif fv > hi:
+                    fb.append_float(hi)
+                else:
+                    fb.append_float(fv)
+            j = j + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    raise DTypeError("clip requires numeric dtype, got: " + dt.name())
+
+def kernel_round(s: Series, decimals: int = 0) -> Series:
+    dt: DType = s.dtype()
+    if dt.id_code() == 11 or _is_int_family(dt):
+        n: int = s.len()
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        i: int = 0
+        while i < n:
+            if s.is_null(i):
+                fb.append_null()
+            else:
+                fb.append_float(_round_half_even(s.get_float(i), decimals))
+            i = i + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    raise DTypeError("round requires Float64/Int dtype, got: " + dt.name())
+
+# --- 5. Comparisons (3VL Nulls) & Kleene Boolean Kernels ---
+
+def _cmp_float(op: str, x: float, y: float) -> bool:
+    if op == "eq":
+        return x == y
+    if op == "neq":
+        return x != y
+    if op == "lt":
+        return x < y
+    if op == "lte":
+        return x <= y
+    if op == "gt":
+        return x > y
+    if op == "gte":
+        return x >= y
+    raise DTypeError("unknown cmp op: " + op)
+
+def _cmp_int(op: str, x: int, y: int) -> bool:
+    if op == "eq":
+        return x == y
+    if op == "neq":
+        return x != y
+    if op == "lt":
+        return x < y
+    if op == "lte":
+        return x <= y
+    if op == "gt":
+        return x > y
+    if op == "gte":
+        return x >= y
+    raise DTypeError("unknown cmp op: " + op)
+
+def _cmp_str(op: str, x: str, y: str) -> bool:
+    if op == "eq":
+        return x == y
+    if op == "neq":
+        return x != y
+    if op == "lt":
+        return x < y
+    if op == "lte":
+        return x <= y
+    if op == "gt":
+        return x > y
+    if op == "gte":
+        return x >= y
+    raise DTypeError("unknown cmp op: " + op)
+
+def scalar_oracle_compare(op: str, a: Series, b: Series) -> Series:
+    """3VL comparisons: any comparison involving Null yields Null."""
+    n: int = _broadcast_check(a.len(), b.len(), "compare(" + op + ")")
+    da: DType = a.dtype()
+    db: DType = b.dtype()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+
+    if _is_int_family(da) and _is_int_family(db):
+        i: int = 0
+        while i < n:
+            ia: int = _resolve_idx(i, a.len())
+            ib: int = _resolve_idx(i, b.len())
+            if a.is_null(ia) or b.is_null(ib):
+                bb.append_null()
+            else:
+                bb.append_bool(_cmp_int(op, a.get_int(ia), b.get_int(ib)))
+            i = i + 1
+        return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+    if (_is_int_family(da) or da.id_code() == 11) and (_is_int_family(db) or db.id_code() == 11):
+        i2: int = 0
+        while i2 < n:
+            ia2: int = _resolve_idx(i2, a.len())
+            ib2: int = _resolve_idx(i2, b.len())
+            if a.is_null(ia2) or b.is_null(ib2):
+                bb.append_null()
+            else:
+                bb.append_bool(_cmp_float(op, a.get_float(ia2), b.get_float(ib2)))
+            i2 = i2 + 1
+        return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+    if (da.id_code() == 12 or da.id_code() == 17) and (db.id_code() == 12 or db.id_code() == 17):
+        i3: int = 0
+        while i3 < n:
+            ia3: int = _resolve_idx(i3, a.len())
+            ib3: int = _resolve_idx(i3, b.len())
+            if a.is_null(ia3) or b.is_null(ib3):
+                bb.append_null()
+            else:
+                bb.append_bool(_cmp_str(op, a.get_str(ia3), b.get_str(ib3)))
+            i3 = i3 + 1
+        return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+    if da.id_code() == 16 and db.id_code() == 16:
+        i4: int = 0
+        while i4 < n:
+            ia4: int = _resolve_idx(i4, a.len())
+            ib4: int = _resolve_idx(i4, b.len())
+            if a.is_null(ia4) or b.is_null(ib4):
+                bb.append_null()
+            else:
+                dx: Decimal = a.get_decimal(ia4)
+                dy: Decimal = b.get_decimal(ib4)
+                res_b: bool = False
+                if op == "eq":
+                    res_b = dx == dy
+                elif op == "neq":
+                    res_b = dx != dy
+                elif op == "lt":
+                    res_b = dx < dy
+                elif op == "lte":
+                    res_b = dx <= dy
+                elif op == "gt":
+                    res_b = dx > dy
+                elif op == "gte":
+                    res_b = dx >= dy
+                bb.append_bool(res_b)
+            i4 = i4 + 1
+        return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+    if da.is_temporal() and db.is_temporal() and da.equals(db):
+        i5: int = 0
+        while i5 < n:
+            ia5: int = _resolve_idx(i5, a.len())
+            ib5: int = _resolve_idx(i5, b.len())
+            if a.is_null(ia5) or b.is_null(ib5):
+                bb.append_null()
+            else:
+                bb.append_bool(_cmp_int(op, a.get_int(ia5), b.get_int(ib5)))
+            i5 = i5 + 1
+        return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+    if da.id_code() == 1 and db.id_code() == 1 and (op == "eq" or op == "neq"):
+        i6: int = 0
+        while i6 < n:
+            ia6: int = _resolve_idx(i6, a.len())
+            ib6: int = _resolve_idx(i6, b.len())
+            if a.is_null(ia6) or b.is_null(ib6):
+                bb.append_null()
+            else:
+                bx: bool = a.get_bool(ia6)
+                by: bool = b.get_bool(ib6)
+                if op == "eq":
+                    bb.append_bool(bx == by)
+                else:
+                    bb.append_bool(bx != by)
+            i6 = i6 + 1
+        return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+    raise DTypeError("incompatible comparison dtypes: " + da.name() + " " + op + " " + db.name())
+
+def _empty_u64_k() -> list[u64]:
+    return []
+
+def _empty_u8_k() -> list[u8]:
+    return []
+
+def _empty_dec_k() -> list[Decimal]:
+    return []
+
+def kernel_compare(op: str, a: Series, b: Series) -> Series:
+    n: int = _broadcast_check(a.len(), b.len(), "compare(" + op + ")")
+    da: DType = a.dtype()
+    db: DType = b.dtype()
+    if n > 0 and b.len() == 1 and b.null_count() == 0 and a.null_count() == 0 and _is_int_family(da) and _is_int_family(db):
+        sv: int = b.get_int(0)
+        ca: ChunkedArray = a.chunked()
+        nc: int = ca.num_chunks()
+        out_chunks: list[ColChunk] = []
+        ci: int = 0
+        while ci < nc:
+            ck: ColChunk = ca.chunk(ci)
+            clen: int = ck.len()
+            raw: list[int] = ck.raw_ints_unsafe()
+            nw: int = (clen + 63) // 64
+            words: list[int] = [0] * nw
+            i: int = 0
+            if op == "gt":
+                while i < clen:
+                    if raw[i] > sv:
+                        words[i // 64] = words[i // 64] | (1 << (i % 64))
+                    i = i + 1
+            elif op == "gte":
+                while i < clen:
+                    if raw[i] >= sv:
+                        words[i // 64] = words[i // 64] | (1 << (i % 64))
+                    i = i + 1
+            elif op == "lt":
+                while i < clen:
+                    if raw[i] < sv:
+                        words[i // 64] = words[i // 64] | (1 << (i % 64))
+                    i = i + 1
+            elif op == "lte":
+                while i < clen:
+                    if raw[i] <= sv:
+                        words[i // 64] = words[i // 64] | (1 << (i % 64))
+                    i = i + 1
+            elif op == "eq":
+                while i < clen:
+                    if raw[i] == sv:
+                        words[i // 64] = words[i // 64] | (1 << (i % 64))
+                    i = i + 1
+            elif op == "neq":
+                while i < clen:
+                    if raw[i] != sv:
+                        words[i // 64] = words[i // 64] | (1 << (i % 64))
+                    i = i + 1
+            else:
+                return scalar_oracle_compare(op, a, b)
+            out_chunks.append(ColChunk(dtype_bool(), clen, bitmap_all_valid(clen), words, _empty_u64_k(), [], [], _empty_u8_k(), _empty_dec_k(), []))
+            ci = ci + 1
+        return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), out_chunks))
+    return scalar_oracle_compare(op, a, b)
+
+def kernel_kleene_and(a: Series, b: Series) -> Series:
+    if a.dtype().id_code() != 1 or b.dtype().id_code() != 1:
+        raise DTypeError("kleene_and requires Bool Series")
+    n: int = _broadcast_check(a.len(), b.len(), "kleene_and")
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        ia: int = _resolve_idx(i, a.len())
+        ib: int = _resolve_idx(i, b.len())
+        na: bool = a.is_null(ia)
+        nb: bool = b.is_null(ib)
+        if not na and not a.get_bool(ia):
+            bb.append_bool(False)
+        elif not nb and not b.get_bool(ib):
+            bb.append_bool(False)
+        elif na or nb:
+            bb.append_null()
+        else:
+            bb.append_bool(True)
+        i = i + 1
+    return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_kleene_or(a: Series, b: Series) -> Series:
+    if a.dtype().id_code() != 1 or b.dtype().id_code() != 1:
+        raise DTypeError("kleene_or requires Bool Series")
+    n: int = _broadcast_check(a.len(), b.len(), "kleene_or")
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        ia: int = _resolve_idx(i, a.len())
+        ib: int = _resolve_idx(i, b.len())
+        na: bool = a.is_null(ia)
+        nb: bool = b.is_null(ib)
+        if not na and a.get_bool(ia):
+            bb.append_bool(True)
+        elif not nb and b.get_bool(ib):
+            bb.append_bool(True)
+        elif na or nb:
+            bb.append_null()
+        else:
+            bb.append_bool(False)
+        i = i + 1
+    return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_kleene_not(a: Series) -> Series:
+    if a.dtype().id_code() != 1:
+        raise DTypeError("kleene_not requires Bool Series")
+    n: int = a.len()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if a.is_null(i):
+            bb.append_null()
+        else:
+            bb.append_bool(not a.get_bool(i))
+        i = i + 1
+    return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_is_null(s: Series) -> Series:
+    n: int = s.len()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        bb.append_bool(s.is_null(i))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_is_not_null(s: Series) -> Series:
+    n: int = s.len()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        bb.append_bool(s.is_valid(i))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_is_nan(s: Series) -> Series:
+    if s.dtype().id_code() != 11:
+        raise DTypeError("is_nan requires Float64 Series, got: " + s.dtype().name())
+    n: int = s.len()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        # Null != NaN strictly: Null returns False
+        if s.is_null(i):
+            bb.append_bool(False)
+        else:
+            bb.append_bool(is_nan(s.get_float(i)))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_is_not_nan(s: Series) -> Series:
+    if s.dtype().id_code() != 11:
+        raise DTypeError("is_not_nan requires Float64 Series, got: " + s.dtype().name())
+    n: int = s.len()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            bb.append_bool(True)
+        else:
+            bb.append_bool(not is_nan(s.get_float(i)))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_is_finite(s: Series) -> Series:
+    if s.dtype().id_code() != 11:
+        raise DTypeError("is_finite requires Float64 Series, got: " + s.dtype().name())
+    n: int = s.len()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            bb.append_bool(False)
+        else:
+            v: float = s.get_float(i)
+            bb.append_bool((not is_nan(v)) and (not is_inf(v)))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_fill_null(s: Series, fill_s: Series) -> Series:
+    n: int = _broadcast_check(s.len(), fill_s.len(), "fill_null")
+    dt: DType = s.dtype()
+    if not dt.equals(fill_s.dtype()):
+        raise DTypeError("fill_null dtype mismatch: " + dt.name() + " vs " + fill_s.dtype().name())
+    if s.null_count() == 0:
+        return s
+    return kernel_where(kernel_is_not_null(s), s, fill_s)
+
+def kernel_fill_nan(s: Series, fill_val: float) -> Series:
+    if s.dtype().id_code() != 11:
+        raise DTypeError("fill_nan requires Float64 Series")
+    n: int = s.len()
+    fb: FloatColumnBuilder = FloatColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            fb.append_null()
+        else:
+            v: float = s.get_float(i)
+            if is_nan(v):
+                fb.append_float(fill_val)
+            else:
+                fb.append_float(v)
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+# --- 6. Reductions & Cumulative / Diff Kernels ---
+
+def kernel_count_rows(s: Series) -> Series:
+    return series_ints(s.name(), [s.len()])
+
+def kernel_count_valid(s: Series) -> Series:
+    return series_ints(s.name(), [s.len() - s.null_count()])
+
+def kernel_sum(s: Series) -> Series:
+    dt: DType = s.dtype()
+    if s.len() == 0 or s.null_count() == s.len():
+        if _is_int_family(dt):
+            return series_all_null(s.name(), dtype_int64(), 1)
+        if dt.id_code() == 11:
+            return series_all_null(s.name(), dtype_float64(), 1)
+        if dt.id_code() == 16:
+            return series_all_null(s.name(), dt, 1)
+    if _is_int_family(dt):
+        return series_ints(s.name(), [s.sum_int()])
+    if dt.id_code() == 11:
+        return series_floats(s.name(), [s.sum_float()])
+    if dt.id_code() == 16:
+        acc: Decimal = nox.decimal.from_int(0)
+        i: int = 0
+        n: int = s.len()
+        while i < n:
+            if s.is_valid(i):
+                acc = acc + s.get_decimal(i)
+            i = i + 1
+        return df_series.series_decimals(s.name(), [acc], dt.precision(), dt.scale())
+    raise DTypeError("sum unsupported on dtype: " + dt.name())
+
+def kernel_mean(s: Series) -> Series:
+    dt: DType = s.dtype()
+    valid: int = s.len() - s.null_count()
+    if valid == 0:
+        return series_all_null(s.name(), dtype_float64(), 1)
+    if _is_int_family(dt):
+        return series_floats(s.name(), [float(s.sum_int()) / float(valid)])
+    if dt.id_code() == 11:
+        return series_floats(s.name(), [s.sum_float() / float(valid)])
+    raise DTypeError("mean requires integer or float dtype, got: " + dt.name())
+
+def kernel_variance(s: Series, ddof: int = 1) -> Series:
+    if ddof < 0:
+        raise DTypeError("ddof cannot be negative")
+    dt: DType = s.dtype()
+    if not (_is_int_family(dt) or dt.id_code() == 11):
+        raise DTypeError("variance requires numeric dtype, got: " + dt.name())
+    # Welford online one-pass stable algorithm
+    count: int = 0
+    mean: float = 0.0
+    m2: float = 0.0
+    i: int = 0
+    n: int = s.len()
+    while i < n:
+        if s.is_valid(i):
+            x: float = s.get_float(i)
+            count = count + 1
+            delta: float = x - mean
+            mean = mean + (delta / float(count))
+            delta2: float = x - mean
+            m2 = m2 + (delta * delta2)
+        i = i + 1
+    if count <= ddof:
+        return series_all_null(s.name(), dtype_float64(), 1)
+    return series_floats(s.name(), [m2 / float(count - ddof)])
+
+def kernel_std(s: Series, ddof: int = 1) -> Series:
+    v_ser: Series = kernel_variance(s, ddof)
+    if v_ser.is_null(0):
+        return v_ser
+    v: float = v_ser.get_float(0)
+    if v < 0.0:
+        return series_floats(s.name(), [0.0])
+    return series_floats(s.name(), [nox.mathx.sqrt(v)])
+
+def kernel_min(s: Series) -> Series:
+    dt: DType = s.dtype()
+    valid: int = s.len() - s.null_count()
+    if valid == 0:
+        return series_all_null(s.name(), dt, 1)
+    n: int = s.len()
+    found: bool = False
+    if _is_int_family(dt) or dt.is_temporal():
+        best_i: int = 0
+        i: int = 0
+        while i < n:
+            if s.is_valid(i):
+                v: int = s.get_int(i)
+                if not found or v < best_i:
+                    best_i = v
+                    found = True
+            i = i + 1
+        return df_series.series_int_width(s.name(), dt, [best_i])
+    if dt.id_code() == 11:
+        best_f: float = 0.0
+        i2: int = 0
+        while i2 < n:
+            if s.is_valid(i2):
+                fv: float = s.get_float(i2)
+                if is_nan(fv):
+                    return series_floats(s.name(), [float_nan()])
+                if not found or fv < best_f:
+                    best_f = fv
+                    found = True
+            i2 = i2 + 1
+        return series_floats(s.name(), [best_f])
+    if dt.id_code() == 12:
+        best_s: str = ""
+        i3: int = 0
+        while i3 < n:
+            if s.is_valid(i3):
+                sv: str = s.get_str(i3)
+                if not found or sv < best_s:
+                    best_s = sv
+                    found = True
+            i3 = i3 + 1
+        return df_series.series_strs(s.name(), [best_s])
+    raise DTypeError("min unsupported for dtype: " + dt.name())
+
+def kernel_max(s: Series) -> Series:
+    dt: DType = s.dtype()
+    valid: int = s.len() - s.null_count()
+    if valid == 0:
+        return series_all_null(s.name(), dt, 1)
+    n: int = s.len()
+    found: bool = False
+    if _is_int_family(dt) or dt.is_temporal():
+        best_i: int = 0
+        i: int = 0
+        while i < n:
+            if s.is_valid(i):
+                v: int = s.get_int(i)
+                if not found or v > best_i:
+                    best_i = v
+                    found = True
+            i = i + 1
+        return df_series.series_int_width(s.name(), dt, [best_i])
+    if dt.id_code() == 11:
+        best_f: float = 0.0
+        i2: int = 0
+        while i2 < n:
+            if s.is_valid(i2):
+                fv: float = s.get_float(i2)
+                if is_nan(fv):
+                    return series_floats(s.name(), [float_nan()])
+                if not found or fv > best_f:
+                    best_f = fv
+                    found = True
+            i2 = i2 + 1
+        return series_floats(s.name(), [best_f])
+    if dt.id_code() == 12:
+        best_s: str = ""
+        i3: int = 0
+        while i3 < n:
+            if s.is_valid(i3):
+                sv: str = s.get_str(i3)
+                if not found or sv > best_s:
+                    best_s = sv
+                    found = True
+            i3 = i3 + 1
+        return df_series.series_strs(s.name(), [best_s])
+    raise DTypeError("max unsupported for dtype: " + dt.name())
+
+def kernel_any(s: Series) -> Series:
+    if s.dtype().id_code() != 1:
+        raise DTypeError("any requires Bool Series")
+    has_null: bool = False
+    i: int = 0
+    n: int = s.len()
+    while i < n:
+        if s.is_null(i):
+            has_null = True
+        elif s.get_bool(i):
+            return series_bools(s.name(), [True])
+        i = i + 1
+    if has_null:
+        return series_all_null(s.name(), dtype_bool(), 1)
+    return series_bools(s.name(), [False])
+
+def kernel_all(s: Series) -> Series:
+    if s.dtype().id_code() != 1:
+        raise DTypeError("all requires Bool Series")
+    has_null: bool = False
+    i: int = 0
+    n: int = s.len()
+    while i < n:
+        if s.is_null(i):
+            has_null = True
+        elif not s.get_bool(i):
+            return series_bools(s.name(), [False])
+        i = i + 1
+    if has_null:
+        return series_all_null(s.name(), dtype_bool(), 1)
+    return series_bools(s.name(), [True])
+
+def kernel_cumsum(s: Series) -> Series:
+    dt: DType = s.dtype()
+    n: int = s.len()
+    if _is_int_family(dt):
+        ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+        acc: int = 0
+        i: int = 0
+        while i < n:
+            if s.is_null(i):
+                ib.append_null()
+            else:
+                acc = checked_add_int64(acc, s.get_int(i), "kernel_cumsum")
+                ib.append_int(acc)
+            i = i + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+    if dt.id_code() == 11:
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        acc_f: float = 0.0
+        comp: float = 0.0
+        i2: int = 0
+        while i2 < n:
+            if s.is_null(i2):
+                fb.append_null()
+            else:
+                x: float = s.get_float(i2)
+                t: float = acc_f + x
+                if _abs_float(acc_f) >= _abs_float(x):
+                    comp = comp + ((acc_f - t) + x)
+                else:
+                    comp = comp + ((x - t) + acc_f)
+                acc_f = t
+                fb.append_float(acc_f + comp)
+            i2 = i2 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    raise DTypeError("cumsum requires integer or Float64 Series")
+
+def kernel_diff(s: Series, periods: int = 1) -> Series:
+    if periods <= 0:
+        raise ShapeError("diff periods must be > 0")
+    dt: DType = s.dtype()
+    n: int = s.len()
+    if _is_int_family(dt):
+        ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+        i: int = 0
+        while i < n:
+            if i < periods or s.is_null(i) or s.is_null(i - periods):
+                ib.append_null()
+            else:
+                ib.append_int(checked_sub_int64(s.get_int(i), s.get_int(i - periods), "kernel_diff"))
+            i = i + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+    if dt.id_code() == 11:
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        i2: int = 0
+        while i2 < n:
+            if i2 < periods or s.is_null(i2) or s.is_null(i2 - periods):
+                fb.append_null()
+            else:
+                fb.append_float(s.get_float(i2) - s.get_float(i2 - periods))
+            i2 = i2 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    raise DTypeError("diff requires integer or Float64 Series")
+
+# --- 7. String Namespace Kernels (Locale-Independent UTF-8 + Turkish I/İ/ı/i) ---
+
+def _require_str(s: Series, ctx: str) -> None:
+    c: int = s.dtype().id_code()
+    if c != 12 and c != 17:
+        raise DTypeError(ctx + " requires Utf8 or Categorical Series, got: " + s.dtype().name())
+
+def _map_char_casefold(ch: str) -> str:
+    if ch == "İ" or ch == "I":
+        return "i"
+    if ch == "Ş":
+        return "ş"
+    if ch == "Ğ":
+        return "ğ"
+    if ch == "Ü":
+        return "ü"
+    if ch == "Ö":
+        return "ö"
+    if ch == "Ç":
+        return "ç"
+    return nox.strings.lower(ch)
+
+def _map_char_tr_lower(ch: str) -> str:
+    if ch == "I":
+        return "ı"
+    if ch == "İ":
+        return "i"
+    if ch == "Ş":
+        return "ş"
+    if ch == "Ğ":
+        return "ğ"
+    if ch == "Ü":
+        return "ü"
+    if ch == "Ö":
+        return "ö"
+    if ch == "Ç":
+        return "ç"
+    return nox.strings.lower(ch)
+
+def _map_char_tr_upper(ch: str) -> str:
+    if ch == "i":
+        return "İ"
+    if ch == "ı":
+        return "I"
+    if ch == "ş":
+        return "Ş"
+    if ch == "ğ":
+        return "Ğ"
+    if ch == "ü":
+        return "Ü"
+    if ch == "ö":
+        return "Ö"
+    if ch == "ç":
+        return "Ç"
+    return nox.strings.upper(ch)
+
+def _str_transform_chars(s: str, mode: int) -> str:
+    parts: list[str] = []
+    for ch in s:
+        if mode == 0:
+            parts.append(_map_char_casefold(ch))
+        elif mode == 1:
+            parts.append(_map_char_tr_lower(ch))
+        else:
+            parts.append(_map_char_tr_upper(ch))
+    return nox.strings.join(parts, "")
+
+def kernel_str_len(s: Series) -> Series:
+    _require_str(s, "str_len")
+    n: int = s.len()
+    ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            ib.append_int(len(s.get_str(i)))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_byte_len(s: Series) -> Series:
+    _require_str(s, "str_byte_len")
+    n: int = s.len()
+    ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            ib.append_int(nox.strings.byte_len(s.get_str(i)))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_contains(s: Series, sub: str) -> Series:
+    _require_str(s, "str_contains")
+    n: int = s.len()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            bb.append_null()
+        else:
+            bb.append_bool(nox.strings.contains(s.get_str(i), sub))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_starts_with(s: Series, prefix: str) -> Series:
+    _require_str(s, "str_starts_with")
+    n: int = s.len()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            bb.append_null()
+        else:
+            bb.append_bool(nox.strings.starts_with(s.get_str(i), prefix))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_ends_with(s: Series, suffix: str) -> Series:
+    _require_str(s, "str_ends_with")
+    n: int = s.len()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            bb.append_null()
+        else:
+            bb.append_bool(nox.strings.ends_with(s.get_str(i), suffix))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_trim(s: Series) -> Series:
+    _require_str(s, "str_trim")
+    n: int = s.len()
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ub.append_null()
+        else:
+            ub.append_str(nox.strings.trim(s.get_str(i)))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_casefold(s: Series) -> Series:
+    _require_str(s, "str_casefold")
+    n: int = s.len()
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ub.append_null()
+        else:
+            ub.append_str(_str_transform_chars(s.get_str(i), 0))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_tr_lower(s: Series) -> Series:
+    _require_str(s, "str_tr_lower")
+    n: int = s.len()
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ub.append_null()
+        else:
+            ub.append_str(_str_transform_chars(s.get_str(i), 1))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_tr_upper(s: Series) -> Series:
+    _require_str(s, "str_tr_upper")
+    n: int = s.len()
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ub.append_null()
+        else:
+            ub.append_str(_str_transform_chars(s.get_str(i), 2))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_replace(s: Series, old: str, new: str) -> Series:
+    _require_str(s, "str_replace")
+    n: int = s.len()
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ub.append_null()
+        else:
+            ub.append_str(nox.strings.replace(s.get_str(i), old, new))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_slice(s: Series, start: int, length: int) -> Series:
+    _require_str(s, "str_slice")
+    if start < 0 or length < 0:
+        raise ShapeError("str_slice requires non-negative start and length")
+    n: int = s.len()
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ub.append_null()
+        else:
+            txt: str = s.get_str(i)
+            tlen: int = len(txt)
+            s_idx: int = start
+            if s_idx > tlen:
+                s_idx = tlen
+            e_idx: int = s_idx + length
+            if e_idx > tlen:
+                e_idx = tlen
+            ub.append_str(txt[s_idx:e_idx])
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_split(s: Series, sep: str, part_index: int = 0) -> Series:
+    """Split string by separator and select nth segment (or empty if out of parts)."""
+    _require_str(s, "str_split")
+    if sep == "":
+        raise DTypeError("str_split separator cannot be empty")
+    if part_index < 0:
+        raise ShapeError("str_split part_index must be >= 0")
+    n: int = s.len()
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ub.append_null()
+        else:
+            parts: list[str] = nox.strings.split(s.get_str(i), sep)
+            if part_index < len(parts):
+                ub.append_str(parts[part_index])
+            else:
+                ub.append_null()
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_concat(a: Series, b: Series, sep: str = "") -> Series:
+    _require_str(a, "str_concat")
+    _require_str(b, "str_concat")
+    n: int = _broadcast_check(a.len(), b.len(), "str_concat")
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+    i: int = 0
+    while i < n:
+        ia: int = _resolve_idx(i, a.len())
+        ib: int = _resolve_idx(i, b.len())
+        if a.is_null(ia) or b.is_null(ib):
+            ub.append_null()
+        else:
+            ub.append_str(a.get_str(ia) + sep + b.get_str(ib))
+        i = i + 1
+    return series_from_chunked(a.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+
+def kernel_str_regex_match(s: Series, pattern: str, max_pattern_bytes: int = 1024) -> Series:
+    _require_str(s, "str_regex_match")
+    if nox.strings.byte_len(pattern) > max_pattern_bytes:
+        raise ResourceLimitError("regex pattern exceeds byte limit " + str(max_pattern_bytes))
+    n: int = s.len()
+    bb: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            bb.append_null()
+        else:
+            bb.append_bool(nox.regex.is_match(pattern, s.get_str(i)))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+# --- 8. Temporal Extract Kernel ---
+
+def kernel_dt_part(s: Series, part: str) -> Series:
+    dt: DType = s.dtype()
+    if dt.id_code() != 14 and dt.id_code() != 15:
+        raise DTypeError("dt." + part + " requires Date or DateTime Series, got: " + dt.name())
+    n: int = s.len()
+    ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+    is_date: bool = dt.id_code() == 14
+    unit: str = dt.time_unit()
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            raw: int = s.get_int(i)
+            ms: int = raw
+            if is_date:
+                ms = raw * 86400000
+            elif unit == "us":
+                ms = raw // 1000
+            elif unit == "ns":
+                ms = raw // 1000000
+            d: nox.time.DateTime = nox.time.from_epoch_ms(ms)
+            if part == "year":
+                ib.append_int(d.year)
+            elif part == "month":
+                ib.append_int(d.month)
+            elif part == "day":
+                ib.append_int(d.day)
+            elif part == "hour":
+                ib.append_int(d.hour)
+            elif part == "minute":
+                ib.append_int(d.minute)
+            elif part == "second":
+                ib.append_int(d.second)
+            else:
+                raise DTypeError("unknown dt part: " + part)
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+
+# --- 9. Conditional (where / coalesce) & Cast / TryCast ---
+
+def kernel_where(cond: Series, then_s: Series, else_s: Series) -> Series:
+    if cond.dtype().id_code() != 1:
+        raise DTypeError("where condition must be Bool Series, got: " + cond.dtype().name())
+    target_dt: DType = then_s.dtype()
+    if not target_dt.equals(else_s.dtype()):
+        if target_dt.id_code() == 0:
+            target_dt = else_s.dtype()
+        elif else_s.dtype().id_code() != 0:
+            raise DTypeError("when/then/otherwise branch dtypes mismatch: " + then_s.dtype().name() + " vs " + else_s.dtype().name())
+    n: int = cond.len()
+    _nt: int = _broadcast_check(n, then_s.len(), "kernel_where(then)")
+    _ne: int = _broadcast_check(n, else_s.len(), "kernel_where(else)")
+    if n == 0:
+        return series_all_null(then_s.name(), target_dt, 0)
+
+    pk: str = target_dt.physical_kind()
+    if pk == "int64":
+        ib: IntColumnBuilder = IntColumnBuilder(target_dt, n)
+        i: int = 0
+        while i < n:
+            take_then: bool = (not cond.is_null(i)) and cond.get_bool(i)
+            if take_then:
+                it: int = _resolve_idx(i, then_s.len())
+                if then_s.is_null(it) or then_s.dtype().id_code() == 0:
+                    ib.append_null()
+                else:
+                    ib.append_int(then_s.get_int(it))
+            else:
+                ie: int = _resolve_idx(i, else_s.len())
+                if else_s.is_null(ie) or else_s.dtype().id_code() == 0:
+                    ib.append_null()
+                else:
+                    ib.append_int(else_s.get_int(ie))
+            i = i + 1
+        return series_from_chunked(then_s.name(), ChunkedArray(target_dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+    if pk == "float64":
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        i2: int = 0
+        while i2 < n:
+            if (not cond.is_null(i2)) and cond.get_bool(i2):
+                it2: int = _resolve_idx(i2, then_s.len())
+                if then_s.is_null(it2) or then_s.dtype().id_code() == 0:
+                    fb.append_null()
+                else:
+                    fb.append_float(then_s.get_float(it2))
+            else:
+                ie2: int = _resolve_idx(i2, else_s.len())
+                if else_s.is_null(ie2) or else_s.dtype().id_code() == 0:
+                    fb.append_null()
+                else:
+                    fb.append_float(else_s.get_float(ie2))
+            i2 = i2 + 1
+        return series_from_chunked(then_s.name(), ChunkedArray(target_dt, [fb.finish()]).rechunk(default_chunk_rows()))
+
+    if pk == "bitpack":
+        bb: BoolColumnBuilder = BoolColumnBuilder(n)
+        i3: int = 0
+        while i3 < n:
+            if (not cond.is_null(i3)) and cond.get_bool(i3):
+                it3: int = _resolve_idx(i3, then_s.len())
+                if then_s.is_null(it3) or then_s.dtype().id_code() == 0:
+                    bb.append_null()
+                else:
+                    bb.append_bool(then_s.get_bool(it3))
+            else:
+                ie3: int = _resolve_idx(i3, else_s.len())
+                if else_s.is_null(ie3) or else_s.dtype().id_code() == 0:
+                    bb.append_null()
+                else:
+                    bb.append_bool(else_s.get_bool(ie3))
+            i3 = i3 + 1
+        return series_from_chunked(then_s.name(), ChunkedArray(target_dt, [bb.finish()]).rechunk(default_chunk_rows()))
+
+    if pk == "utf8_offsets":
+        ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+        i4: int = 0
+        while i4 < n:
+            if (not cond.is_null(i4)) and cond.get_bool(i4):
+                it4: int = _resolve_idx(i4, then_s.len())
+                if then_s.is_null(it4) or then_s.dtype().id_code() == 0:
+                    ub.append_null()
+                else:
+                    ub.append_str(then_s.get_str(it4))
+            else:
+                ie4: int = _resolve_idx(i4, else_s.len())
+                if else_s.is_null(ie4) or else_s.dtype().id_code() == 0:
+                    ub.append_null()
+                else:
+                    ub.append_str(else_s.get_str(ie4))
+            i4 = i4 + 1
+        return series_from_chunked(then_s.name(), ChunkedArray(target_dt, [ub.finish()]).rechunk(default_chunk_rows()))
+
+    if pk == "decimal":
+        db: DecimalColumnBuilder = DecimalColumnBuilder(target_dt, n)
+        i5: int = 0
+        while i5 < n:
+            if (not cond.is_null(i5)) and cond.get_bool(i5):
+                it5: int = _resolve_idx(i5, then_s.len())
+                if then_s.is_null(it5) or then_s.dtype().id_code() == 0:
+                    db.append_null()
+                else:
+                    db.append_decimal(then_s.get_decimal(it5))
+            else:
+                ie5: int = _resolve_idx(i5, else_s.len())
+                if else_s.is_null(ie5) or else_s.dtype().id_code() == 0:
+                    db.append_null()
+                else:
+                    db.append_decimal(else_s.get_decimal(ie5))
+            i5 = i5 + 1
+        return series_from_chunked(then_s.name(), ChunkedArray(target_dt, [db.finish()]).rechunk(default_chunk_rows()))
+
+    raise UnsupportedFeatureError("when/then/otherwise unsupported for dtype: " + target_dt.name())
+
+def kernel_coalesce(candidates: list[Series]) -> Series:
+    if len(candidates) == 0:
+        raise ShapeError("coalesce requires at least 1 Series")
+    cur: Series = candidates[0]
+    i: int = 1
+    m: int = len(candidates)
+    while i < m:
+        nxt: Series = candidates[i]
+        cur = kernel_where(kernel_is_not_null(cur), cur, nxt)
+        i = i + 1
+    return cur
+
+class TryCastResult:
+    series: Series
+    failed_count: int
+
+    def __init__(self: TryCastResult, series: Series, failed_count: int) -> None:
+        self.series = series
+        self.failed_count = failed_count
+
+def kernel_cast(s: Series, target: DType) -> Series:
+    res: TryCastResult = kernel_try_cast(s, target, True)
+    return res.series
+
+def kernel_try_cast(s: Series, target: DType, strict: bool = False) -> TryCastResult:
+    if not target.is_supported_storage():
+        raise UnsupportedFeatureError("cast to unsupported dtype: " + target.name())
+    if s.dtype().equals(target):
+        return TryCastResult(s, 0)
+    src: DType = s.dtype()
+    n: int = s.len()
+    fails: int = 0
+
+    # Numeric/bool <-> numeric cross cast via ChunkedArray.cross_cast when supported
+    if src.id_code() != 12 and target.id_code() != 12 and src.id_code() != 17:
+        if strict:
+            return TryCastResult(s.cast(target), 0)
+        # Non-strict element-wise cast turns overflow/domain violations into Null + diagnostic counter
+        if _is_int_family(target):
+            ib: IntColumnBuilder = IntColumnBuilder(target, n)
+            i: int = 0
+            while i < n:
+                if s.is_null(i):
+                    ib.append_null()
+                else:
+                    try:
+                        if src.id_code() == 11:
+                            fv: float = s.get_float(i)
+                            if is_nan(fv) or is_inf(fv):
+                                raise TypeConversionError("non-finite float to int")
+                            ib.append_int(int(fv))
+                        elif src.id_code() == 1:
+                            ib.append_int(1 if s.get_bool(i) else 0)
+                        else:
+                            ib.append_int(s.get_int(i))
+                    except AtlasError:
+                        fails = fails + 1
+                        ib.append_null()
+                i = i + 1
+            return TryCastResult(series_from_chunked(s.name(), ChunkedArray(target, [ib.finish()]).rechunk(default_chunk_rows())), fails)
+
+    # Utf8 -> Int64 / Float64 / Bool / Decimal
+    if src.id_code() == 12 or src.id_code() == 17:
+        if target.id_code() == 12:
+            ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+            i2: int = 0
+            while i2 < n:
+                if s.is_null(i2):
+                    ub.append_null()
+                else:
+                    ub.append_str(s.get_str(i2))
+                i2 = i2 + 1
+            return TryCastResult(series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows())), 0)
+        if _is_int_family(target):
+            ib2: IntColumnBuilder = IntColumnBuilder(target, n)
+            i3: int = 0
+            while i3 < n:
+                if s.is_null(i3):
+                    ib2.append_null()
+                else:
+                    txt: str = nox.strings.trim(s.get_str(i3))
+                    try:
+                        iv: int = int(txt)
+                        ib2.append_int(iv)
+                    except AtlasError as ae:
+                        if strict:
+                            raise TypeConversionError("strict cast failed for '" + txt + "' -> " + target.name()) from ae
+                        fails = fails + 1
+                        ib2.append_null()
+                    except ValueError as ve:
+                        if strict:
+                            raise TypeConversionError("strict cast failed for '" + txt + "' -> " + target.name()) from ve
+                        fails = fails + 1
+                        ib2.append_null()
+                i3 = i3 + 1
+            return TryCastResult(series_from_chunked(s.name(), ChunkedArray(target, [ib2.finish()]).rechunk(default_chunk_rows())), fails)
+        if target.id_code() == 11:
+            fb2: FloatColumnBuilder = FloatColumnBuilder(n)
+            i4: int = 0
+            while i4 < n:
+                if s.is_null(i4):
+                    fb2.append_null()
+                else:
+                    txt2: str = nox.strings.trim(s.get_str(i4))
+                    try:
+                        fv2: float = float(txt2)
+                        fb2.append_float(fv2)
+                    except ValueError as ve2:
+                        if strict:
+                            raise TypeConversionError("strict cast failed for '" + txt2 + "' -> Float64") from ve2
+                        fails = fails + 1
+                        fb2.append_null()
+                i4 = i4 + 1
+            return TryCastResult(series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb2.finish()]).rechunk(default_chunk_rows())), fails)
+
+    # Scalar -> Utf8
+    if target.id_code() == 12:
+        ub2: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+        i5: int = 0
+        while i5 < n:
+            if s.is_null(i5):
+                ub2.append_null()
+            elif src.id_code() == 1:
+                ub2.append_str("true" if s.get_bool(i5) else "false")
+            elif src.id_code() == 11:
+                ub2.append_str(str(s.get_float(i5)))
+            elif src.id_code() == 16:
+                ub2.append_str(str(s.get_decimal(i5)))
+            elif src.id_code() == 9:
+                ub2.append_str(str(s.get_u64(i5)))
+            else:
+                ub2.append_str(str(s.get_int(i5)))
+            i5 = i5 + 1
+        return TryCastResult(series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub2.finish()]).rechunk(default_chunk_rows())), 0)
+
+    if strict:
+        raise TypeConversionError("unsupported cast from " + src.name() + " to " + target.name())
+    return TryCastResult(series_all_null(s.name(), target, n), n - s.null_count())
+
+# --- 10. Selection Bitmask & Stable Multi-Key Sort Indices ---
+
+def mask_to_selection_indices(mask: Series) -> list[int]:
+    """Filter strictly keeps True rows (Null and False excluded under 3VL)."""
+    if mask.dtype().id_code() != 1:
+        raise DTypeError("filter mask must be Bool Series, got: " + mask.dtype().name())
+    indices: list[int] = []
+    ca: ChunkedArray = mask.chunked()
+    nc: int = ca.num_chunks()
+    base: int = 0
+    ci: int = 0
+    while ci < nc:
+        ck: ColChunk = ca.chunk(ci)
+        clen: int = ck.len()
+        words: list[int] = ck.raw_ints_unsafe()
+        if ck.null_count() == 0:
+            nw: int = len(words)
+            wi: int = 0
+            while wi < nw:
+                w: int = words[wi]
+                if w != 0:
+                    w_base: int = base + (wi * 64)
+                    b: int = 0
+                    limit_b: int = 64
+                    if wi == nw - 1:
+                        rem: int = clen % 64
+                        if rem != 0:
+                            limit_b = rem
+                    while b < limit_b:
+                        if ((w >> b) & 1) == 1:
+                            indices.append(w_base + b)
+                        b = b + 1
+                wi = wi + 1
+        else:
+            j: int = 0
+            while j < clen:
+                if ck.is_valid(j) and ck.get_bool(j):
+                    indices.append(base + j)
+                j = j + 1
+        base = base + clen
+        ci = ci + 1
+    return indices
+
+def series_filter_mask(s: Series, mask: Series) -> Series:
+    if s.len() != mask.len():
+        raise ShapeError("series_filter_mask length mismatch: " + str(s.len()) + " vs " + str(mask.len()))
+    return s.take(mask_to_selection_indices(mask))
+
+def _compare_series_row(cols: list[Series], asc_flags: list[bool], nulls_first: bool, r1: int, r2: int) -> int:
+    k: int = len(cols)
+    i: int = 0
+    while i < k:
+        s: Series = cols[i]
+        asc: bool = asc_flags[i]
+        n1: bool = s.is_null(r1)
+        n2: bool = s.is_null(r2)
+        if n1 and n2:
+            i = i + 1
+            continue
+        if n1:
+            if nulls_first:
+                return -1
+            return 1
+        if n2:
+            if nulls_first:
+                return 1
+            return -1
+
+        dt: DType = s.dtype()
+        c: int = dt.id_code()
+        cmp_val: int = 0
+        if c == 11:
+            f1: float = s.get_float(r1)
+            f2: float = s.get_float(r2)
+            nan1: bool = is_nan(f1)
+            nan2: bool = is_nan(f2)
+            if nan1 and nan2:
+                cmp_val = 0
+            elif nan1:
+                cmp_val = 1
+            elif nan2:
+                cmp_val = -1
+            elif f1 < f2:
+                cmp_val = -1
+            elif f1 > f2:
+                cmp_val = 1
+        elif _is_int_family(dt) or dt.is_temporal():
+            v1: int = s.get_int(r1)
+            v2: int = s.get_int(r2)
+            if v1 < v2:
+                cmp_val = -1
+            elif v1 > v2:
+                cmp_val = 1
+        elif c == 9:
+            u1: u64 = s.get_u64(r1)
+            u2: u64 = s.get_u64(r2)
+            if u1 < u2:
+                cmp_val = -1
+            elif u1 > u2:
+                cmp_val = 1
+        elif c == 12 or c == 17:
+            s1: str = s.get_str(r1)
+            s2: str = s.get_str(r2)
+            if s1 < s2:
+                cmp_val = -1
+            elif s1 > s2:
+                cmp_val = 1
+        elif c == 1:
+            b1: int = 1 if s.get_bool(r1) else 0
+            b2: int = 1 if s.get_bool(r2) else 0
+            if b1 < b2:
+                cmp_val = -1
+            elif b1 > b2:
+                cmp_val = 1
+        elif c == 16:
+            d1: Decimal = s.get_decimal(r1)
+            d2: Decimal = s.get_decimal(r2)
+            if d1 < d2:
+                cmp_val = -1
+            elif d1 > d2:
+                cmp_val = 1
+        else:
+            raise SortError("sort unsupported on dtype: " + dt.name())
+
+        if cmp_val != 0:
+            if not asc:
+                return -cmp_val
+            return cmp_val
+        i = i + 1
+
+    # Tie break preserves original row ordinal for strict stability
+    if r1 < r2:
+        return -1
+    if r1 > r2:
+        return 1
+    return 0
+
+def _merge_sort_indices(cols: list[Series], asc_flags: list[bool], nulls_first: bool, idx: list[int], tmp: list[int], left: int, right: int) -> None:
+    if right - left <= 1:
+        return
+    mid: int = left + ((right - left) // 2)
+    _merge_sort_indices(cols, asc_flags, nulls_first, idx, tmp, left, mid)
+    _merge_sort_indices(cols, asc_flags, nulls_first, idx, tmp, mid, right)
+    i: int = left
+    j: int = mid
+    k: int = left
+    while i < mid and j < right:
+        if _compare_series_row(cols, asc_flags, nulls_first, idx[i], idx[j]) <= 0:
+            tmp[k] = idx[i]
+            i = i + 1
+        else:
+            tmp[k] = idx[j]
+            j = j + 1
+        k = k + 1
+    while i < mid:
+        tmp[k] = idx[i]
+        i = i + 1
+        k = k + 1
+    while j < right:
+        tmp[k] = idx[j]
+        j = j + 1
+        k = k + 1
+    m: int = left
+    while m < right:
+        idx[m] = tmp[m]
+        m = m + 1
+
+def stable_sort_indices_multi(cols: list[Series], asc_flags: list[bool], nulls_first: bool = False) -> list[int]:
+    if len(cols) == 0:
+        raise SortError("stable_sort_indices_multi requires at least one key column")
+    if len(cols) != len(asc_flags):
+        raise ShapeError("cols and asc_flags length mismatch")
+    n: int = cols[0].len()
+    if n <= 1:
+        if n == 1:
+            return [0]
+        return []
+    idx: list[int] = [0] * n
+    tmp: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        idx[i] = i
+        i = i + 1
+    _merge_sort_indices(cols, asc_flags, nulls_first, idx, tmp, 0, n)
+    return idx

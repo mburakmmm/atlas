@@ -1,0 +1,318 @@
+# df_lazy.nox — Expansion II E2.4 Immutable LazyFrame & LazyGroupBy Public Facade.
+# Construction is strictly lazy (bounded metadata schema checks only; zero full scans).
+# Pure Nox, compatible with LLVM, QBE, wasm32-wasi, and --strict-spawn-shared.
+
+__all__: list[str] = [
+    "LazyCollectResult", "LazyGroupBy", "LazyFrame",
+    "lazy_frame", "scan_lazy_source", "concat_lazy"
+]
+
+import nox.time
+import errors
+from errors import PlanError, ShapeError, DTypeError, SchemaError
+import df_types
+from df_types import FrameSchema
+import df_expr
+from df_expr import ColExpr, UdfSpec
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec
+import df_relational
+from df_relational import ListColumn, WindowOpSpec
+import df_frame
+from df_frame import DataFrame
+import df_plan
+from df_plan import (
+    ScanSourceSpec, LogicalPlan,
+    plan_from_rel, plan_from_scan,
+    plan_add_projection, plan_add_with_columns, plan_add_filter,
+    plan_add_aggregate, plan_add_join, plan_add_sort,
+    plan_add_limit, plan_add_slice, plan_add_distinct,
+    plan_add_union, plan_add_window, plan_add_explode,
+    plan_add_sink, plan_add_materialize, plan_add_udf_barrier,
+    plan_to_json
+)
+import df_optimizer
+from df_optimizer import (
+    OptimizerConfig, OperatorProfile, ExecutionProfile, PlanExecResult,
+    optimize_plan, execute_plan
+)
+import df_exec
+from df_exec import (
+    CancelToken, ExecutionOptions, execution_options_unbounded,
+    QueryMetrics, QueryContext,
+    RecordBatch, BatchPullResult, BoundedBatchQueue,
+    BatchSource, BatchSink,
+    check_plan_streaming_eligibility, execute_plan_streaming, execute_plan_with_context
+)
+
+def _now_ns() -> int:
+    return nox.time.monotonic_ns()
+
+def _unwrap_str_lazy(xs: list[str] | None) -> list[str]:
+    out: list[str] = []
+    if xs is not None:
+        i: int = 0
+        while i < len(xs):
+            out.append(xs[i])
+            i = i + 1
+    return out
+
+class LazyCollectResult:
+    frame: DataFrame
+    profile: ExecutionProfile
+
+    def __init__(self: LazyCollectResult, frame: DataFrame, profile: ExecutionProfile) -> None:
+        self.frame = frame
+        self.profile = profile
+
+class LazyGroupBy:
+    _plan: LogicalPlan
+    _keys: list[str]
+    _drop_nulls: bool
+    _maintain_order: bool
+    _max_groups: int
+
+    def __init__(
+        self: LazyGroupBy,
+        plan: LogicalPlan,
+        keys: list[str],
+        drop_nulls: bool = False,
+        maintain_order: bool = True,
+        max_groups: int = 0
+    ) -> None:
+        self._plan = plan
+        self._keys = keys
+        self._drop_nulls = drop_nulls
+        self._maintain_order = maintain_order
+        self._max_groups = max_groups
+
+    def agg(self: LazyGroupBy, exprs: list[ColExpr]) -> LazyFrame:
+        return LazyFrame(plan_add_aggregate(
+            self._plan, self._keys, exprs, None,
+            self._drop_nulls, self._maintain_order, self._max_groups
+        ))
+
+    def agg_specs(self: LazyGroupBy, specs: list[GroupAggSpec]) -> LazyFrame:
+        return LazyFrame(plan_add_aggregate(
+            self._plan, self._keys, None, specs,
+            self._drop_nulls, self._maintain_order, self._max_groups
+        ))
+
+    def count(self: LazyGroupBy, output_col: str = "count") -> LazyFrame:
+        return self.agg_specs([GroupAggSpec("count", "", output_col)])
+
+class LazyFrame:
+    _plan: LogicalPlan
+
+    def __init__(self: LazyFrame, plan: LogicalPlan) -> None:
+        self._plan = plan
+
+    def collect_schema(self: LazyFrame) -> FrameSchema:
+        """Bounded schema planning without executing or scanning underlying data."""
+        return self._plan.collect_schema()
+
+    def schema(self: LazyFrame) -> FrameSchema:
+        return self.collect_schema()
+
+    def logical_plan(self: LazyFrame) -> LogicalPlan:
+        return self._plan
+
+    def optimize(self: LazyFrame, cfg: OptimizerConfig | None = None) -> LazyFrame:
+        return LazyFrame(optimize_plan(self._plan, cfg))
+
+    def explain(self: LazyFrame, optimized: bool = True, cfg: OptimizerConfig | None = None) -> str:
+        if optimized:
+            opt_p: LogicalPlan = optimize_plan(self._plan, cfg)
+            return opt_p.explain_text()
+        return self._plan.explain_text()
+
+    def explain_json(self: LazyFrame, optimized: bool = True, cfg: OptimizerConfig | None = None) -> str:
+        if optimized:
+            opt_p: LogicalPlan = optimize_plan(self._plan, cfg)
+            return opt_p.explain_json()
+        return self._plan.explain_json()
+
+    def to_json(self: LazyFrame, optimized: bool = False, cfg: OptimizerConfig | None = None) -> str:
+        if optimized:
+            return plan_to_json(optimize_plan(self._plan, cfg))
+        return plan_to_json(self._plan)
+
+    def select(self: LazyFrame, exprs: list[ColExpr]) -> LazyFrame:
+        return LazyFrame(plan_add_projection(self._plan, exprs))
+
+    def with_columns(self: LazyFrame, exprs: list[ColExpr]) -> LazyFrame:
+        return LazyFrame(plan_add_with_columns(self._plan, exprs))
+
+    def filter(self: LazyFrame, predicate: ColExpr) -> LazyFrame:
+        return LazyFrame(plan_add_filter(self._plan, predicate))
+
+    def group_by(
+        self: LazyFrame,
+        keys: list[str],
+        drop_nulls: bool = False,
+        maintain_order: bool = True,
+        max_groups: int = 0
+    ) -> LazyGroupBy:
+        fs: FrameSchema = self.collect_schema()
+        i: int = 0
+        while i < len(keys):
+            _f: str = fs.field(keys[i]).name()
+            i = i + 1
+        return LazyGroupBy(self._plan, keys, drop_nulls, maintain_order, max_groups)
+
+    def join(
+        self: LazyFrame,
+        other: LazyFrame,
+        on: list[str] | None = None,
+        left_on: list[str] | None = None,
+        right_on: list[str] | None = None,
+        how: str = "inner",
+        suffix: str = "_right",
+        nulls_equal: bool = False,
+        validate: str = "many_to_many",
+        max_output_rows: int = 0,
+        coerce: bool = False
+    ) -> LazyFrame:
+        lk: list[str] = []
+        rk: list[str] = []
+        if how != "cross":
+            on_v: list[str] = _unwrap_str_lazy(on)
+            lv: list[str] = _unwrap_str_lazy(left_on)
+            rv: list[str] = _unwrap_str_lazy(right_on)
+            if len(on_v) > 0:
+                lk = on_v
+                rk = on_v
+            elif len(lv) > 0 and len(rv) > 0:
+                lk = lv
+                rk = rv
+            else:
+                raise ShapeError("LazyFrame.join requires 'on' or both 'left_on' and 'right_on'")
+        return LazyFrame(plan_add_join(
+            self._plan, other._plan, how, lk, rk, suffix, nulls_equal, validate, max_output_rows, coerce
+        ))
+
+    def sort(self: LazyFrame, by: list[str], ascending: list[bool] | None = None, nulls_first: bool = False) -> LazyFrame:
+        return LazyFrame(plan_add_sort(self._plan, by, ascending, nulls_first))
+
+    def limit(self: LazyFrame, n: int) -> LazyFrame:
+        return LazyFrame(plan_add_limit(self._plan, n))
+
+    def head(self: LazyFrame, n: int = 5) -> LazyFrame:
+        return LazyFrame(plan_add_limit(self._plan, n))
+
+    def slice(self: LazyFrame, offset: int, length: int) -> LazyFrame:
+        return LazyFrame(plan_add_slice(self._plan, offset, length))
+
+    def unique(self: LazyFrame, subset: list[str] | None = None, keep: str = "first", maintain_order: bool = True) -> LazyFrame:
+        return LazyFrame(plan_add_distinct(self._plan, subset, keep, maintain_order))
+
+    def window(
+        self: LazyFrame,
+        partition_by: list[str] | None,
+        order_by: list[str] | None,
+        ascending: bool,
+        ops: list[WindowOpSpec]
+    ) -> LazyFrame:
+        return LazyFrame(plan_add_window(self._plan, partition_by, order_by, ascending, ops))
+
+    def explode(self: LazyFrame, list_col: ListColumn) -> LazyFrame:
+        return LazyFrame(plan_add_explode(self._plan, list_col))
+
+    def with_udf_barrier(
+        self: LazyFrame,
+        spec: UdfSpec,
+        input_cols: list[str],
+        nondeterministic: bool = False,
+        side_effects: bool = False
+    ) -> LazyFrame:
+        return LazyFrame(plan_add_udf_barrier(self._plan, spec, input_cols, nondeterministic, side_effects))
+
+    def materialize(self: LazyFrame, reason: str = "explicit") -> LazyFrame:
+        return LazyFrame(plan_add_materialize(self._plan, reason))
+
+    def sink(self: LazyFrame, sink_kind: str, target_path: str) -> LazyFrame:
+        return LazyFrame(plan_add_sink(self._plan, sink_kind, target_path))
+
+    def collect_with_profile(self: LazyFrame, optimize: bool = True, cfg: OptimizerConfig | None = None) -> LazyCollectResult:
+        plan_to_run: LogicalPlan = optimize_plan(self._plan, cfg) if optimize else optimize_plan(self._plan, OptimizerConfig(False))
+        t0: int = _now_ns()
+        res: PlanExecResult = execute_plan(plan_to_run)
+        t1: int = _now_ns()
+        res.profile.total_elapsed_ns = t1 - t0
+        rt: RelTable = res.table
+        return LazyCollectResult(DataFrame(rt.schema, rt.cols, rt.row_count), res.profile)
+
+    def collect(self: LazyFrame, optimize: bool = True, cfg: OptimizerConfig | None = None) -> DataFrame:
+        return self.collect_with_profile(optimize, cfg).frame
+
+    def collect_with_options(
+        self: LazyFrame,
+        opts: ExecutionOptions,
+        ctx: QueryContext | None = None,
+        optimize: bool = True,
+        cfg: OptimizerConfig | None = None
+    ) -> LazyCollectResult:
+        plan_to_run: LogicalPlan = optimize_plan(self._plan, cfg) if optimize else optimize_plan(self._plan, OptimizerConfig(False))
+        t0: int = _now_ns()
+        c_opt: QueryContext | None = ctx
+        use_ctx: QueryContext = QueryContext(opts, 1, None, "", t0, 0) if c_opt == None else c_opt
+        res: PlanExecResult = execute_plan_with_context(plan_to_run, use_ctx, t0)
+        t1: int = _now_ns()
+        res.profile.total_elapsed_ns = t1 - t0
+        rt: RelTable = res.table
+        return LazyCollectResult(DataFrame(rt.schema, rt.cols, rt.row_count), res.profile)
+
+    def collect_streaming(
+        self: LazyFrame,
+        opts: ExecutionOptions | None = None,
+        ctx: QueryContext | None = None,
+        optimize: bool = True,
+        cfg: OptimizerConfig | None = None
+    ) -> LazyCollectResult:
+        plan_to_run: LogicalPlan = optimize_plan(self._plan, cfg) if optimize else optimize_plan(self._plan, OptimizerConfig(False))
+        t0: int = _now_ns()
+        o_opt: ExecutionOptions | None = opts
+        use_opts: ExecutionOptions = ExecutionOptions() if o_opt == None else o_opt
+        c_opt: QueryContext | None = ctx
+        use_ctx: QueryContext = QueryContext(use_opts, 1, None, "", t0, 0) if c_opt == None else c_opt
+        sink: BatchSink = BatchSink("memory_collect")
+        res: PlanExecResult = execute_plan_streaming(plan_to_run, use_ctx, sink, t0)
+        t1: int = _now_ns()
+        res.profile.total_elapsed_ns = t1 - t0
+        rt: RelTable = res.table
+        return LazyCollectResult(DataFrame(rt.schema, rt.cols, rt.row_count), res.profile)
+
+    def sink_streaming(
+        self: LazyFrame,
+        sink: BatchSink,
+        opts: ExecutionOptions | None = None,
+        ctx: QueryContext | None = None,
+        optimize: bool = True,
+        cfg: OptimizerConfig | None = None
+    ) -> ExecutionProfile:
+        plan_to_run: LogicalPlan = optimize_plan(self._plan, cfg) if optimize else optimize_plan(self._plan, OptimizerConfig(False))
+        t0: int = _now_ns()
+        o_opt: ExecutionOptions | None = opts
+        use_opts: ExecutionOptions = ExecutionOptions() if o_opt == None else o_opt
+        c_opt: QueryContext | None = ctx
+        use_ctx: QueryContext = QueryContext(use_opts, 1, None, "", t0, 0) if c_opt == None else c_opt
+        res: PlanExecResult = execute_plan_streaming(plan_to_run, use_ctx, sink, t0)
+        t1: int = _now_ns()
+        res.profile.total_elapsed_ns = t1 - t0
+        return res.profile
+
+def lazy_frame(df: DataFrame) -> LazyFrame:
+    rt: RelTable = RelTable(df.schema(), df.columns(), df.height())
+    return LazyFrame(plan_from_rel(rt))
+
+def scan_lazy_source(spec: ScanSourceSpec) -> LazyFrame:
+    """Create a lazy Scan plan node without reading or scanning rows until collect()."""
+    return LazyFrame(plan_from_scan(spec))
+
+def concat_lazy(frames: list[LazyFrame], how: str = "vertical") -> LazyFrame:
+    ps: list[LogicalPlan] = []
+    i: int = 0
+    while i < len(frames):
+        ps.append(frames[i]._plan)
+        i = i + 1
+    return LazyFrame(plan_add_union(ps, how))

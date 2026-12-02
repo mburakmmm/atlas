@@ -1,0 +1,11 @@
+# Probe whether core table operations compile under --target wasm32-wasi
+import values
+import schema
+import table
+
+def run_w() -> None:
+    s: schema.Schema = schema.Schema([schema.ColumnDef("id", values.TYPE_INT, False)])
+    t: table.Table = table.create_table(s, [[values.cell_int(10)], [values.cell_int(20)]])
+    print("ATLAS_WASM_SUM=" + str(t.sum_val("id")))
+
+run_w()

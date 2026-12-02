@@ -1,0 +1,74 @@
+# examples/temporal_window_stats_workflow.nox — Expansion II E2.7 Temporal, Window & Stats Toolkit Workflow.
+# Demonstrates FixedDuration vs CalendarInterval, IANA DST policies, dynamic resampling + time interpolation,
+# rolling + EWM + partition fill, rel_join_asof_ex, correlation matrix, and opt-in HLL/KLL sketches.
+
+import atlas
+from atlas import (
+    DType, dtype_datetime, dtype_float64, dtype_utf8,
+    FrameField, FrameSchema, Series, RelTable, GroupAggSpec,
+    series_datetimes, series_floats, series_strs, series_ints, series_opt_floats,
+    FixedDuration, CalendarInterval, add_calendar_interval_utc,
+    parse_iso_datetime_unit, format_iso_datetime_utc,
+    tz_is_supported, tz_resolve_local_ms, series_tz_localize, series_tz_format_iso,
+    rel_resample, series_interpolate, rel_join_asof_ex,
+    series_rolling, series_ewm_mean, rel_describe_stats, rel_corr_matrix,
+    HllSketch, KllQuantileSketch
+)
+
+# 1. FixedDuration vs CalendarInterval
+jan31: int = parse_iso_datetime_unit("2024-01-31T12:00:00Z", "ms")
+feb29: int = add_calendar_interval_utc(jan31, "ms", CalendarInterval(0, 1, 0), False)
+print("Calendar +1 month from 2024-01-31 -> " + format_iso_datetime_utc(feb29, "ms"))
+
+# 2. Hosted IANA DST policies (America/New_York spring-forward & fall-back)
+if tz_is_supported():
+    gap_ms: int = parse_iso_datetime_unit("2024-03-10T02:30:00Z", "ms")
+    shifted: int | None = tz_resolve_local_ms("America/New_York", gap_ms, "shift_forward", "raise")
+    if shifted != None:
+        print("NY gap shift_forward -> " + format_iso_datetime_utc(shifted, "ms"))
+    ist_s: Series = series_tz_localize(series_datetimes("t", [jan31], "ms", "UTC"), "Europe/Istanbul")
+    print("Istanbul localized ISO -> " + series_tz_format_iso(ist_s).get_str(0))
+
+# 3. Irregular sensor grid -> resample -> time interpolate -> rolling & EWM
+ts_s: Series = series_datetimes("ts", [0, 1000, 4000, 5000], "ms", "UTC")
+temp_s: Series = series_floats("temp", [20.0, 22.0, 28.0, 30.0])
+rt_sen: RelTable = RelTable(
+    FrameSchema([FrameField("ts", dtype_datetime("ms", "UTC"), False), FrameField("temp", dtype_float64(), False)]),
+    [ts_s, temp_s],
+    4
+)
+grid: RelTable = rel_resample(rt_sen, "ts", FixedDuration(1000, "ms"), [GroupAggSpec("mean", "temp", "temp")], "floor", "null")
+filled_t: Series = series_interpolate(grid.cols[1], "time", grid.cols[0])
+roll_m: Series = series_rolling(filled_t, 3, "mean", 1, False)
+ewm_m: Series = series_ewm_mean(filled_t, 0.5, True, False, 1)
+print("Resampled grid rows=" + str(grid.row_count) + " t=2s interp=" + str(filled_t.get_float(2)) + " roll3_end=" + str(roll_m.get_float(5)) + " ewm_end=" + str(ewm_m.get_float(5)))
+
+# 4. As-of join calibration & stats summary
+cal_rt: RelTable = RelTable(
+    FrameSchema([FrameField("ts", dtype_datetime("ms", "UTC"), False), FrameField("offset", dtype_float64(), False)]),
+    [series_datetimes("ts", [0, 3000], "ms", "UTC"), series_floats("offset", [0.1, 0.25])],
+    2
+)
+joined: RelTable = rel_join_asof_ex(grid, cal_rt, "ts", None, "backward", 5000, True)
+desc: RelTable = rel_describe_stats(RelTable(
+    FrameSchema([FrameField("temp", dtype_float64(), True), FrameField("offset", dtype_float64(), True)]),
+    [filled_t, joined.cols[2]],
+    grid.row_count
+))
+corr: RelTable = rel_corr_matrix(RelTable(
+    FrameSchema([FrameField("temp", dtype_float64(), True), FrameField("offset", dtype_float64(), True)]),
+    [filled_t, joined.cols[2]],
+    grid.row_count
+), None, "spearman")
+print("AsOf joined rows=" + str(joined.row_count) + " describe stats=" + str(desc.row_count) + " corr(temp,offset)=" + str(corr.cols[2].get_float(0)))
+
+# 5. Explicit opt-in HLL & KLL sketches
+hll: HllSketch = HllSketch(10, 42)
+hll.add_series(series_strs("u", ["a", "b", "c", "a", "d"]))
+kll: KllQuantileSketch = KllQuantileSketch(64, 42)
+kll.add_series(filled_t)
+med_k: float | None = kll.quantile(0.5)
+med_s: str = "null"
+if med_k != None:
+    med_s = str(med_k)
+print("HLL distinct~=" + str(hll.estimate()) + " (rel_err=" + str(hll.rel_std_error()) + ") KLL median~=" + med_s)

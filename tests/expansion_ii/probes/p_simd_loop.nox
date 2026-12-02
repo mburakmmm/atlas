@@ -1,0 +1,29 @@
+# P-SIMD probe: tight typed primitive array reduction & filter for asm/vectorization check
+def sum_i64(xs: list[int]) -> int:
+    acc: int = 0
+    i: int = 0
+    n: int = len(xs)
+    while i < n:
+        acc = acc + xs[i]
+        i = i + 1
+    return acc
+
+def sum_f64(xs: list[float]) -> float:
+    acc: float = 0.0
+    i: int = 0
+    n: int = len(xs)
+    while i < n:
+        acc = acc + xs[i]
+        i = i + 1
+    return acc
+
+def run_probe() -> None:
+    ints: list[int] = [1] * 1024
+    floats: list[float] = [1.5] * 1024
+    si: int = sum_i64(ints)
+    sf: float = sum_f64(floats)
+    assert si == 1024, "sum_i64 failed"
+    assert sf == 1536.0, "sum_f64 failed"
+    print("P-SIMD OK")
+
+run_probe()

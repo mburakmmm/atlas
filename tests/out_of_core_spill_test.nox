@@ -1,0 +1,798 @@
+# tests/out_of_core_spill_test.nox — Expansion II E2.6 Out-of-Core Spill, Format/AEAD/Tamper,
+# External Sort/Top-K, Partitioned GroupBy & Skew Fallback, Partitioned Joins, Cancel & Snapshot Tests.
+
+import nox.test
+import nox.fs
+import nox.path
+import nox.tempfile
+import nox.strings
+import nox.bytes
+import nox.time
+import nox.crypto
+import nox.decimal
+from nox.decimal import Decimal, parse as dec_parse
+import values
+from values import float_nan, float_inf, float_neg_inf, is_nan
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, NullBitmap, bitmap_from_bools,
+    dtype_null, dtype_bool, dtype_int64, dtype_uint64, dtype_float64,
+    dtype_utf8, dtype_binary, dtype_decimal, dtype_date, dtype_datetime, dtype_categorical
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray,
+    IntColumnBuilder, UInt64ColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, BinaryColumnBuilder, DecimalColumnBuilder, CategoricalColumnBuilder
+)
+import df_series
+from df_series import (
+    Series, series_from_chunked, series_all_null,
+    series_ints, series_floats, series_bools, series_strs, series_decimals,
+    series_opt_ints, series_opt_floats, series_opt_strs
+)
+import df_kernels
+from df_kernels import stable_sort_indices_multi
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec, rel_group_by_specs
+import df_relational
+from df_relational import rel_join, rel_top_k
+import atlas
+from atlas import (
+    col, lit_int, expr_gt, DataFrame, dataframe_from_series,
+    LazyFrame, lazy_frame, LogicalPlan, optimize_plan, OptimizerConfig,
+    ExecutionOptions, QueryContext, CancelToken, RecordBatch, BatchSink, BatchPullResult,
+    ExecutionProfile, PlanExecResult,
+    SpillConfig, SpillStore, SpillRunWriter, SpillRunReader,
+    encode_batch_frame, decode_batch_frame, sweep_orphan_spill_dirs,
+    DatasetSnapshot, create_dataset_snapshot,
+    external_sort_rel, external_top_k_rel, external_group_by_rel, external_join_rel,
+    execute_plan_out_of_core,
+    AtlasError, FormatError, ResourceLimitError, ExecutionError, CancelledQueryError,
+    BudgetExceededError, UnsupportedFeatureError
+)
+
+def _abs_f_ooc(x: float) -> float:
+    return -x if x < 0.0 else x
+
+def _mk_temp_root(prefix: str) -> str:
+    return nox.tempfile.mkdtemp(prefix, "")
+
+def _rm_tree_simple(dir_path: str) -> None:
+    if not nox.fs.exists(dir_path):
+        return
+    if nox.fs.is_dir(dir_path):
+        entries: list[str] = nox.fs.read_dir(dir_path)
+        i: int = 0
+        while i < len(entries):
+            sub: str = nox.path.safe_join(dir_path, entries[i])
+            _rm_tree_simple(sub)
+            i = i + 1
+        nox.fs.remove_dir(dir_path)
+    else:
+        nox.fs.remove_file(dir_path)
+
+def _count_spill_children(dir_path: str) -> int:
+    entries: list[str] = nox.fs.read_dir(dir_path)
+    cnt: int = 0
+    i: int = 0
+    while i < len(entries):
+        if nox.strings.starts_with(entries[i], "atlas_spill_q"):
+            cnt = cnt + 1
+        i = i + 1
+    return cnt
+
+def _rels_equal_exact(a: RelTable, b: RelTable, label: str) -> None:
+    nox.test.assert_eq_int(a.row_count, b.row_count, label + ": row_count")
+    nox.test.assert_eq_int(len(a.cols), len(b.cols), label + ": col_count")
+    ci: int = 0
+    while ci < len(a.cols):
+        sa: Series = a.cols[ci]
+        sb: Series = b.cols[ci]
+        nox.test.assert_eq_str(sa.name(), sb.name(), label + ": col name")
+        nox.test.assert_true(sa.dtype().equals(sb.dtype()), label + ": dtype " + sa.name())
+        pk: str = sa.dtype().physical_kind()
+        ri: int = 0
+        while ri < a.row_count:
+            va: bool = sa.is_valid(ri)
+            vb: bool = sb.is_valid(ri)
+            nox.test.assert_true(va == vb, label + ": nullity col=" + sa.name() + " r=" + str(ri))
+            if va:
+                if pk == "int64":
+                    nox.test.assert_eq_int(sa.get_int(ri), sb.get_int(ri), label + ": int col=" + sa.name() + " r=" + str(ri))
+                elif pk == "u64":
+                    nox.test.assert_true(sa.get_u64(ri) == sb.get_u64(ri), label + ": u64 col=" + sa.name() + " r=" + str(ri))
+                elif pk == "float64":
+                    fa: float = sa.get_float(ri)
+                    fb: float = sb.get_float(ri)
+                    if is_nan(fa) or is_nan(fb):
+                        nox.test.assert_true(is_nan(fa) and is_nan(fb), label + ": nan col=" + sa.name() + " r=" + str(ri))
+                    elif fa == fb:
+                        pass
+                    else:
+                        diff: float = _abs_f_ooc(fa - fb)
+                        nox.test.assert_true(diff <= 1e-9, label + ": float col=" + sa.name() + " r=" + str(ri))
+                elif pk == "bitpack":
+                    nox.test.assert_true(sa.get_bool(ri) == sb.get_bool(ri), label + ": bool col=" + sa.name() + " r=" + str(ri))
+                elif pk == "utf8_offsets" or pk == "categorical":
+                    nox.test.assert_eq_str(sa.get_str(ri), sb.get_str(ri), label + ": str col=" + sa.name() + " r=" + str(ri))
+                elif pk == "decimal":
+                    nox.test.assert_true(sa.get_decimal(ri) == sb.get_decimal(ri), label + ": dec col=" + sa.name() + " r=" + str(ri))
+                elif pk == "binary_offsets":
+                    ba: list[u8] = sa.get_bytes(ri)
+                    bb: list[u8] = sb.get_bytes(ri)
+                    nox.test.assert_eq_int(len(ba), len(bb), label + ": bin len")
+                    bi: int = 0
+                    while bi < len(ba):
+                        nox.test.assert_true(ba[bi] == bb[bi], label + ": bin byte")
+                        bi = bi + 1
+            ri = ri + 1
+        ci = ci + 1
+
+def _build_all_dtype_batch() -> RecordBatch:
+    # 4 rows across all supported physical kinds: Int64, UInt64, Float64, Bool, Utf8, Binary, Decimal, Date, Datetime, Categorical, Null
+    s_int: Series = series_opt_ints("i64", [10, -9223372036854775807, 0, 42], [True, True, False, True])
+
+    u_b: UInt64ColumnBuilder = UInt64ColumnBuilder(4)
+    u_b.append_u64(u64(0))
+    u_b.append_u64(u64(9223372036854775807) * u64(2) + u64(1))
+    u_b.append_null()
+    u_b.append_u64(u64(9007199254740995))
+    s_u64: Series = series_from_chunked("u64", ChunkedArray(dtype_uint64(), [u_b.finish()]))
+
+    neg_zero: float = -0.0
+    s_flt: Series = series_opt_floats("f64", [float_nan(), float_inf(), neg_zero, -3.25], [True, True, True, False])
+    s_bol: Series = series_bools("bol", [True, False, True, False])
+    s_str: Series = series_opt_strs("txt", ["alpha", "", "türkçe_β", "z"], [True, True, False, True])
+
+    bin_b: BinaryColumnBuilder = BinaryColumnBuilder(4)
+    bin_b.append_bytes([u8(0), u8(255), u8(127)])
+    bin_b.append_null()
+    bin_b.append_bytes([])
+    bin_b.append_bytes([u8(65), u8(66)])
+    s_bin: Series = series_from_chunked("raw", ChunkedArray(dtype_binary(), [bin_b.finish()]))
+
+    s_dec: Series = series_decimals("dec", [dec_parse("12.34"), dec_parse("-99.95"), dec_parse("0.00"), dec_parse("1.50")], 12, 2)
+
+    dt_date: DType = dtype_date()
+    d_b: IntColumnBuilder = IntColumnBuilder(dt_date, 4)
+    d_b.append_int(19723)
+    d_b.append_null()
+    d_b.append_int(-10)
+    d_b.append_int(20000)
+    s_date: Series = series_from_chunked("dt", ChunkedArray(dt_date, [d_b.finish()]))
+
+    dt_ts: DType = dtype_datetime("ms", "UTC")
+    ts_b: IntColumnBuilder = IntColumnBuilder(dt_ts, 4)
+    ts_b.append_int(1700000000123)
+    ts_b.append_int(-5000)
+    ts_b.append_null()
+    ts_b.append_int(0)
+    s_ts: Series = series_from_chunked("ts", ChunkedArray(dt_ts, [ts_b.finish()]))
+
+    cat_b: CategoricalColumnBuilder = CategoricalColumnBuilder()
+    cat_b.append_str("east")
+    cat_b.append_str("west")
+    cat_b.append_null()
+    cat_b.append_str("east")
+    s_cat: Series = series_from_chunked("cat", ChunkedArray(dtype_categorical(), [cat_b.finish()]))
+
+    s_nil: Series = series_all_null("nil", dtype_null(), 4)
+
+    cols: list[Series] = [s_int, s_u64, s_flt, s_bol, s_str, s_bin, s_dec, s_date, s_ts, s_cat, s_nil]
+    fields: list[FrameField] = []
+    i: int = 0
+    while i < len(cols):
+        fields.append(FrameField(cols[i].name(), cols[i].dtype(), True))
+        i = i + 1
+    return RecordBatch(FrameSchema(fields), cols, 4, 7)
+
+def test_spill_format_roundtrip_all_dtypes_plaintext_and_aead() -> None:
+    root: str = _mk_temp_root("atlas_t_fmt_")
+    try:
+        rb_in: RecordBatch = _build_all_dtype_batch()
+        rt_in: RelTable = rb_in.to_rel()
+        modes: list[bool] = [False, True]
+        mi: int = 0
+        while mi < len(modes):
+            enc: bool = modes[mi]
+            cfg: SpillConfig = SpillConfig(root, 10485760, 64, 32, 8, enc)
+            store: SpillStore = SpillStore(cfg, 100 + mi)
+            ctx: QueryContext = QueryContext(ExecutionOptions(), 100 + mi)
+            try:
+                wr: SpillRunWriter = store.open_writer("seg_all")
+                wr.write_batch(ctx, rb_in, 0)
+                seg_done: str = wr.finish()
+                nox.test.assert_eq_str("seg_all", seg_done, "finish returns seg_id")
+                nox.test.assert_true(ctx.metrics.spill_bytes > 0, "spill_bytes > 0")
+                nox.test.assert_eq_int(1, ctx.metrics.spill_files, "spill_files == 1")
+
+                rd: SpillRunReader = store.open_reader("seg_all")
+                try:
+                    pr: BatchPullResult = rd.next_batch(ctx, 0)
+                    nox.test.assert_true(pr.has_batch(), "reader returns batch")
+                    rb_out: RecordBatch = pr.unwrap()
+                    nox.test.assert_eq_int(4, rb_out.row_count, "row_count preserved")
+                    _rels_equal_exact(rt_in, rb_out.to_rel(), "all_dtype enc=" + str(enc))
+                    # Check -0.0 sign bit preserved via 1.0/-0.0 == -Inf vs +Inf
+                    f_negz: float = rb_out.cols[2].get_float(2)
+                    nox.test.assert_true((1.0 / f_negz) < 0.0, "-0.0 sign bit preserved")
+
+                    pr2: BatchPullResult = rd.next_batch(ctx, 0)
+                    nox.test.assert_true(pr2.is_eos(), "eos after single batch")
+                finally:
+                    rd.close()
+            finally:
+                store.cleanup()
+                ctx.close()
+            mi = mi + 1
+        nox.test.assert_eq_int(0, _count_spill_children(root), "0 leaked spill dirs")
+
+        # Unsupported cipher fails closed
+        bad_enc: bool = False
+        try:
+            _cfg_bad: SpillConfig = SpillConfig(root, 1048576, 16, 16, 4, True, "aes-256-gcm-fake")
+        except UnsupportedFeatureError:
+            bad_enc = True
+        nox.test.assert_true(bad_enc, "unsupported cipher raises UnsupportedFeatureError")
+    finally:
+        _rm_tree_simple(root)
+
+def test_spill_corrupt_header_prealloc_and_tamper_detection() -> None:
+    root: str = _mk_temp_root("atlas_t_tamp_")
+    try:
+        rb: RecordBatch = _build_all_dtype_batch()
+        cfg: SpillConfig = SpillConfig(root, 10485760, 64, 32, 8, False)
+        frame: str = encode_batch_frame(rb, cfg, "", "aad1")
+        raw: list[int] = nox.bytes.list_from_str(frame)
+
+        # 1. Corrupt magic bytes
+        bad_magic: list[int] = raw[:]
+        bad_magic[0] = 88
+        got_magic_err: bool = False
+        try:
+            _d1: RecordBatch = decode_batch_frame(nox.bytes.str_from_list(bad_magic), cfg, "", "aad1")
+        except FormatError:
+            got_magic_err = True
+        nox.test.assert_true(got_magic_err, "bad magic triggers FormatError")
+
+        # 2. Truncated header
+        got_trunc_err: bool = False
+        try:
+            _d2: RecordBatch = decode_batch_frame(nox.bytes.str_from_list(raw[0:20]), cfg, "", "aad1")
+        except FormatError:
+            got_trunc_err = True
+        nox.test.assert_true(got_trunc_err, "truncated header triggers FormatError")
+
+        # 3. SHA-256 tamper detection (flip last byte of payload)
+        tamp_sha: list[int] = raw[:]
+        last_i: int = len(tamp_sha) - 1
+        tamp_sha[last_i] = (tamp_sha[last_i] + 1) % 256
+        got_sha_err: bool = False
+        try:
+            _d3: RecordBatch = decode_batch_frame(nox.bytes.str_from_list(tamp_sha), cfg, "", "aad1")
+        except FormatError:
+            got_sha_err = True
+        nox.test.assert_true(got_sha_err, "SHA-256 tamper triggers FormatError")
+
+        # 4. Pre-allocation metadata guard: spoof tight max_segment_rows / max_segment_cols
+        tiny_rows_cfg: SpillConfig = SpillConfig(root, 10485760, 64, 32, 8, False, "xchacha20-poly1305", 67108864, 2, 4096)
+        got_rows_guard: bool = False
+        try:
+            _d4: RecordBatch = decode_batch_frame(frame, tiny_rows_cfg, "", "aad1")
+        except FormatError:
+            got_rows_guard = True
+        nox.test.assert_true(got_rows_guard, "oversized nrows rejected pre-allocation")
+
+        tiny_cols_cfg: SpillConfig = SpillConfig(root, 10485760, 64, 32, 8, False, "xchacha20-poly1305", 67108864, 10000, 3)
+        got_cols_guard: bool = False
+        try:
+            _d5: RecordBatch = decode_batch_frame(frame, tiny_cols_cfg, "", "aad1")
+        except FormatError:
+            got_cols_guard = True
+        nox.test.assert_true(got_cols_guard, "oversized ncols rejected pre-allocation")
+
+        # 5. AEAD ciphertext/tag tamper & wrong AAD fail closed
+        cfg_enc: SpillConfig = SpillConfig(root, 10485760, 64, 32, 8, True)
+        key_hex: str = nox.crypto.secure_random_hex(32)
+        enc_frame: str = encode_batch_frame(rb, cfg_enc, key_hex, "segA")
+        enc_raw: list[int] = nox.bytes.list_from_str(enc_frame)
+        enc_raw[len(enc_raw) - 2] = (enc_raw[len(enc_raw) - 2] + 7) % 256
+        got_aead_err: bool = False
+        try:
+            _d6: RecordBatch = decode_batch_frame(nox.bytes.str_from_list(enc_raw), cfg_enc, key_hex, "segA")
+        except FormatError:
+            got_aead_err = True
+        nox.test.assert_true(got_aead_err, "AEAD tamper triggers FormatError")
+
+        got_aad_err: bool = False
+        try:
+            _d7: RecordBatch = decode_batch_frame(enc_frame, cfg_enc, key_hex, "wrong_seg")
+        except FormatError:
+            got_aad_err = True
+        nox.test.assert_true(got_aad_err, "wrong AAD rejected with FormatError")
+    finally:
+        _rm_tree_simple(root)
+
+def test_spill_fault_injection_and_root_preservation() -> None:
+    root: str = _mk_temp_root("atlas_t_flt_")
+    try:
+        keep_file: str = nox.path.safe_join(root, "keep_sibling.txt")
+        nox.fs.write_string(keep_file, "do-not-delete")
+        rb: RecordBatch = _build_all_dtype_batch()
+
+        modes: list[str] = ["disk_full", "permission", "partial_write"]
+        mi: int = 0
+        while mi < len(modes):
+            m: str = modes[mi]
+            cfg: SpillConfig = SpillConfig(root, 1048576, 32, 16, 8, False, "xchacha20-poly1305", 67108864, 100000, 4096, m)
+            ctx: QueryContext = QueryContext(ExecutionOptions(), 200 + mi)
+            store_opt: SpillStore | None = None
+            caught: bool = False
+            try:
+                st: SpillStore = SpillStore(cfg, 200 + mi)
+                store_opt = st
+                wr: SpillRunWriter = st.open_writer("seg_f")
+                wr.write_batch(ctx, rb, 0)
+                _f: str = wr.finish()
+            except ExecutionError:
+                caught = True
+            finally:
+                if store_opt != None:
+                    st_c: SpillStore = store_opt
+                    st_c.cleanup()
+                ctx.close()
+            nox.test.assert_true(caught, "fault mode=" + m + " raises ExecutionError")
+            nox.test.assert_eq_int(0, _count_spill_children(root), "0 leaked dirs after " + m)
+            mi = mi + 1
+
+        nox.test.assert_true(nox.fs.is_dir(root), "caller spill_root preserved")
+        nox.test.assert_true(nox.fs.is_file(keep_file), "unrelated sibling file untouched")
+        nox.test.assert_eq_str("do-not-delete", nox.fs.read_to_string(keep_file), "sibling file intact")
+    finally:
+        _rm_tree_simple(root)
+
+def test_spill_quotas_and_orphan_sweeper() -> None:
+    root: str = _mk_temp_root("atlas_t_qta_")
+    try:
+        rb: RecordBatch = _build_all_dtype_batch()
+        # 1. max_spill_bytes quota
+        cfg_bytes: SpillConfig = SpillConfig(root, 64, 32, 16, 8, False)
+        s1: SpillStore = SpillStore(cfg_bytes, 301)
+        c1: QueryContext = QueryContext(ExecutionOptions(), 301)
+        got_byte_limit: bool = False
+        try:
+            w1: SpillRunWriter = s1.open_writer("q_b")
+            w1.write_batch(c1, rb, 0)
+        except ResourceLimitError:
+            got_byte_limit = True
+        finally:
+            s1.cleanup()
+            c1.close()
+        nox.test.assert_true(got_byte_limit, "max_spill_bytes enforced")
+
+        # 2. max_spill_files quota
+        cfg_files: SpillConfig = SpillConfig(root, 10485760, 1, 16, 8, False)
+        s2: SpillStore = SpillStore(cfg_files, 302)
+        c2: QueryContext = QueryContext(ExecutionOptions(), 302)
+        got_file_limit: bool = False
+        try:
+            w2a: SpillRunWriter = s2.open_writer("f1")
+            w2a.write_batch(c2, rb, 0)
+            _f1: str = w2a.finish()
+            w2b: SpillRunWriter = s2.open_writer("f2")
+            w2b.write_batch(c2, rb, 0)
+        except ResourceLimitError:
+            got_file_limit = True
+        finally:
+            s2.cleanup()
+            c2.close()
+        nox.test.assert_true(got_file_limit, "max_spill_files enforced")
+
+        # 3. max_open_fds quota
+        cfg_fds: SpillConfig = SpillConfig(root, 10485760, 32, 16, 2, False)
+        s3: SpillStore = SpillStore(cfg_fds, 303)
+        c3: QueryContext = QueryContext(ExecutionOptions(), 303)
+        got_fd_limit: bool = False
+        wa_opt: SpillRunWriter | None = None
+        wb_opt: SpillRunWriter | None = None
+        try:
+            wa: SpillRunWriter = s3.open_writer("fd1")
+            wa_opt = wa
+            wb: SpillRunWriter = s3.open_writer("fd2")
+            wb_opt = wb
+            wc: SpillRunWriter = s3.open_writer("fd3")
+            wc.abort()
+        except ResourceLimitError:
+            got_fd_limit = True
+        finally:
+            if wb_opt != None:
+                wb_c: SpillRunWriter = wb_opt
+                wb_c.abort()
+            if wa_opt != None:
+                wa_c: SpillRunWriter = wa_opt
+                wa_c.abort()
+            s3.cleanup()
+            c3.close()
+        nox.test.assert_true(got_fd_limit, "max_open_fds enforced")
+
+        # 4. sweep_orphan_spill_dirs: expired Atlas dir swept, fresh & non-Atlas kept
+        now_ms: int = nox.time.now_ms()
+        old_dir: str = nox.path.safe_join(root, "atlas_spill_q888_dead")
+        nox.fs.create_dir(old_dir)
+        nox.fs.write_string(nox.path.safe_join(old_dir, ".atlas_spill_owner.json"), "{\"magic\":\"atlas.spill.owner.v1\",\"query_id\":888,\"created_ms\":" + str(now_ms - 5000000) + ",\"active\":true}")
+        nox.fs.write_string(nox.path.safe_join(old_dir, "leftover.sp"), "x")
+
+        unowned_dir: str = nox.path.safe_join(root, "atlas_spill_q887_unowned")
+        nox.fs.create_dir(unowned_dir)
+        nox.fs.write_string(nox.path.safe_join(unowned_dir, ".atlas_spill_owner.json"), "{\"magic\":\"other.tool.v1\",\"created_ms\":0}")
+
+        fresh_dir: str = nox.path.safe_join(root, "atlas_spill_q889_live")
+        nox.fs.create_dir(fresh_dir)
+        nox.fs.write_string(nox.path.safe_join(fresh_dir, ".atlas_spill_owner.json"), "{\"magic\":\"atlas.spill.owner.v1\",\"query_id\":889,\"created_ms\":" + str(now_ms - 1000) + ",\"active\":true}")
+
+        other_dir: str = nox.path.safe_join(root, "user_notes")
+        nox.fs.create_dir(other_dir)
+        nox.fs.write_string(nox.path.safe_join(other_dir, "keep.txt"), "safe")
+
+        swept: int = sweep_orphan_spill_dirs(root, 3600000, now_ms)
+        nox.test.assert_eq_int(swept, 1, "only expired Atlas dir swept")
+        nox.test.assert_true(not nox.fs.exists(old_dir), "expired orphan dir removed")
+        nox.test.assert_true(nox.fs.is_dir(unowned_dir), "unowned marker dir preserved")
+        nox.test.assert_true(nox.fs.is_dir(fresh_dir), "fresh Atlas dir preserved")
+        nox.test.assert_true(nox.fs.is_dir(other_dir), "non-Atlas dir untouched")
+    finally:
+        _rm_tree_simple(root)
+
+def _build_sort_table(n: int) -> RelTable:
+    keys: list[int] = []
+    keys_v: list[bool] = []
+    scores: list[float] = []
+    scores_v: list[bool] = []
+    tags: list[str] = []
+    ids: list[int] = []
+    i: int = 0
+    while i < n:
+        kv: int = (i * 17 + 5) % 40
+        keys.append(kv)
+        keys_v.append((i % 29) != 0)
+        if i % 37 == 0:
+            scores.append(float_nan())
+            scores_v.append(True)
+        else:
+            scores.append(float((i * 13) % 97) * 0.5)
+            scores_v.append((i % 19) != 0)
+        tags.append("row_tag_" + str(i % 25) + "_payload")
+        ids.append(i)
+        i = i + 1
+    s_k: Series = series_opt_ints("k", keys, keys_v)
+    s_sc: Series = series_opt_floats("score", scores, scores_v)
+    s_tg: Series = series_strs("tag", tags)
+    s_id: Series = series_ints("id", ids)
+    fs: FrameSchema = FrameSchema([
+        FrameField("k", dtype_int64(), True),
+        FrameField("score", dtype_float64(), True),
+        FrameField("tag", dtype_utf8(), False),
+        FrameField("id", dtype_int64(), False)
+    ])
+    return RelTable(fs, [s_k, s_sc, s_tg, s_id], n)
+
+def test_external_sort_and_top_k_3x_over_budget_parity() -> None:
+    root: str = _mk_temp_root("atlas_t_srt_")
+    try:
+        rt: RelTable = _build_sort_table(1200)
+        # Input > 3x budget (logical size ~54 KB -> use budget 16 KB!)
+        scfg: SpillConfig = SpillConfig(root, 10485760, 256, 64, 4, False)
+        opts: ExecutionOptions = ExecutionOptions(16000, 0, 0, 0, 0, 0, 128)
+        ctx: QueryContext = QueryContext(opts, 401)
+        out_ext: RelTable = external_sort_rel(rt, ["k", "score"], [True, False], False, ctx, scfg, 2)
+        nox.test.assert_true(ctx.metrics.spill_bytes > 0, "external_sort spilled bytes > 0")
+        nox.test.assert_true(ctx.metrics.spill_files > 1, "external_sort spilled multiple runs")
+        nox.test.assert_eq_int(0, _count_spill_children(root), "0 leaked sort spill dirs")
+
+        # In-memory parity check
+        ref_idx: list[int] = stable_sort_indices_multi([rt.cols[0], rt.cols[1]], [True, False], False)
+        ref_cols: list[Series] = [rt.cols[0].take(ref_idx), rt.cols[1].take(ref_idx), rt.cols[2].take(ref_idx), rt.cols[3].take(ref_idx)]
+        ref_rt: RelTable = RelTable(rt.schema, ref_cols, rt.row_count)
+        _rels_equal_exact(ref_rt, out_ext, "external_sort parity >3x budget")
+        ctx.close()
+
+        # external_top_k_rel parity
+        ctx_tk: QueryContext = QueryContext(opts, 402)
+        out_tk: RelTable = external_top_k_rel(rt, 15, ["k", "score"], [True, False], False, ctx_tk, scfg, 2)
+        ref_tk: RelTable = rel_top_k(rt, 15, ["k", "score"], [True, False], False)
+        _rels_equal_exact(ref_tk, out_tk, "external_top_k parity")
+        nox.test.assert_true(ctx_tk.metrics.spill_bytes > 0, "external_top_k spilled bytes > 0")
+        nox.test.assert_eq_int(0, _count_spill_children(root), "0 leaked top_k spill dirs")
+        ctx_tk.close()
+    finally:
+        _rm_tree_simple(root)
+
+def test_partitioned_groupby_3x_budget_and_skew_fallback() -> None:
+    root: str = _mk_temp_root("atlas_t_gb_")
+    try:
+        n: int = 1000
+        gkeys: list[str] = []
+        gkeys_v: list[bool] = []
+        vals: list[int] = []
+        vals_v: list[bool] = []
+        weights: list[float] = []
+        i: int = 0
+        while i < n:
+            if i % 43 == 0:
+                gkeys.append("")
+                gkeys_v.append(False)
+            else:
+                gkeys.append("dept_" + str((i * 7) % 30))
+                gkeys_v.append(True)
+            vals.append((i * 11) - 250)
+            vals_v.append((i % 13) != 0)
+            weights.append(float((i % 50) + 1) * 0.25)
+            i = i + 1
+
+        s_k: Series = series_opt_strs("grp", gkeys, gkeys_v)
+        s_v: Series = series_opt_ints("v", vals, vals_v)
+        s_w: Series = series_floats("w", weights)
+        fs: FrameSchema = FrameSchema([
+            FrameField("grp", dtype_utf8(), True),
+            FrameField("v", dtype_int64(), True),
+            FrameField("w", dtype_float64(), False)
+        ])
+        rt: RelTable = RelTable(fs, [s_k, s_v, s_w], n)
+        specs: list[GroupAggSpec] = [
+            GroupAggSpec("count", "", "cnt"),
+            GroupAggSpec("count_valid", "v", "v_valid"),
+            GroupAggSpec("sum", "v", "v_sum"),
+            GroupAggSpec("mean", "w", "w_mean"),
+            GroupAggSpec("variance", "w", "w_var"),
+            GroupAggSpec("std", "w", "w_std"),
+            GroupAggSpec("min", "v", "v_min"),
+            GroupAggSpec("max", "v", "v_max"),
+            GroupAggSpec("first", "v", "v_first"),
+            GroupAggSpec("last", "v", "v_last"),
+            GroupAggSpec("n_unique", "v", "v_uniq")
+        ]
+
+        ref_gb: RelTable = rel_group_by_specs(rt.schema, rt.cols, rt.row_count, ["grp"], specs, False, True, 0)
+        scfg: SpillConfig = SpillConfig(root, 10485760, 256, 32, 8, False)
+        ctx: QueryContext = QueryContext(ExecutionOptions(12000, 0, 0, 0, 0, 0, 128), 501)
+        out_gb: RelTable = external_group_by_rel(rt, ["grp"], specs, False, True, 0, "exact", ctx, scfg)
+        nox.test.assert_true(ctx.metrics.spill_bytes > 0, "external_group_by spilled > 0")
+        nox.test.assert_eq_int(0, _count_spill_children(root), "0 leaked groupby dirs")
+        _rels_equal_exact(ref_gb, out_gb, "partitioned_groupby all agg parity")
+        ctx.close()
+
+        # 95% single hot-key skew test >3x budget triggering streaming sort skew fallback
+        sk_keys: list[str] = []
+        sk_vals: list[int] = []
+        sk_w: list[float] = []
+        j: int = 0
+        while j < 1000:
+            if j % 20 == 0:
+                sk_keys.append("tail_" + str(j // 20))
+            else:
+                sk_keys.append("HOT_KEY_SINGLE_PARTITION")
+            sk_vals.append(j * 3)
+            sk_w.append(float(j % 17) * 1.5)
+            j = j + 1
+        rt_skew: RelTable = RelTable(
+            FrameSchema([FrameField("grp", dtype_utf8(), False), FrameField("v", dtype_int64(), False), FrameField("w", dtype_float64(), False)]),
+            [series_strs("grp", sk_keys), series_ints("v", sk_vals), series_floats("w", sk_w)],
+            1000
+        )
+        specs_sk: list[GroupAggSpec] = [
+            GroupAggSpec("count", "", "cnt"),
+            GroupAggSpec("sum", "v", "v_sum"),
+            GroupAggSpec("mean", "w", "w_mean"),
+            GroupAggSpec("std", "w", "w_std"),
+            GroupAggSpec("first", "v", "v_first"),
+            GroupAggSpec("last", "v", "v_last")
+        ]
+        ref_skew: RelTable = rel_group_by_specs(rt_skew.schema, rt_skew.cols, rt_skew.row_count, ["grp"], specs_sk, False, True, 0)
+        ctx_sk: QueryContext = QueryContext(ExecutionOptions(12000, 0, 0, 0, 0, 0, 128), 502)
+        out_skew: RelTable = external_group_by_rel(rt_skew, ["grp"], specs_sk, False, True, 0, "exact", ctx_sk, scfg)
+        nox.test.assert_true(ctx_sk.metrics.spill_bytes > 0, "skew fallback spilled > 0")
+        nox.test.assert_eq_int(0, _count_spill_children(root), "0 leaked skew groupby dirs")
+        _rels_equal_exact(ref_skew, out_skew, "95% hot-key skew parity")
+        ctx_sk.close()
+
+        # Unsupported approx policy fails closed
+        bad_pol: bool = False
+        try:
+            _a: RelTable = external_group_by_rel(rt, ["grp"], specs_sk, False, True, 0, "approx", None, scfg)
+        except UnsupportedFeatureError:
+            bad_pol = True
+        nox.test.assert_true(bad_pol, "exact_policy='approx' rejected")
+    finally:
+        _rm_tree_simple(root)
+
+def test_partitioned_joins_all_modes_and_streaming_sink() -> None:
+    root: str = _mk_temp_root("atlas_t_jn_")
+    try:
+        # 500 left rows & 500 right rows (mostly 1:1 + duplicates, non-matches, and nulls)
+        lk: list[int] = []
+        lk_v: list[bool] = []
+        lval: list[str] = []
+        i: int = 0
+        while i < 500:
+            if i % 100 == 0:
+                lk.append(0)
+                lk_v.append(False)
+            elif i < 450:
+                lk.append(i)
+                lk_v.append(True)
+            else:
+                lk.append(1000 + (i % 10))
+                lk_v.append(True)
+            lval.append("L_" + str(i) + "_padding_text")
+            i = i + 1
+
+        rk: list[int] = []
+        rk_v: list[bool] = []
+        rval: list[int] = []
+        j: int = 0
+        while j < 500:
+            if j % 100 == 0:
+                rk.append(0)
+                rk_v.append(False)
+            elif j < 450:
+                rk.append(j)
+                rk_v.append(True)
+            else:
+                rk.append(2000 + (j % 10))
+                rk_v.append(True)
+            rval.append(j * 10)
+            j = j + 1
+
+        left: RelTable = RelTable(
+            FrameSchema([FrameField("id", dtype_int64(), True), FrameField("l_s", dtype_utf8(), False)]),
+            [series_opt_ints("id", lk, lk_v), series_strs("l_s", lval)],
+            500
+        )
+        right: RelTable = RelTable(
+            FrameSchema([FrameField("id", dtype_int64(), True), FrameField("r_v", dtype_int64(), False)]),
+            [series_opt_ints("id", rk, rk_v), series_ints("r_v", rval)],
+            500
+        )
+
+        scfg: SpillConfig = SpillConfig(root, 10485760, 256, 32, 8, False)
+        modes: list[str] = ["inner", "left", "right", "full", "semi", "anti"]
+        mi: int = 0
+        while mi < len(modes):
+            how: str = modes[mi]
+            ne_idx: int = 0
+            while ne_idx < 2:
+                nulls_eq: bool = (ne_idx == 1)
+                ref_j: RelTable = rel_join(left, right, ["id"], ["id"], how, "_r", nulls_eq, "many_to_many", 0, False)
+                ctx_j: QueryContext = QueryContext(ExecutionOptions(8000, 0, 0, 0, 0, 0, 64), 600 + mi * 2 + ne_idx)
+                ext_j: RelTable = external_join_rel(left, right, ["id"], ["id"], how, "_r", nulls_eq, "many_to_many", 0, False, ctx_j, scfg, None)
+                nox.test.assert_true(ctx_j.metrics.spill_bytes > 0, "external_join spilled how=" + how)
+                _rels_equal_exact(ref_j, ext_j, "external_join how=" + how + " ne=" + str(nulls_eq))
+                ctx_j.close()
+                ne_idx = ne_idx + 1
+            mi = mi + 1
+        nox.test.assert_eq_int(0, _count_spill_children(root), "0 leaked join dirs")
+
+        # Fanout join: 300x100 on 10 keys (3000 output rows) on tight budget -> collect fails closed, BatchSink succeeds!
+        # 20 matching right rows per key chunk -> 300 * 10 = 3000 rows if single key, wait use 10 keys * 30x10 = 3000 rows (~48 KB+)
+        k_l2: list[int] = []
+        v_l2: list[int] = []
+        x: int = 0
+        while x < 300:
+            k_l2.append(x % 10)
+            v_l2.append(x)
+            x = x + 1
+        k_r2: list[int] = []
+        v_r2: list[int] = []
+        y: int = 0
+        while y < 100:
+            k_r2.append(y % 10)
+            v_r2.append(y)
+            y = y + 1
+        left_fan: RelTable = RelTable(
+            FrameSchema([FrameField("jk", dtype_int64(), False), FrameField("lv", dtype_int64(), False)]),
+            [series_ints("jk", k_l2), series_ints("lv", v_l2)],
+            300
+        )
+        right_fan: RelTable = RelTable(
+            FrameSchema([FrameField("jk", dtype_int64(), False), FrameField("rv", dtype_int64(), False)]),
+            [series_ints("jk", k_r2), series_ints("rv", v_r2)],
+            100
+        )
+        # Expected 3000 matched rows (~72 KB output > 12 KB budget)
+        ctx_fail: QueryContext = QueryContext(ExecutionOptions(12000, 0, 0, 0, 0, 0, 64), 650)
+        got_collect_oom: bool = False
+        try:
+            _jf: RelTable = external_join_rel(left_fan, right_fan, ["jk"], ["jk"], "inner", "_r", False, "many_to_many", 0, False, ctx_fail, scfg, BatchSink("memory_collect"))
+        except BudgetExceededError:
+            got_collect_oom = True
+        finally:
+            ctx_fail.close()
+        nox.test.assert_true(got_collect_oom, "fanout join collect fails closed on tight budget")
+
+        # Same fanout join succeeds via streaming BatchSink("count_sum_agg", "rv")
+        ctx_sk: QueryContext = QueryContext(ExecutionOptions(12000, 0, 0, 0, 0, 0, 64), 651)
+        sink_agg: BatchSink = BatchSink("count_sum_agg", "rv")
+        out_agg: RelTable = external_join_rel(left_fan, right_fan, ["jk"], ["jk"], "inner", "_r", False, "many_to_many", 0, False, ctx_sk, scfg, sink_agg)
+        ref_fan: RelTable = rel_join(left_fan, right_fan, ["jk"], ["jk"], "inner", "_r", False, "many_to_many", 0, False)
+        nox.test.assert_eq_int(ref_fan.row_count, out_agg.cols[0].get_int(0), "streaming fanout join exact row_count")
+        nox.test.assert_eq_int(ref_fan.cols[2].sum_int(), out_agg.cols[1].get_int(0), "streaming fanout join exact sum_int")
+        nox.test.assert_eq_int(0, _count_spill_children(root), "0 leaked dirs after sink join")
+        ctx_sk.close()
+    finally:
+        _rm_tree_simple(root)
+
+def test_execute_plan_out_of_core_cancel_cleanup_and_snapshot() -> None:
+    root: str = _mk_temp_root("atlas_t_pln_")
+    data_dir: str = _mk_temp_root("atlas_t_snap_")
+    try:
+        # 1. End-to-end LogicalPlan via execute_plan_out_of_core
+        rt: RelTable = _build_sort_table(1000)
+        lf: LazyFrame = lazy_frame(dataframe_from_series(rt.cols)).filter(expr_gt(col("k"), lit_int(5))).sort(["k", "score"], [True, False], False)
+        opt_lp: LogicalPlan = optimize_plan(lf.logical_plan(), OptimizerConfig())
+        scfg: SpillConfig = SpillConfig(root, 10485760, 256, 32, 8, False)
+        ctx: QueryContext = QueryContext(ExecutionOptions(12000, 0, 0, 0, 0, 0, 128), 701)
+        res_ooc: PlanExecResult = execute_plan_out_of_core(opt_lp, ctx, scfg)
+        nox.test.assert_eq_str("out_of_core", res_ooc.profile.engine_used, "out_of_core mode")
+        nox.test.assert_true(res_ooc.profile.spill_bytes > 0, "profile.spill_bytes > 0")
+        nox.test.assert_true(res_ooc.profile.spill_files > 0, "profile.spill_files > 0")
+
+        ref_df: DataFrame = lf.collect()
+        ref_rel: RelTable = RelTable(ref_df.schema(), ref_df.columns(), ref_df.height())
+        _rels_equal_exact(ref_rel, res_ooc.table, "execute_plan_out_of_core Filter->Sort parity")
+        nox.test.assert_eq_int(0, _count_spill_children(root), "0 leaked dirs after plan")
+
+        # 2. Mid-execution CancelToken cleanup
+        tok: CancelToken = CancelToken()
+        tok.cancel("user abort")
+        ctx_can: QueryContext = QueryContext(ExecutionOptions(12000, 0, 0, 0, 0, 0, 128), 702, tok)
+        got_cancel: bool = False
+        try:
+            _rc: PlanExecResult = execute_plan_out_of_core(opt_lp, ctx_can, scfg)
+        except CancelledQueryError:
+            got_cancel = True
+        nox.test.assert_true(got_cancel, "cancelled query raises CancelledQueryError")
+        nox.test.assert_eq_int(0, _count_spill_children(root), "0 leaked dirs on cancellation")
+
+        # 3. DatasetSnapshot deterministic sort, exclude_dir guard, and mutation detection
+        nox.fs.write_string(nox.path.safe_join(data_dir, "b.csv"), "id\n2\n")
+        nox.fs.write_string(nox.path.safe_join(data_dir, "a.csv"), "id\n1\n")
+        sub_sp: str = nox.path.safe_join(data_dir, "spill_sub")
+        nox.fs.create_dir(sub_sp)
+        nox.fs.write_string(nox.path.safe_join(sub_sp, "tmp.sp"), "ignore")
+
+        got_excl: bool = False
+        try:
+            _bad_s: DatasetSnapshot = create_dataset_snapshot(data_dir, ["b.csv", "spill_sub/tmp.sp"], "spill_sub")
+        except ExecutionError:
+            got_excl = True
+        nox.test.assert_true(got_excl, "snapshot rejects excluded spill_sub input")
+
+        snap: DatasetSnapshot = create_dataset_snapshot(data_dir, ["b.csv", "a.csv"], "spill_sub")
+        nox.test.assert_eq_int(snap.len(), 2, "snapshot length == 2")
+        ps: list[str] = snap.paths()
+        nox.test.assert_true(nox.strings.ends_with(ps[0], "a.csv"), "sorted path 0")
+        nox.test.assert_true(nox.strings.ends_with(ps[1], "b.csv"), "sorted path 1")
+        snap.verify_unchanged()
+
+        nox.fs.write_string(nox.path.safe_join(data_dir, "a.csv"), "id\n99\n")
+        got_mut: bool = False
+        try:
+            snap.verify_unchanged()
+        except ExecutionError:
+            got_mut = True
+        nox.test.assert_true(got_mut, "detects file mutation")
+    finally:
+        _rm_tree_simple(root)
+        _rm_tree_simple(data_dir)
+
+test_spill_format_roundtrip_all_dtypes_plaintext_and_aead()
+test_spill_corrupt_header_prealloc_and_tamper_detection()
+test_spill_fault_injection_and_root_preservation()
+test_spill_quotas_and_orphan_sweeper()
+test_external_sort_and_top_k_3x_over_budget_parity()
+test_partitioned_groupby_3x_budget_and_skew_fallback()
+test_partitioned_joins_all_modes_and_streaming_sink()
+test_execute_plan_out_of_core_cancel_cleanup_and_snapshot()
+print("out_of_core_spill_test passed")
+

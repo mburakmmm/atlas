@@ -1,0 +1,604 @@
+# df_dataset.nox — Expansion II E2.8 Partitioned Glob Dataset Scanner & Pushdown Capability Matrix.
+# Pure Nox hosted module exported via atlas.nox only (never in atlas_core.nox or freestanding core).
+
+__all__: list[str] = [
+    "DatasetPartitionEntry", "DatasetScanOptions", "DatasetScanStats", "DatasetReadResult",
+    "DatasetBatchReader", "discover_dataset_files",
+    "open_dataset_batch_reader", "read_dataset_frame", "read_dataset_frame_with_stats",
+    "dataset_pushdown_capabilities"
+]
+
+import nox.fs
+from nox.fs import FsError
+import nox.path
+from nox.path import PathError
+import nox.glob
+import nox.strings
+import nox.bytes
+import nox.decimal
+from nox.decimal import Decimal
+import errors
+from errors import (
+    AtlasError, DTypeError, SchemaError, ColumnNotFoundError,
+    CsvImportError, JsonImportError, ShapeError, ResourceLimitError,
+    UnsupportedFeatureError
+)
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema,
+    dtype_bool, dtype_int64, dtype_float64, dtype_utf8, dtype_decimal, dtype_date
+)
+import df_array
+from df_array import (
+    ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, DecimalColumnBuilder
+)
+import df_series
+from df_series import Series, series_from_chunked, series_all_null
+import df_expr
+from df_expr import ColExpr, eval_expr_columns
+import df_kernels
+from df_kernels import mask_to_selection_indices
+import df_groupby
+from df_groupby import RelTable
+import df_temporal
+from df_temporal import parse_iso_date_days
+import df_exec
+from df_exec import RecordBatch, BatchPullResult
+import df_io_batch
+from df_io_batch import (
+    CsvScanOptions, ColumnarCsvReader, open_csv_batch_reader,
+    NdjsonScanOptions, ColumnarNdjsonReader, open_ndjson_batch_reader
+)
+import df_parquet
+from df_parquet import ParquetBatchReader, ParquetScanOptions
+import df_parquet_io
+from df_parquet_io import scan_parquet
+
+class DatasetPartitionEntry:
+    rel_path: str
+    abs_path: str
+    size_bytes: int
+    codec: str
+    partitions: dict[str, str]
+
+    def __init__(
+        self: DatasetPartitionEntry,
+        rel_path: str,
+        abs_path: str,
+        size_bytes: int,
+        codec: str,
+        partitions: dict[str, str]
+    ) -> None:
+        self.rel_path = rel_path
+        self.abs_path = abs_path
+        self.size_bytes = size_bytes
+        self.codec = codec
+        self.partitions = partitions
+
+class DatasetScanOptions:
+    root_dir: str
+    pattern: str
+    format: str                  # "csv" | "tsv" | "ndjson"
+    recursive: bool
+    max_files: int
+    parse_hive: bool
+    hive_schema: dict[str, DType] | None
+    partition_filters: dict[str, str] | None
+    columns: list[str] | None
+    filter_expr: ColExpr | None
+    batch_rows: int
+    strict: bool
+    max_decompressed_bytes: int
+    max_compression_ratio: float
+    delimiter: str
+    null_values: list[str] | None
+    read_chunk_bytes: int
+    explicit_schema: FrameSchema | None
+
+    def __init__(
+        self: DatasetScanOptions,
+        root_dir: str,
+        pattern: str = "**/*.csv",
+        format: str = "csv",
+        recursive: bool = True,
+        max_files: int = 1000,
+        parse_hive: bool = True,
+        hive_schema: dict[str, DType] | None = None,
+        partition_filters: dict[str, str] | None = None,
+        columns: list[str] | None = None,
+        filter_expr: ColExpr | None = None,
+        batch_rows: int = 8192,
+        strict: bool = True,
+        max_decompressed_bytes: int = 134217728,
+        max_compression_ratio: float = 100.0,
+        delimiter: str = ",",
+        null_values: list[str] | None = None,
+        read_chunk_bytes: int = 65536,
+        explicit_schema: FrameSchema | None = None
+    ) -> None:
+        if len(root_dir) == 0:
+            raise CsvImportError("DatasetScanOptions root_dir cannot be empty")
+        if max_files <= 0 or batch_rows <= 0 or read_chunk_bytes <= 0:
+            raise ShapeError("DatasetScanOptions max_files/batch_rows/read_chunk_bytes must be positive")
+        if format != "csv" and format != "tsv" and format != "ndjson" and format != "parquet":
+            raise UnsupportedFeatureError("unsupported dataset format: '" + format + "'")
+        self.root_dir = root_dir
+        self.pattern = pattern
+        self.format = format
+        self.recursive = recursive
+        self.max_files = max_files
+        self.parse_hive = parse_hive
+        self.hive_schema = hive_schema
+        self.partition_filters = partition_filters
+        self.columns = columns
+        self.filter_expr = filter_expr
+        self.batch_rows = batch_rows
+        self.strict = strict
+        self.max_decompressed_bytes = max_decompressed_bytes
+        self.max_compression_ratio = max_compression_ratio
+        self.delimiter = "\t" if format == "tsv" else delimiter
+        self.null_values = null_values
+        self.read_chunk_bytes = read_chunk_bytes
+        self.explicit_schema = explicit_schema
+
+class DatasetScanStats:
+    files_matched: int
+    files_pruned: int
+    files_scanned: int
+    rows_read: int
+    bytes_read: int
+    batches_emitted: int
+
+    def __init__(self: DatasetScanStats) -> None:
+        self.files_matched = 0
+        self.files_pruned = 0
+        self.files_scanned = 0
+        self.rows_read = 0
+        self.bytes_read = 0
+        self.batches_emitted = 0
+
+class DatasetReadResult:
+    table: RelTable
+    stats: DatasetScanStats
+    files: list[DatasetPartitionEntry]
+
+    def __init__(self: DatasetReadResult, table: RelTable, stats: DatasetScanStats, files: list[DatasetPartitionEntry]) -> None:
+        self.table = table
+        self.stats = stats
+        self.files = files
+
+def dataset_pushdown_capabilities(format: str) -> dict[str, bool]:
+    """Explicit matrix describing pushdown guarantees for E2.8 text dataset sources."""
+    if format == "parquet":
+        return {
+            "projection_pushdown": True,
+            "predicate_pushdown_post_parse": True,
+            "partition_pruning": True,
+            "columnar_rowgroup_skip": True,
+            "streaming_chunks": True
+        }
+    if format != "csv" and format != "tsv" and format != "ndjson":
+        raise UnsupportedFeatureError("unknown dataset format: '" + format + "'")
+    return {
+        "projection_pushdown": True,
+        "predicate_pushdown_post_parse": True,
+        "partition_pruning": True,
+        "columnar_rowgroup_skip": False,
+        "streaming_chunks": True
+    }
+
+def _check_no_nul_and_no_abs_pattern(p: str, label: str) -> None:
+    if len(p) == 0:
+        raise CsvImportError(label + " cannot be empty")
+    bs: list[int] = nox.bytes.list_from_str(p)
+    i: int = 0
+    while i < len(bs):
+        if bs[i] == 0:
+            raise CsvImportError(label + " contains NUL byte")
+        i = i + 1
+
+def _parse_hive_segments(rel_path: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    parts: list[str] = nox.path.components(rel_path)
+    # Exclude filename (last segment)
+    n_dirs: int = len(parts) - 1
+    i: int = 0
+    while i < n_dirs:
+        seg: str = parts[i]
+        eq_pos: int = seg.find("=")
+        if eq_pos > 0:
+            k: str = seg[0:eq_pos]
+            v: str = seg[eq_pos + 1:len(seg)]
+            if k != "":
+                out[k] = v
+        i = i + 1
+    return out
+
+def _detect_ds_codec(rel: str) -> str:
+    if nox.strings.ends_with(rel, ".gz"):
+        return "gzip"
+    if nox.strings.ends_with(rel, ".zst"):
+        return "zstd"
+    return "none"
+
+def discover_dataset_files(opts: DatasetScanOptions) -> list[DatasetPartitionEntry]:
+    """Discovers files cleanly within confined root_dir in deterministic sorted order with Hive partition metadata."""
+    _check_no_nul_and_no_abs_pattern(opts.root_dir, "root_dir")
+    _check_no_nul_and_no_abs_pattern(opts.pattern, "pattern")
+    if nox.path.is_absolute(opts.pattern) or nox.strings.starts_with(opts.pattern, "/") or nox.strings.starts_with(opts.pattern, "\\"):
+        raise CsvImportError("dataset glob pattern must be relative inside root_dir: '" + opts.pattern + "'")
+    pat_parts: list[str] = nox.path.components(opts.pattern)
+    pi: int = 0
+    while pi < len(pat_parts):
+        if pat_parts[pi] == "..":
+            raise CsvImportError("dataset glob pattern cannot contain '..': '" + opts.pattern + "'")
+        pi = pi + 1
+
+    can_root: str = ""
+    try:
+        can_root = nox.path.canonicalize(opts.root_dir)
+    except PathError as pe:
+        raise CsvImportError("invalid dataset root_dir '" + opts.root_dir + "': " + str(pe)) from pe
+    if not nox.fs.is_dir(can_root):
+        raise CsvImportError("dataset root_dir is not an existing directory: '" + opts.root_dir + "'")
+
+    glob_pat: str = opts.pattern
+    if opts.recursive and (not nox.strings.contains(glob_pat, "/")) and (not nox.strings.contains(glob_pat, "**")):
+        glob_pat = "**/" + glob_pat
+    matched: list[str] = nox.glob.glob(glob_pat, can_root, opts.recursive)
+    out: list[DatasetPartitionEntry] = []
+    mi: int = 0
+    while mi < len(matched):
+        rel: str = matched[mi]
+        abs_p: str = ""
+        try:
+            abs_p = nox.path.safe_join(can_root, rel)
+        except PathError as pe2:
+            raise CsvImportError("matched path escaped root_dir: " + str(pe2)) from pe2
+        if not nox.fs.is_file(abs_p):
+            mi = mi + 1
+            continue
+        if len(out) >= opts.max_files:
+            raise ResourceLimitError("matched dataset file count exceeded max_files=" + str(opts.max_files))
+        sz: int = nox.fs.metadata(abs_p).size
+        parts_map: dict[str, str] = _parse_hive_segments(rel) if opts.parse_hive else {}
+        out.append(DatasetPartitionEntry(rel, abs_p, sz, _detect_ds_codec(rel), parts_map))
+        mi = mi + 1
+    return out
+
+def _matches_partition_filters(entry: DatasetPartitionEntry, filters: dict[str, str] | None) -> bool:
+    if filters is None:
+        return True
+    for fk in filters:
+        if not (fk in entry.partitions):
+            return False
+        if entry.partitions[fk] != filters[fk]:
+            return False
+    return True
+
+def _constant_hive_series(name: str, raw_val: str, dt: DType, length: int) -> Series:
+    cid: int = dt.id_code()
+    if cid == 12:
+        ub: Utf8ColumnBuilder = Utf8ColumnBuilder(length, False)
+        i: int = 0
+        while i < length:
+            ub.append_str(raw_val)
+            i = i + 1
+        return series_from_chunked(name, ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+    if cid == 1:
+        bv: bool = (raw_val == "true" or raw_val == "True" or raw_val == "1")
+        bb: BoolColumnBuilder = BoolColumnBuilder(length)
+        i2: int = 0
+        while i2 < length:
+            bb.append_bool(bv)
+            i2 = i2 + 1
+        return series_from_chunked(name, ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+    if cid == 11:
+        fv: float = float(raw_val)
+        fb: FloatColumnBuilder = FloatColumnBuilder(length)
+        i3: int = 0
+        while i3 < length:
+            fb.append_float(fv)
+            i3 = i3 + 1
+        return series_from_chunked(name, ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    if cid == 16:
+        dv: Decimal = nox.decimal.parse(raw_val)
+        db: DecimalColumnBuilder = DecimalColumnBuilder(dt, length)
+        i4: int = 0
+        while i4 < length:
+            db.append_decimal(dv)
+            i4 = i4 + 1
+        return series_from_chunked(name, ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+    if cid == 14:
+        days_v: int = parse_iso_date_days(raw_val)
+        ib: IntColumnBuilder = IntColumnBuilder(dt, length)
+        i5: int = 0
+        while i5 < length:
+            ib.append_int(days_v)
+            i5 = i5 + 1
+        return series_from_chunked(name, ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+    if dt.is_signed_int() or (dt.is_unsigned_int() and cid != 9):
+        iv: int = int(raw_val)
+        ib2: IntColumnBuilder = IntColumnBuilder(dt, length)
+        i6: int = 0
+        while i6 < length:
+            ib2.append_int(iv)
+            i6 = i6 + 1
+        return series_from_chunked(name, ChunkedArray(dt, [ib2.finish()]).rechunk(default_chunk_rows()))
+    raise UnsupportedFeatureError("unsupported Hive partition DType: " + dt.name())
+
+class DatasetBatchReader:
+    _opts: DatasetScanOptions
+    _all_entries: list[DatasetPartitionEntry]
+    _active_entries: list[DatasetPartitionEntry]
+    _file_idx: int
+    _csv_rdr: ColumnarCsvReader | None
+    _nd_rdr: ColumnarNdjsonReader | None
+    _pq_rdr: ParquetBatchReader | None
+    _schema: FrameSchema | None
+    _stats: DatasetScanStats
+    _closed: bool
+    _next_batch_id: int
+
+    def __init__(self: DatasetBatchReader, opts: DatasetScanOptions) -> None:
+        self._opts = opts
+        self._all_entries = discover_dataset_files(opts)
+        self._active_entries = []
+        self._file_idx = 0
+        self._csv_rdr = None
+        self._nd_rdr = None
+        self._pq_rdr = None
+        self._schema = None
+        self._stats = DatasetScanStats()
+        self._closed = False
+        self._next_batch_id = 0
+
+        self._stats.files_matched = len(self._all_entries)
+        i: int = 0
+        while i < len(self._all_entries):
+            e: DatasetPartitionEntry = self._all_entries[i]
+            if _matches_partition_filters(e, opts.partition_filters):
+                self._active_entries.append(e)
+            else:
+                self._stats.files_pruned = self._stats.files_pruned + 1
+            i = i + 1
+
+    def matched_files(self: DatasetBatchReader) -> list[DatasetPartitionEntry]:
+        return self._all_entries
+
+    def active_files(self: DatasetBatchReader) -> list[DatasetPartitionEntry]:
+        return self._active_entries
+
+    def stats(self: DatasetBatchReader) -> DatasetScanStats:
+        return self._stats
+
+    def schema(self: DatasetBatchReader) -> FrameSchema | None:
+        return self._schema
+
+    def _close_cur_reader(self: DatasetBatchReader) -> None:
+        cr: ColumnarCsvReader | None = self._csv_rdr
+        if cr != None:
+            self._stats.bytes_read = self._stats.bytes_read + cr.stats().bytes_read
+            cr.close()
+            self._csv_rdr = None
+        nr: ColumnarNdjsonReader | None = self._nd_rdr
+        if nr != None:
+            self._stats.bytes_read = self._stats.bytes_read + nr.stats().bytes_read
+            nr.close()
+            self._nd_rdr = None
+        pr: ParquetBatchReader | None = self._pq_rdr
+        if pr != None:
+            self._pq_rdr = None
+
+    def close(self: DatasetBatchReader) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._close_cur_reader()
+
+    def _open_next_file(self: DatasetBatchReader) -> bool:
+        self._close_cur_reader()
+        if self._file_idx >= len(self._active_entries):
+            return False
+        entry: DatasetPartitionEntry = self._active_entries[self._file_idx]
+        self._file_idx = self._file_idx + 1
+        self._stats.files_scanned = self._stats.files_scanned + 1
+
+        # Request only non-partition file columns when projection list is provided AND no filter_expr needs extra columns
+        file_cols: list[str] | None = None
+        cols_opt: list[str] | None = self._opts.columns
+        if cols_opt != None and self._opts.filter_expr == None:
+            fc: list[str] = []
+            ci: int = 0
+            while ci < len(cols_opt):
+                cn: str = cols_opt[ci]
+                if not (cn in entry.partitions):
+                    fc.append(cn)
+                ci = ci + 1
+            file_cols = fc
+
+        if self._opts.format == "csv" or self._opts.format == "tsv":
+            c_opts: CsvScanOptions = CsvScanOptions(
+                self._opts.delimiter, True, self._opts.explicit_schema, file_cols, None,
+                self._opts.batch_rows, self._opts.read_chunk_bytes, 1000, True,
+                self._opts.null_values, True, True, "error", self._opts.strict,
+                100, 16777216, self._opts.max_decompressed_bytes, self._opts.max_compression_ratio, ""
+            )
+            self._csv_rdr = open_csv_batch_reader(entry.abs_path, c_opts)
+        elif self._opts.format == "parquet":
+            p_opts: ParquetScanOptions = ParquetScanOptions(file_cols, None, True)
+            self._pq_rdr = scan_parquet(entry.abs_path, p_opts)
+            self._stats.bytes_read = self._stats.bytes_read + entry.size_bytes
+        else:
+            n_opts: NdjsonScanOptions = NdjsonScanOptions(
+                self._opts.explicit_schema, file_cols, None,
+                self._opts.batch_rows, self._opts.read_chunk_bytes, 1000, True,
+                self._opts.strict, 100, 16777216, self._opts.max_decompressed_bytes, self._opts.max_compression_ratio, ""
+            )
+            self._nd_rdr = open_ndjson_batch_reader(entry.abs_path, n_opts)
+        return True
+
+    def _enrich_and_filter_batch(self: DatasetBatchReader, rb: RecordBatch, entry: DatasetPartitionEntry) -> RelTable:
+        rt: RelTable = rb.to_rel()
+        fields: list[FrameField] = []
+        cols: list[Series] = []
+        fi: int = 0
+        while fi < rt.schema.width():
+            fields.append(rt.schema.field_at(fi))
+            cols.append(rt.cols[fi])
+            fi = fi + 1
+
+        # Append typed Hive partition columns present on this file (sorted key order for determinism)
+        pkeys: list[str] = []
+        for pk in entry.partitions:
+            pkeys.append(pk)
+        pkeys_sorted: list[str] = sorted(pkeys)
+        pi: int = 0
+        while pi < len(pkeys_sorted):
+            pnm: str = pkeys_sorted[pi]
+            if rt.schema.index_of(pnm) < 0:
+                p_dt: DType = dtype_utf8()
+                hs_opt: dict[str, DType] | None = self._opts.hive_schema
+                if hs_opt != None and (pnm in hs_opt):
+                    p_dt = hs_opt[pnm]
+                fields.append(FrameField(pnm, p_dt, False))
+                cols.append(_constant_hive_series(pnm, entry.partitions[pnm], p_dt, rt.row_count))
+            pi = pi + 1
+
+        full_rt: RelTable = RelTable(FrameSchema(fields), cols, rt.row_count)
+
+        # Post-parse filter_expr pushdown over file + Hive columns
+        fexpr: ColExpr | None = self._opts.filter_expr
+        if fexpr != None and full_rt.row_count > 0:
+            mask: Series = eval_expr_columns(fexpr, full_rt.schema, full_rt.cols, full_rt.row_count, False)
+            keep: list[int] = mask_to_selection_indices(mask)
+            kcols: list[Series] = []
+            ki: int = 0
+            while ki < len(full_rt.cols):
+                kcols.append(full_rt.cols[ki].take(keep))
+                ki = ki + 1
+            full_rt = RelTable(full_rt.schema, kcols, len(keep))
+
+        # Apply final requested projection order (if any)
+        cols_req: list[str] | None = self._opts.columns
+        if cols_req != None and len(cols_req) > 0:
+            pfields: list[FrameField] = []
+            pcols: list[Series] = []
+            qi: int = 0
+            while qi < len(cols_req):
+                cn: str = cols_req[qi]
+                idx: int = full_rt.schema.index_of(cn)
+                if idx < 0:
+                    raise ColumnNotFoundError("dataset column not found: '" + cn + "'")
+                pfields.append(full_rt.schema.field_at(idx))
+                pcols.append(full_rt.cols[idx])
+                qi = qi + 1
+            full_rt = RelTable(FrameSchema(pfields), pcols, full_rt.row_count)
+        return full_rt
+
+    def next_batch(self: DatasetBatchReader) -> BatchPullResult:
+        if self._closed:
+            return BatchPullResult("eos", None)
+        while True:
+            if self._csv_rdr == None and self._nd_rdr == None and self._pq_rdr == None:
+                if not self._open_next_file():
+                    self.close()
+                    return BatchPullResult("eos", None)
+
+            cur_entry: DatasetPartitionEntry = self._active_entries[self._file_idx - 1]
+            res: BatchPullResult = BatchPullResult("eos", None)
+            cr: ColumnarCsvReader | None = self._csv_rdr
+            if cr != None:
+                res = cr.next_batch()
+            else:
+                nr: ColumnarNdjsonReader | None = self._nd_rdr
+                if nr != None:
+                    res = nr.next_batch()
+                else:
+                    pr_pq: ParquetBatchReader | None = self._pq_rdr
+                    if pr_pq != None:
+                        res = pr_pq.next_batch()
+
+            if res.is_eos():
+                self._close_cur_reader()
+                continue
+            if not res.has_batch():
+                continue
+
+            enriched: RelTable = self._enrich_and_filter_batch(res.unwrap(), cur_entry)
+            if enriched.row_count == 0:
+                continue
+
+            cur_s: FrameSchema | None = self._schema
+            if cur_s == None:
+                self._schema = enriched.schema
+            else:
+                if not cur_s.equals(enriched.schema):
+                    self.close()
+                    raise SchemaError("dataset file schema mismatch in '" + cur_entry.rel_path + "'")
+
+            bid: int = self._next_batch_id
+            self._next_batch_id = self._next_batch_id + 1
+            rb_out: RecordBatch = RecordBatch(enriched.schema, enriched.cols, enriched.row_count, bid)
+            self._stats.rows_read = self._stats.rows_read + rb_out.row_count
+            self._stats.batches_emitted = self._stats.batches_emitted + 1
+            return BatchPullResult("batch", rb_out)
+        return BatchPullResult("eos", None)
+
+def open_dataset_batch_reader(opts: DatasetScanOptions) -> DatasetBatchReader:
+    return DatasetBatchReader(opts)
+
+def read_dataset_frame_with_stats(opts: DatasetScanOptions) -> DatasetReadResult:
+    rdr: DatasetBatchReader = open_dataset_batch_reader(opts)
+    chunks: list[RelTable] = []
+    try:
+        while True:
+            res: BatchPullResult = rdr.next_batch()
+            if res.is_eos():
+                break
+            if res.has_batch():
+                chunks.append(res.unwrap().to_rel())
+    finally:
+        rdr.close()
+
+    if len(chunks) == 0:
+        empty_s: FrameSchema = opts.explicit_schema if opts.explicit_schema != None else FrameSchema([])
+        empty_cols: list[Series] = []
+        i: int = 0
+        while i < empty_s.width():
+            f: FrameField = empty_s.field_at(i)
+            empty_cols.append(series_all_null(f.name(), f.dtype(), 0))
+            i = i + 1
+        return DatasetReadResult(RelTable(empty_s, empty_cols, 0), rdr.stats(), rdr.matched_files())
+
+    if len(chunks) == 1:
+        return DatasetReadResult(chunks[0], rdr.stats(), rdr.matched_files())
+
+    sch: FrameSchema = chunks[0].schema
+    w: int = sch.width()
+    out_cols: list[Series] = []
+    tot_r: int = 0
+    ci: int = 0
+    while ci < w:
+        f2: FrameField = sch.field_at(ci)
+        all_cks: list[df_array.ColChunk] = []
+        bi: int = 0
+        while bi < len(chunks):
+            ca: ChunkedArray = chunks[bi].cols[ci].chunked()
+            kj: int = 0
+            while kj < ca.num_chunks():
+                all_cks.append(ca.chunk(kj))
+                kj = kj + 1
+            bi = bi + 1
+        out_cols.append(series_from_chunked(f2.name(), ChunkedArray(f2.dtype(), all_cks).rechunk(default_chunk_rows())))
+        ci = ci + 1
+    bi2: int = 0
+    while bi2 < len(chunks):
+        tot_r = tot_r + chunks[bi2].row_count
+        bi2 = bi2 + 1
+    return DatasetReadResult(RelTable(sch, out_cols, tot_r), rdr.stats(), rdr.matched_files())
+
+def read_dataset_frame(opts: DatasetScanOptions) -> RelTable:
+    return read_dataset_frame_with_stats(opts).table

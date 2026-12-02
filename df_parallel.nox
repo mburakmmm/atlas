@@ -1,0 +1,1606 @@
+# df_parallel.nox — Expansion II Shared-Nothing Parallel Execution Engine (TaskGroup[T] / spawn)
+# Pure Nox Phase E2.5: deterministic contiguous range partitioning, explicit deep slice isolation,
+# sibling cancellation & draining on failure, explicit QBE/serial fallback, and clone cost telemetry.
+# Not --profile freestanding (uses nox.tasks & nox.time); imported by atlas.nox (not atlas_core.nox).
+
+__all__: list[str] = [
+    "ParallelPlanResult",
+    "clone_isolated_dtype", "clone_isolated_frame_schema",
+    "clone_isolated_series", "clone_isolated_rel_slice", "clone_isolated_col_expr",
+    "resolve_parallel_workers",
+    "parallel_filter_project_rel", "parallel_group_by_rel",
+    "collect_parallel_async"
+]
+
+import nox.tasks
+from nox.tasks import TaskGroup, TaskHandle, CancelledError
+import nox.time
+import nox.decimal
+from nox.decimal import Decimal
+import nox.mathx
+import errors
+from errors import (
+    AtlasError, DTypeError, SchemaError, ColumnNotFoundError, ShapeError,
+    AggregationError, ResourceLimitError, UnsupportedFeatureError,
+    PlanError, ExecutionError, CancelledQueryError, BudgetExceededError
+)
+import values
+from values import is_nan, INT64_MAX, INT64_MIN, checked_add_int64
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, NullBitmap, bitmap_all_valid,
+    dtype_null, dtype_bool, dtype_int8, dtype_int16, dtype_int32, dtype_int64,
+    dtype_uint8, dtype_uint16, dtype_uint32, dtype_uint64, dtype_float64,
+    dtype_utf8, dtype_binary, dtype_date, dtype_datetime, dtype_decimal, dtype_categorical,
+    checked_slice_bounds
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, UInt64ColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, BinaryColumnBuilder, DecimalColumnBuilder, CategoricalColumnBuilder,
+    chunk_all_null
+)
+import df_series
+from df_series import Series, series_from_chunked, series_ints, series_floats
+import df_kernels
+from df_kernels import mask_to_selection_indices
+import df_expr
+from df_expr import ColExpr, eval_expr_columns
+import df_hash
+from df_hash import canonical_composite_key, canonical_scalar_key, keys_equal_rows
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec, PartialAggState, rel_group_by_specs
+import df_relational
+from df_relational import rel_concat
+import df_plan
+from df_plan import LogicalPlan, PlanNode, ScanSourceSpec
+import df_optimizer
+from df_optimizer import ExecutionProfile, OperatorProfile, PlanExecResult
+import df_exec
+from df_exec import (
+    ExecutionOptions, QueryContext,
+    execute_plan_with_context
+)
+
+# --- 1. Result Envelope ---
+
+class ParallelPlanResult:
+    table: RelTable
+    profile: ExecutionProfile
+
+    def __init__(self: ParallelPlanResult, table: RelTable, profile: ExecutionProfile) -> None:
+        self.table = table
+        self.profile = profile
+
+# --- 2. Deep Shared-Nothing Isolation Cloning (Zero Mutable Buffer Sharing) ---
+
+def clone_isolated_dtype(dt: DType) -> DType:
+    c: int = dt.id_code()
+    if c == 0:
+        return dtype_null()
+    if c == 1:
+        return dtype_bool()
+    if c == 2:
+        return dtype_int8()
+    if c == 3:
+        return dtype_int16()
+    if c == 4:
+        return dtype_int32()
+    if c == 5:
+        return dtype_int64()
+    if c == 6:
+        return dtype_uint8()
+    if c == 7:
+        return dtype_uint16()
+    if c == 8:
+        return dtype_uint32()
+    if c == 9:
+        return dtype_uint64()
+    if c == 11:
+        return dtype_float64()
+    if c == 12:
+        return dtype_utf8()
+    if c == 13:
+        return dtype_binary()
+    if c == 14:
+        return dtype_date()
+    if c == 15:
+        return dtype_datetime(dt.time_unit(), dt.timezone())
+    if c == 16:
+        return dtype_decimal(dt.precision(), dt.scale())
+    if c == 17:
+        return dtype_categorical()
+    raise UnsupportedFeatureError("clone_isolated_dtype unsupported dtype: " + dt.name())
+
+def clone_isolated_frame_schema(fs: FrameSchema) -> FrameSchema:
+    fields: list[FrameField] = []
+    i: int = 0
+    w: int = fs.width()
+    while i < w:
+        f: FrameField = fs.field_at(i)
+        fields.append(FrameField(f.name(), clone_isolated_dtype(f.dtype()), f.nullable()))
+        i = i + 1
+    return FrameSchema(fields)
+
+def clone_isolated_series(s: Series, offset: int = 0, length: int = -1) -> Series:
+    """Copies [offset, offset+length) into freshly allocated, zero-shared ColChunks & Series via chunk slicing."""
+    total: int = s.len()
+    use_len: int = (total - offset) if length < 0 else length
+    end: int = checked_slice_bounds(total, offset, use_len, "clone_isolated_series")
+    dt_c: DType = clone_isolated_dtype(s.dtype())
+    name_c: str = s.name()
+    if use_len == 0:
+        return df_series.series_all_null(name_c, dt_c, 0)
+
+    if dt_c.physical_kind() == "null":
+        return df_series.series_all_null(name_c, dt_c, use_len)
+
+    ca: ChunkedArray = s.chunked()
+    nc: int = ca.num_chunks()
+    out_chunks: list[ColChunk] = []
+    pos: int = 0
+    ci: int = 0
+    while ci < nc:
+        ck: ColChunk = ca.chunk(ci)
+        clen: int = ck.len()
+        cend: int = pos + clen
+        if cend > offset and pos < end:
+            local_start: int = (offset - pos) if offset > pos else 0
+            local_end: int = (end - pos) if end < cend else clen
+            out_chunks.append(ck.deep_clone_slice(local_start, local_end - local_start, clone_isolated_dtype(dt_c)))
+        pos = cend
+        ci = ci + 1
+    return series_from_chunked(name_c, ChunkedArray(dt_c, out_chunks))
+
+def clone_isolated_rel_slice(rt: RelTable, offset: int = 0, length: int = -1) -> RelTable:
+    use_len: int = (rt.row_count - offset) if length < 0 else length
+    _end: int = checked_slice_bounds(rt.row_count, offset, use_len, "clone_isolated_rel_slice")
+    fs_c: FrameSchema = clone_isolated_frame_schema(rt.schema)
+    cols_c: list[Series] = []
+    ci: int = 0
+    while ci < len(rt.cols):
+        cols_c.append(clone_isolated_series(rt.cols[ci], offset, use_len))
+        ci = ci + 1
+    return RelTable(fs_c, cols_c, use_len)
+
+def _clone_isolated_expr_rec(e: ColExpr) -> ColExpr:
+    if e.kind == "udf" or e.kind == "over":
+        raise UnsupportedFeatureError("parallel worker packets do not support UDF/Window closures directly")
+    new_args: list[ColExpr] = []
+    i: int = 0
+    while i < len(e.args):
+        new_args.append(_clone_isolated_expr_rec(e.args[i]))
+        i = i + 1
+    return ColExpr(
+        e.kind, e.op, e.col_name, e.alias_name,
+        e.lit_i, e.lit_f, e.lit_b, e.lit_s, e.lit_d,
+        clone_isolated_dtype(e.target_dtype),
+        e.arg_i1, e.arg_i2, e.arg_f1, e.arg_f2, e.arg_s1, e.arg_s2,
+        new_args, None
+    )
+
+def clone_isolated_col_expr(e: ColExpr) -> ColExpr:
+    return _clone_isolated_expr_rec(e)
+
+def _expr_is_parallel_safe(e: ColExpr) -> bool:
+    stack: list[ColExpr] = [e]
+    while len(stack) > 0:
+        cur: ColExpr = stack.pop()
+        if cur.kind == "udf" or cur.kind == "over":
+            return False
+        i: int = 0
+        while i < len(cur.args):
+            stack.append(cur.args[i])
+            i = i + 1
+    return True
+
+# --- 3. Adaptive Worker Resolution ---
+
+def resolve_parallel_workers(ctx: QueryContext, row_count: int, backend_hint: str = "auto") -> int:
+    """Resolves bounded worker count from ExecutionOptions, nesting depth, and backend capabilities."""
+    if backend_hint == "qbe" or backend_hint == "wasm":
+        return 1
+    if ctx.options.max_threads == 1:
+        return 1
+    if row_count <= 1 or row_count < ctx.options.min_parallel_rows:
+        return 1
+    w: int = ctx.options.max_threads
+    if w <= 0:
+        w = 4
+    if w > 64:
+        w = 64
+    if w > row_count:
+        w = row_count
+    if w < 1:
+        return 1
+    return w
+
+def _effective_backend_label(workers: int, backend_hint: str) -> str:
+    if backend_hint == "qbe":
+        return "qbe_serial_fallback"
+    if backend_hint == "wasm":
+        return "wasm_serial"
+    if workers <= 1:
+        return "serial"
+    return "llvm_task_group"
+
+def _partition_bounds(total_rows: int, workers: int) -> list[int]:
+    """Returns flat [start0, end0, start1, end1, ...] strictly covering [0, total_rows)."""
+    out: list[int] = []
+    if workers <= 0 or total_rows <= 0:
+        return out
+    base: int = total_rows // workers
+    rem: int = total_rows % workers
+    pos: int = 0
+    w: int = 0
+    while w < workers:
+        sz: int = base + (1 if w < rem else 0)
+        if sz > 0:
+            out.append(pos)
+            out.append(pos + sz)
+            pos = pos + sz
+        w = w + 1
+    return out
+
+def _rel_bytes(rt: RelTable) -> int:
+    tot: int = 0
+    i: int = 0
+    while i < len(rt.cols):
+        tot = tot + rt.cols[i].logical_bytes()
+        i = i + 1
+    return tot
+
+def _apply_rel_filter_project_serial(
+    rt: RelTable,
+    pred: ColExpr | None,
+    proj_exprs: list[ColExpr],
+    with_cols_exprs: list[ColExpr]
+) -> RelTable:
+    cur: RelTable = rt
+    p_local: ColExpr | None = pred
+    if p_local != None:
+        mask: Series = eval_expr_columns(p_local, cur.schema, cur.cols, cur.row_count, False)
+        keep: list[int] = mask_to_selection_indices(mask)
+        cols_f: list[Series] = []
+        i: int = 0
+        while i < len(cur.cols):
+            cols_f.append(cur.cols[i].take(keep))
+            i = i + 1
+        cur = RelTable(cur.schema, cols_f, len(keep))
+
+    if len(with_cols_exprs) > 0:
+        col_idx: dict[str, int] = {}
+        col_vals: list[Series] = []
+        ord_w: list[str] = cur.schema.names()
+        wi: int = 0
+        while wi < len(with_cols_exprs):
+            sw: Series = eval_expr_columns(with_cols_exprs[wi], cur.schema, cur.cols, cur.row_count, False)
+            col_idx[sw.name()] = len(col_vals)
+            col_vals.append(sw)
+            found: bool = False
+            oi: int = 0
+            while oi < len(ord_w):
+                if ord_w[oi] == sw.name():
+                    found = True
+                    break
+                oi = oi + 1
+            if not found:
+                ord_w.append(sw.name())
+            wi = wi + 1
+        fw: list[FrameField] = []
+        cw: list[Series] = []
+        ci: int = 0
+        while ci < len(ord_w):
+            nm: str = ord_w[ci]
+            sc: Series = col_vals[col_idx[nm]] if (nm in col_idx) else cur.cols[cur.schema.index_of(nm)]
+            fw.append(FrameField(sc.name(), sc.dtype(), True))
+            cw.append(sc)
+            ci = ci + 1
+        cur = RelTable(FrameSchema(fw), cw, cur.row_count)
+
+    if len(proj_exprs) > 0:
+        fp: list[FrameField] = []
+        cp: list[Series] = []
+        pi: int = 0
+        while pi < len(proj_exprs):
+            sp: Series = eval_expr_columns(proj_exprs[pi], cur.schema, cur.cols, cur.row_count, False)
+            fp.append(FrameField(sp.name(), sp.dtype(), True))
+            cp.append(sp)
+            pi = pi + 1
+        cur = RelTable(FrameSchema(fp), cp, cur.row_count)
+
+    return cur
+
+# --- 4. Parallel Filter + Project Workers ---
+
+class _FilterProjPacket:
+    part_id: int
+    rel: RelTable
+    pred: ColExpr | None
+    proj_exprs: list[ColExpr]
+    with_cols_exprs: list[ColExpr]
+
+    def __init__(
+        self: _FilterProjPacket,
+        part_id: int,
+        rel: RelTable,
+        pred: ColExpr | None,
+        proj_exprs: list[ColExpr],
+        with_cols_exprs: list[ColExpr]
+    ) -> None:
+        self.part_id = part_id
+        self.rel = rel
+        self.pred = pred
+        self.proj_exprs = proj_exprs
+        self.with_cols_exprs = with_cols_exprs
+
+class _FilterProjOut:
+    part_id: int
+    rel: RelTable
+
+    def __init__(self: _FilterProjOut, part_id: int, rel: RelTable) -> None:
+        self.part_id = part_id
+        self.rel = rel
+
+async def _filter_proj_worker(pkt: _FilterProjPacket) -> _FilterProjOut:
+    nox.tasks.checkpoint()
+    out: RelTable = _apply_rel_filter_project_serial(pkt.rel, pkt.pred, pkt.proj_exprs, pkt.with_cols_exprs)
+    nox.tasks.checkpoint()
+    return _FilterProjOut(pkt.part_id, out)
+
+def _rethrow_worker_error(ctx: QueryContext, prefix: str, err_kind: str, err_msg: str) -> None:
+    if ctx.cancel_token.is_cancelled():
+        raise CancelledQueryError(prefix + " cancelled: " + ctx.cancel_token.reason())
+    if err_kind == "cancel":
+        raise CancelledQueryError(prefix + " worker cancelled: " + err_msg)
+    if err_kind == "budget":
+        raise BudgetExceededError(err_msg)
+    if err_kind == "resource":
+        raise ResourceLimitError(err_msg)
+    if err_kind == "agg":
+        raise AggregationError(err_msg)
+    if err_kind == "dtype":
+        raise DTypeError(err_msg)
+    if err_kind == "col":
+        raise ColumnNotFoundError(err_msg)
+    if err_kind == "atlas" or err_kind == "exec":
+        raise ExecutionError(err_msg)
+
+class _FilterProjPrep:
+    is_serial: bool
+    serial_res: ParallelPlanResult
+    packets: list[_FilterProjPacket]
+    clone_bytes: int
+    clone_ns: int
+
+    def __init__(
+        self: _FilterProjPrep,
+        is_serial: bool,
+        serial_res: ParallelPlanResult,
+        packets: list[_FilterProjPacket],
+        clone_bytes: int,
+        clone_ns: int
+    ) -> None:
+        self.is_serial = is_serial
+        self.serial_res = serial_res
+        self.packets = packets
+        self.clone_bytes = clone_bytes
+        self.clone_ns = clone_ns
+
+def _prepare_filter_proj(
+    rt: RelTable,
+    pred: ColExpr | None,
+    proj_exprs: list[ColExpr],
+    with_cols_exprs: list[ColExpr],
+    ctx: QueryContext,
+    backend_hint: str,
+    t_start: int
+) -> _FilterProjPrep:
+    workers: int = resolve_parallel_workers(ctx, rt.row_count, backend_hint)
+    pred_ok: bool = True
+    p_check: ColExpr | None = pred
+    if p_check != None and not _expr_is_parallel_safe(p_check):
+        pred_ok = False
+    ei: int = 0
+    while pred_ok and ei < len(proj_exprs):
+        if not _expr_is_parallel_safe(proj_exprs[ei]):
+            pred_ok = False
+        ei = ei + 1
+    wi: int = 0
+    while pred_ok and wi < len(with_cols_exprs):
+        if not _expr_is_parallel_safe(with_cols_exprs[wi]):
+            pred_ok = False
+        wi = wi + 1
+    if not pred_ok:
+        workers = 1
+
+    if workers <= 1:
+        res_ser: RelTable = _apply_rel_filter_project_serial(rt, pred, proj_exprs, with_cols_exprs)
+        el_s: int = nox.time.monotonic_ns() - t_start
+        prof_s: ExecutionProfile = ExecutionProfile(
+            True, 0, "parallel_serial_fallback", [], el_s, len(res_ser.cols), rt.row_count, 0, [],
+            "parallel", _effective_backend_label(1, backend_hint), 1,
+            ctx.metrics.peak_memory_bytes, 0, 0, 1, "completed"
+        )
+        return _FilterProjPrep(True, ParallelPlanResult(res_ser, prof_s), [], 0, 0)
+
+    bounds: list[int] = _partition_bounds(rt.row_count, workers)
+    n_parts: int = len(bounds) // 2
+    clone_t0: int = nox.time.monotonic_ns()
+    packets: list[_FilterProjPacket] = []
+    clone_bytes: int = 0
+    pi: int = 0
+    try:
+        while pi < n_parts:
+            st_r: int = bounds[pi * 2]
+            en_r: int = bounds[pi * 2 + 1]
+            sub_rt: RelTable = clone_isolated_rel_slice(rt, st_r, en_r - st_r)
+            sb: int = _rel_bytes(sub_rt)
+            ctx.reserve_bytes(sb, "parallel_clone_slice")
+            clone_bytes = clone_bytes + sb
+            sub_pred: ColExpr | None = None
+            if p_check != None:
+                sub_pred = clone_isolated_col_expr(p_check)
+            sub_proj: list[ColExpr] = []
+            pj: int = 0
+            while pj < len(proj_exprs):
+                sub_proj.append(clone_isolated_col_expr(proj_exprs[pj]))
+                pj = pj + 1
+            sub_wc: list[ColExpr] = []
+            wj: int = 0
+            while wj < len(with_cols_exprs):
+                sub_wc.append(clone_isolated_col_expr(with_cols_exprs[wj]))
+                wj = wj + 1
+            packets.append(_FilterProjPacket(pi, sub_rt, sub_pred, sub_proj, sub_wc))
+            pi = pi + 1
+    except AtlasError as e:
+        if clone_bytes > 0:
+            ctx.release_bytes(clone_bytes)
+        ctx.metrics.cleanup_calls = ctx.metrics.cleanup_calls + 1
+        raise e
+    clone_ns: int = nox.time.monotonic_ns() - clone_t0
+    empty_res: ParallelPlanResult = ParallelPlanResult(rt, ExecutionProfile(True, 0, "parallel", [], 0, 0, 0, 0, []))
+    return _FilterProjPrep(False, empty_res, packets, clone_bytes, clone_ns)
+
+def _finalize_filter_proj(
+    rt: RelTable,
+    outs: list[_FilterProjOut],
+    ctx: QueryContext,
+    backend_hint: str,
+    t_start: int,
+    clone_ns: int
+) -> ParallelPlanResult:
+    n_parts: int = len(outs)
+    part_tables: list[RelTable] = []
+    oi: int = 0
+    while oi < n_parts:
+        part_tables.append(outs[oi].rel)
+        oi = oi + 1
+    final_rel: RelTable = part_tables[0] if len(part_tables) == 1 else rel_concat(part_tables, "vertical")
+    el_p: int = nox.time.monotonic_ns() - t_start
+    prof_p: ExecutionProfile = ExecutionProfile(
+        True, 0, "parallel", [], el_p, len(final_rel.cols), rt.row_count, 0, [],
+        "parallel", _effective_backend_label(n_parts, backend_hint), n_parts,
+        ctx.metrics.peak_memory_bytes, clone_ns, _rel_bytes(rt), n_parts, "completed"
+    )
+    return ParallelPlanResult(final_rel, prof_p)
+
+async def parallel_filter_project_rel(
+    rt: RelTable,
+    preds: list[ColExpr],
+    proj_exprs: list[ColExpr],
+    with_cols_exprs: list[ColExpr],
+    ctx: QueryContext,
+    backend_hint: str = "auto",
+    now_ns: int = 0
+) -> ParallelPlanResult:
+    """Executes Filter / WithColumns / Projection across isolated row-range partitions."""
+    t_start: int = nox.time.monotonic_ns() if now_ns == 0 else now_ns
+    ctx.check_alive(t_start)
+    pred: ColExpr | None = None
+    if len(preds) > 0:
+        pred = preds[0]
+
+    prep: _FilterProjPrep = _prepare_filter_proj(rt, pred, proj_exprs, with_cols_exprs, ctx, backend_hint, t_start)
+    if prep.is_serial:
+        return prep.serial_res
+
+    clone_bytes: int = prep.clone_bytes
+    try:
+        tg: TaskGroup[_FilterProjOut] = TaskGroup[_FilterProjOut]()
+        ti: int = 0
+        while ti < len(prep.packets):
+            tg.add(spawn _filter_proj_worker(prep.packets[ti]))
+            ti = ti + 1
+
+        hs: list[TaskHandle[_FilterProjOut]] = tg.handles()
+        while tg.finished() < len(hs):
+            if ctx.cancel_token.is_cancelled():
+                tg.cancel_all()
+                break
+            cur_ns: int = nox.time.monotonic_ns()
+            if ctx.deadline_ns > 0 and cur_ns > ctx.deadline_ns:
+                ctx.cancel_token.cancel("query deadline exceeded")
+                tg.cancel_all()
+                break
+            _done: bool = tg.wait_all(10)
+
+        outs: list[_FilterProjOut] = []
+        had_err: bool = False
+        err_kind: str = ""
+        err_msg: str = ""
+        hi: int = 0
+        nh: int = len(hs)
+        while hi < nh:
+            try:
+                r: _FilterProjOut = await hs[hi].task
+                outs.append(r)
+            except CancelledError as ce:
+                if not had_err:
+                    had_err = True
+                    err_kind = "cancel"
+                    err_msg = str(ce)
+                    tg.cancel_all()
+            except BudgetExceededError as be:
+                if not had_err:
+                    had_err = True
+                    err_kind = "budget"
+                    err_msg = str(be)
+                    tg.cancel_all()
+            except ResourceLimitError as rl:
+                if not had_err:
+                    had_err = True
+                    err_kind = "resource"
+                    err_msg = str(rl)
+                    tg.cancel_all()
+            except DTypeError as dt:
+                if not had_err:
+                    had_err = True
+                    err_kind = "dtype"
+                    err_msg = str(dt)
+                    tg.cancel_all()
+            except ColumnNotFoundError as cnf:
+                if not had_err:
+                    had_err = True
+                    err_kind = "col"
+                    err_msg = str(cnf)
+                    tg.cancel_all()
+            except AtlasError as ae:
+                if not had_err:
+                    had_err = True
+                    err_kind = "atlas"
+                    err_msg = str(ae)
+                    tg.cancel_all()
+            except Exception as ge:
+                if not had_err:
+                    had_err = True
+                    err_kind = "exec"
+                    err_msg = str(ge)
+                    tg.cancel_all()
+            hi = hi + 1
+
+        _rethrow_worker_error(ctx, "parallel filter/project", err_kind, err_msg)
+        ctx.release_bytes(clone_bytes)
+        clone_bytes = 0
+        return _finalize_filter_proj(rt, outs, ctx, backend_hint, t_start, prep.clone_ns)
+    except AtlasError as e:
+        if clone_bytes > 0:
+            ctx.release_bytes(clone_bytes)
+        ctx.metrics.cleanup_calls = ctx.metrics.cleanup_calls + 1
+        raise e
+
+# --- 5. Parallel GroupBy Workers + Deterministic Left-to-Right Chan/Welford Merge ---
+
+def _pgb_spec_out_dtype(spec: GroupAggSpec, in_dt: DType) -> DType:
+    op: str = spec.op
+    if op == "count" or op == "count_valid" or op == "n_unique":
+        return dtype_int64()
+    if op == "mean" or op == "variance" or op == "std":
+        if not in_dt.is_numeric() or in_dt.id_code() == 16:
+            raise DTypeError(op + " unsupported on dtype: " + in_dt.name())
+        return dtype_float64()
+    if op == "sum":
+        if in_dt.is_signed_int() or (in_dt.is_unsigned_int() and in_dt.id_code() != 9):
+            return dtype_int64()
+        if in_dt.id_code() == 11 or in_dt.id_code() == 16:
+            return in_dt
+        raise DTypeError("sum unsupported on dtype: " + in_dt.name())
+    if op == "min" or op == "max" or op == "first" or op == "last":
+        return in_dt
+    raise DTypeError("unknown group agg op: " + op)
+
+def _pgb_materialize_agg_series(spec: GroupAggSpec, out_dt: DType, states: list[PartialAggState]) -> Series:
+    g: int = len(states)
+    op: str = spec.op
+    if out_dt.id_code() == 5 or out_dt.is_signed_int() or (out_dt.is_unsigned_int() and out_dt.id_code() != 9) or out_dt.is_temporal():
+        ib: IntColumnBuilder = IntColumnBuilder(out_dt, g)
+        i: int = 0
+        while i < g:
+            st: PartialAggState = states[i]
+            if op == "count":
+                ib.append_int(st.total_rows)
+            elif op == "count_valid":
+                ib.append_int(st.valid_count)
+            elif op == "n_unique":
+                ib.append_int(len(st.uniq_seen))
+            elif st.valid_count == 0:
+                ib.append_null()
+            elif op == "sum":
+                ib.append_int(st.sum_i)
+            elif op == "min" or op == "max":
+                ib.append_int(st.ext_i)
+            elif op == "first":
+                ib.append_int(st.first_i)
+            elif op == "last":
+                ib.append_int(st.last_i)
+            i = i + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(out_dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+    if out_dt.id_code() == 11:
+        fb: FloatColumnBuilder = FloatColumnBuilder(g)
+        i2: int = 0
+        while i2 < g:
+            st2: PartialAggState = states[i2]
+            if st2.valid_count == 0:
+                fb.append_null()
+            elif op == "sum":
+                fb.append_float(st2.sum_f + st2.comp_f)
+            elif op == "mean":
+                fb.append_float((st2.sum_f + st2.comp_f) / float(st2.valid_count))
+            elif op == "variance":
+                if st2.valid_count <= st2.ddof:
+                    fb.append_null()
+                else:
+                    fb.append_float(st2.w_m2 / float(st2.valid_count - st2.ddof))
+            elif op == "std":
+                if st2.valid_count <= st2.ddof:
+                    fb.append_null()
+                else:
+                    vr: float = st2.w_m2 / float(st2.valid_count - st2.ddof)
+                    fb.append_float(0.0 if vr < 0.0 else nox.mathx.sqrt(vr))
+            elif op == "min" or op == "max":
+                fb.append_float(st2.ext_f)
+            elif op == "first":
+                fb.append_float(st2.first_f)
+            elif op == "last":
+                fb.append_float(st2.last_f)
+            i2 = i2 + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+    if out_dt.id_code() == 12 or out_dt.id_code() == 17:
+        ub: Utf8ColumnBuilder = Utf8ColumnBuilder(g, False)
+        i3: int = 0
+        while i3 < g:
+            st3: PartialAggState = states[i3]
+            if st3.valid_count == 0:
+                ub.append_null()
+            elif op == "min" or op == "max":
+                ub.append_str(st3.ext_s)
+            elif op == "first":
+                ub.append_str(st3.first_s)
+            elif op == "last":
+                ub.append_str(st3.last_s)
+            i3 = i3 + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+
+    if out_dt.id_code() == 1:
+        bb: BoolColumnBuilder = BoolColumnBuilder(g)
+        i4: int = 0
+        while i4 < g:
+            st4: PartialAggState = states[i4]
+            if st4.valid_count == 0:
+                bb.append_null()
+            elif op == "first":
+                bb.append_bool(st4.first_b)
+            elif op == "last":
+                bb.append_bool(st4.last_b)
+            i4 = i4 + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+    if out_dt.id_code() == 16:
+        db: DecimalColumnBuilder = DecimalColumnBuilder(out_dt, g)
+        i5: int = 0
+        while i5 < g:
+            st5: PartialAggState = states[i5]
+            if st5.valid_count == 0:
+                db.append_null()
+            elif op == "sum":
+                db.append_decimal(st5.sum_d)
+            elif op == "min" or op == "max":
+                db.append_decimal(st5.ext_d)
+            elif op == "first":
+                db.append_decimal(st5.first_d)
+            elif op == "last":
+                db.append_decimal(st5.last_d)
+            i5 = i5 + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(out_dt, [db.finish()]).rechunk(default_chunk_rows()))
+
+    raise UnsupportedFeatureError("unsupported GroupBy aggregate output dtype: " + out_dt.name())
+
+class _GroupWorkerPacket:
+    part_id: int
+    rel: RelTable
+    key_names: list[str]
+    specs: list[GroupAggSpec]
+    drop_nulls: bool
+    max_groups: int
+
+    def __init__(
+        self: _GroupWorkerPacket,
+        part_id: int,
+        rel: RelTable,
+        key_names: list[str],
+        specs: list[GroupAggSpec],
+        drop_nulls: bool,
+        max_groups: int
+    ) -> None:
+        self.part_id = part_id
+        self.rel = rel
+        self.key_names = key_names
+        self.specs = specs
+        self.drop_nulls = drop_nulls
+        self.max_groups = max_groups
+
+class _GroupWorkerOut:
+    part_id: int
+    rep_keys: RelTable
+    flat_states: list[PartialAggState]
+    num_groups: int
+    num_specs: int
+
+    def __init__(
+        self: _GroupWorkerOut,
+        part_id: int,
+        rep_keys: RelTable,
+        flat_states: list[PartialAggState],
+        num_groups: int,
+        num_specs: int
+    ) -> None:
+        self.part_id = part_id
+        self.rep_keys = rep_keys
+        self.flat_states = flat_states
+        self.num_groups = num_groups
+        self.num_specs = num_specs
+
+def _clone_specs(specs: list[GroupAggSpec]) -> list[GroupAggSpec]:
+    out: list[GroupAggSpec] = []
+    i: int = 0
+    while i < len(specs):
+        sp: GroupAggSpec = specs[i]
+        out.append(GroupAggSpec(sp.op, sp.target_col, sp.output_col, sp.ddof, sp.max_unique_state))
+        i = i + 1
+    return out
+
+async def _groupby_worker(pkt: _GroupWorkerPacket) -> _GroupWorkerOut:
+    nox.tasks.checkpoint()
+    rt: RelTable = pkt.rel
+    nk: int = len(pkt.key_names)
+    key_cols: list[Series] = []
+    ki: int = 0
+    while ki < nk:
+        key_cols.append(rt.cols[rt.schema.index_of(pkt.key_names[ki])])
+        ki = ki + 1
+
+    ns: int = len(pkt.specs)
+    agg_in_cols: list[Series] = []
+    agg_in_dtypes: list[DType] = []
+    si: int = 0
+    while si < ns:
+        sp: GroupAggSpec = pkt.specs[si]
+        if sp.target_col == "" and sp.op == "count":
+            agg_in_cols.append(key_cols[0])
+            agg_in_dtypes.append(dtype_int64())
+        else:
+            sc: Series = rt.cols[rt.schema.index_of(sp.target_col)]
+            agg_in_cols.append(sc)
+            agg_in_dtypes.append(sc.dtype())
+        si = si + 1
+
+    rep_rows: list[int] = []
+    buckets: dict[str, list[int]] = {}
+    flat_states: list[PartialAggState] = []
+
+    r: int = 0
+    rc: int = rt.row_count
+    while r < rc:
+        if r > 0 and (r % 4096 == 0):
+            nox.tasks.checkpoint()
+        any_null: bool = False
+        if pkt.drop_nulls:
+            kci: int = 0
+            while kci < nk:
+                if key_cols[kci].is_null(r):
+                    any_null = True
+                    break
+                kci = kci + 1
+        if not any_null:
+            hkey: str = canonical_scalar_key(key_cols[0], r) if nk == 1 else canonical_composite_key(key_cols, r)
+            gid: int = -1
+            if hkey in buckets:
+                cand: list[int] = buckets[hkey]
+                ci: int = 0
+                while ci < len(cand):
+                    g_test: int = cand[ci]
+                    if keys_equal_rows(key_cols, rep_rows[g_test], key_cols, r):
+                        gid = g_test
+                        break
+                    ci = ci + 1
+            if gid < 0:
+                gid = len(rep_rows)
+                if pkt.max_groups > 0 and gid + 1 > pkt.max_groups:
+                    raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(pkt.max_groups))
+                rep_rows.append(r)
+                if hkey in buckets:
+                    bref: list[int] = buckets[hkey]
+                    bref.append(gid)
+                    buckets[hkey] = bref
+                else:
+                    buckets[hkey] = [gid]
+                sj: int = 0
+                while sj < ns:
+                    spj: GroupAggSpec = pkt.specs[sj]
+                    flat_states.append(PartialAggState(spj.op, clone_isolated_dtype(agg_in_dtypes[sj]), spj.ddof, spj.max_unique_state))
+                    sj = sj + 1
+
+            sk: int = 0
+            base_idx: int = gid * ns
+            while sk < ns:
+                flat_states[base_idx + sk].update(agg_in_cols[sk], r)
+                sk = sk + 1
+        r = r + 1
+
+    # Materialize compact rep_keys RelTable
+    rep_fields: list[FrameField] = []
+    rep_cols: list[Series] = []
+    k2: int = 0
+    while k2 < nk:
+        ks: Series = key_cols[k2].take(rep_rows)
+        rep_fields.append(FrameField(ks.name(), clone_isolated_dtype(ks.dtype()), not pkt.drop_nulls))
+        rep_cols.append(ks)
+        k2 = k2 + 1
+    rep_rel: RelTable = RelTable(FrameSchema(rep_fields), rep_cols, len(rep_rows))
+    nox.tasks.checkpoint()
+    return _GroupWorkerOut(pkt.part_id, rep_rel, flat_states, len(rep_rows), ns)
+
+class _GroupPrep:
+    is_serial: bool
+    serial_res: ParallelPlanResult
+    packets: list[_GroupWorkerPacket]
+    agg_in_dtypes: list[DType]
+    agg_out_dtypes: list[DType]
+    clone_bytes: int
+    clone_ns: int
+
+    def __init__(
+        self: _GroupPrep,
+        is_serial: bool,
+        serial_res: ParallelPlanResult,
+        packets: list[_GroupWorkerPacket],
+        agg_in_dtypes: list[DType],
+        agg_out_dtypes: list[DType],
+        clone_bytes: int,
+        clone_ns: int
+    ) -> None:
+        self.is_serial = is_serial
+        self.serial_res = serial_res
+        self.packets = packets
+        self.agg_in_dtypes = agg_in_dtypes
+        self.agg_out_dtypes = agg_out_dtypes
+        self.clone_bytes = clone_bytes
+        self.clone_ns = clone_ns
+
+def _prepare_group_by(
+    rt: RelTable,
+    key_names: list[str],
+    specs: list[GroupAggSpec],
+    use_ctx: QueryContext,
+    drop_nulls: bool,
+    maintain_order: bool,
+    max_groups: int,
+    backend_hint: str,
+    t_start: int
+) -> _GroupPrep:
+    if len(key_names) == 0:
+        raise ColumnNotFoundError("group_by requires at least one key column")
+    ki_v: int = 0
+    seen_k: dict[str, bool] = {}
+    while ki_v < len(key_names):
+        kn: str = key_names[ki_v]
+        if rt.schema.index_of(kn) < 0:
+            raise ColumnNotFoundError("group key column not found: '" + kn + "'")
+        if kn in seen_k:
+            raise SchemaError("duplicate group key column: '" + kn + "'")
+        seen_k[kn] = True
+        ki_v = ki_v + 1
+
+    ns: int = len(specs)
+    agg_in_dtypes: list[DType] = []
+    agg_out_dtypes: list[DType] = []
+    si_v: int = 0
+    while si_v < ns:
+        sp_v: GroupAggSpec = specs[si_v]
+        if sp_v.target_col == "" and sp_v.op == "count":
+            agg_in_dtypes.append(dtype_int64())
+            agg_out_dtypes.append(dtype_int64())
+        else:
+            ti_v: int = rt.schema.index_of(sp_v.target_col)
+            if ti_v < 0:
+                raise ColumnNotFoundError("aggregate target column not found: '" + sp_v.target_col + "'")
+            in_dt: DType = rt.cols[ti_v].dtype()
+            agg_in_dtypes.append(in_dt)
+            agg_out_dtypes.append(_pgb_spec_out_dtype(sp_v, in_dt))
+        si_v = si_v + 1
+
+    workers: int = resolve_parallel_workers(use_ctx, rt.row_count, backend_hint)
+    if workers <= 1:
+        res_ser: RelTable = rel_group_by_specs(
+            rt.schema, rt.cols, rt.row_count,
+            key_names, specs, drop_nulls, maintain_order, max_groups
+        )
+        el_s: int = nox.time.monotonic_ns() - t_start
+        prof_s: ExecutionProfile = ExecutionProfile(
+            True, 0, "parallel_serial_fallback", [], el_s, len(res_ser.cols), rt.row_count, 0, [],
+            "parallel", _effective_backend_label(1, backend_hint), 1,
+            use_ctx.metrics.peak_memory_bytes, 0, 0, 1, "completed"
+        )
+        return _GroupPrep(True, ParallelPlanResult(res_ser, prof_s), [], agg_in_dtypes, agg_out_dtypes, 0, 0)
+
+    bounds: list[int] = _partition_bounds(rt.row_count, workers)
+    n_parts: int = len(bounds) // 2
+    clone_t0: int = nox.time.monotonic_ns()
+    packets: list[_GroupWorkerPacket] = []
+    clone_bytes: int = 0
+    pi: int = 0
+    try:
+        while pi < n_parts:
+            st_r: int = bounds[pi * 2]
+            en_r: int = bounds[pi * 2 + 1]
+            sub_rt: RelTable = clone_isolated_rel_slice(rt, st_r, en_r - st_r)
+            sb: int = _rel_bytes(sub_rt)
+            use_ctx.reserve_bytes(sb, "parallel_groupby_clone")
+            clone_bytes = clone_bytes + sb
+            packets.append(_GroupWorkerPacket(
+                pi, sub_rt, key_names[0:len(key_names)], _clone_specs(specs), drop_nulls, max_groups
+            ))
+            pi = pi + 1
+    except AtlasError as e:
+        if clone_bytes > 0:
+            use_ctx.release_bytes(clone_bytes)
+        use_ctx.metrics.cleanup_calls = use_ctx.metrics.cleanup_calls + 1
+        raise e
+    clone_ns: int = nox.time.monotonic_ns() - clone_t0
+    empty_res: ParallelPlanResult = ParallelPlanResult(rt, ExecutionProfile(True, 0, "parallel", [], 0, 0, 0, 0, []))
+    return _GroupPrep(False, empty_res, packets, agg_in_dtypes, agg_out_dtypes, clone_bytes, clone_ns)
+
+def _finalize_group_by(
+    rt: RelTable,
+    key_names: list[str],
+    specs: list[GroupAggSpec],
+    agg_in_dtypes: list[DType],
+    agg_out_dtypes: list[DType],
+    part_outs: list[_GroupWorkerOut],
+    drop_nulls: bool,
+    max_groups: int,
+    use_ctx: QueryContext,
+    backend_hint: str,
+    t_start: int,
+    clone_ns: int
+) -> ParallelPlanResult:
+    n_parts: int = len(part_outs)
+    nk: int = len(key_names)
+    ns: int = len(specs)
+    global_buckets: dict[str, list[int]] = {}
+    global_rep_part: list[int] = []
+    global_rep_row: list[int] = []
+    global_states: list[PartialAggState] = []
+
+    wi_m: int = 0
+    while wi_m < n_parts:
+        po: _GroupWorkerOut = part_outs[wi_m]
+        g_loc: int = 0
+        while g_loc < po.num_groups:
+            hkey_g: str = canonical_scalar_key(po.rep_keys.cols[0], g_loc) if nk == 1 else canonical_composite_key(po.rep_keys.cols, g_loc)
+            gid_g: int = -1
+            if hkey_g in global_buckets:
+                cands: list[int] = global_buckets[hkey_g]
+                ci_g: int = 0
+                while ci_g < len(cands):
+                    gt: int = cands[ci_g]
+                    ref_po: _GroupWorkerOut = part_outs[global_rep_part[gt]]
+                    if keys_equal_rows(ref_po.rep_keys.cols, global_rep_row[gt], po.rep_keys.cols, g_loc):
+                        gid_g = gt
+                        break
+                    ci_g = ci_g + 1
+            if gid_g < 0:
+                gid_g = len(global_rep_part)
+                if max_groups > 0 and gid_g + 1 > max_groups:
+                    raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                global_rep_part.append(wi_m)
+                global_rep_row.append(g_loc)
+                if hkey_g in global_buckets:
+                    gb_ref: list[int] = global_buckets[hkey_g]
+                    gb_ref.append(gid_g)
+                    global_buckets[hkey_g] = gb_ref
+                else:
+                    global_buckets[hkey_g] = [gid_g]
+                sj_g: int = 0
+                while sj_g < ns:
+                    spg: GroupAggSpec = specs[sj_g]
+                    global_states.append(PartialAggState(spg.op, agg_in_dtypes[sj_g], spg.ddof, spg.max_unique_state))
+                    sj_g = sj_g + 1
+
+            base_g: int = gid_g * ns
+            base_l: int = g_loc * ns
+            sk_g: int = 0
+            while sk_g < ns:
+                global_states[base_g + sk_g].merge(po.flat_states[base_l + sk_g])
+                sk_g = sk_g + 1
+            g_loc = g_loc + 1
+        wi_m = wi_m + 1
+
+    ng: int = len(global_rep_part)
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    ki_out: int = 0
+    while ki_out < nk:
+        k_src0: Series = rt.cols[rt.schema.index_of(key_names[ki_out])]
+        dt_k: DType = k_src0.dtype()
+        pk_k: str = dt_k.physical_kind()
+        if pk_k == "int64":
+            ibk: IntColumnBuilder = IntColumnBuilder(dt_k, ng)
+            gi_k: int = 0
+            while gi_k < ng:
+                src_k: Series = part_outs[global_rep_part[gi_k]].rep_keys.cols[ki_out]
+                rr_k: int = global_rep_row[gi_k]
+                if src_k.is_valid(rr_k):
+                    ibk.append_int(src_k.get_int(rr_k))
+                else:
+                    ibk.append_null()
+                gi_k = gi_k + 1
+            ks_out: Series = series_from_chunked(k_src0.name(), ChunkedArray(dt_k, [ibk.finish()]).rechunk(default_chunk_rows()))
+            out_fields.append(FrameField(ks_out.name(), dt_k, not drop_nulls))
+            out_cols.append(ks_out)
+        elif pk_k == "float64":
+            fbk: FloatColumnBuilder = FloatColumnBuilder(ng)
+            gi_k2: int = 0
+            while gi_k2 < ng:
+                src_k2: Series = part_outs[global_rep_part[gi_k2]].rep_keys.cols[ki_out]
+                rr_k2: int = global_rep_row[gi_k2]
+                if src_k2.is_valid(rr_k2):
+                    fbk.append_float(src_k2.get_float(rr_k2))
+                else:
+                    fbk.append_null()
+                gi_k2 = gi_k2 + 1
+            ks_out2: Series = series_from_chunked(k_src0.name(), ChunkedArray(dt_k, [fbk.finish()]).rechunk(default_chunk_rows()))
+            out_fields.append(FrameField(ks_out2.name(), dt_k, not drop_nulls))
+            out_cols.append(ks_out2)
+        elif pk_k == "utf8_offsets":
+            ubk: Utf8ColumnBuilder = Utf8ColumnBuilder(ng, False)
+            gi_k3: int = 0
+            while gi_k3 < ng:
+                src_k3: Series = part_outs[global_rep_part[gi_k3]].rep_keys.cols[ki_out]
+                rr_k3: int = global_rep_row[gi_k3]
+                if src_k3.is_valid(rr_k3):
+                    ubk.append_str(src_k3.get_str(rr_k3))
+                else:
+                    ubk.append_null()
+                gi_k3 = gi_k3 + 1
+            ks_out3: Series = series_from_chunked(k_src0.name(), ChunkedArray(dt_k, [ubk.finish()]).rechunk(default_chunk_rows()))
+            out_fields.append(FrameField(ks_out3.name(), dt_k, not drop_nulls))
+            out_cols.append(ks_out3)
+        elif pk_k == "bitpack":
+            bbk: BoolColumnBuilder = BoolColumnBuilder(ng)
+            gi_k4: int = 0
+            while gi_k4 < ng:
+                src_k4: Series = part_outs[global_rep_part[gi_k4]].rep_keys.cols[ki_out]
+                rr_k4: int = global_rep_row[gi_k4]
+                if src_k4.is_valid(rr_k4):
+                    bbk.append_bool(src_k4.get_bool(rr_k4))
+                else:
+                    bbk.append_null()
+                gi_k4 = gi_k4 + 1
+            ks_out4: Series = series_from_chunked(k_src0.name(), ChunkedArray(dt_k, [bbk.finish()]).rechunk(default_chunk_rows()))
+            out_fields.append(FrameField(ks_out4.name(), dt_k, not drop_nulls))
+            out_cols.append(ks_out4)
+        elif pk_k == "u64":
+            u64k: UInt64ColumnBuilder = UInt64ColumnBuilder(ng)
+            gi_u: int = 0
+            while gi_u < ng:
+                src_u: Series = part_outs[global_rep_part[gi_u]].rep_keys.cols[ki_out]
+                rr_u: int = global_rep_row[gi_u]
+                if src_u.is_valid(rr_u):
+                    u64k.append_u64(src_u.get_u64(rr_u))
+                else:
+                    u64k.append_null()
+                gi_u = gi_u + 1
+            ks_u: Series = series_from_chunked(k_src0.name(), ChunkedArray(dt_k, [u64k.finish()]).rechunk(default_chunk_rows()))
+            out_fields.append(FrameField(ks_u.name(), dt_k, not drop_nulls))
+            out_cols.append(ks_u)
+        elif pk_k == "decimal":
+            dk: DecimalColumnBuilder = DecimalColumnBuilder(dt_k, ng)
+            gi_d: int = 0
+            while gi_d < ng:
+                src_d: Series = part_outs[global_rep_part[gi_d]].rep_keys.cols[ki_out]
+                rr_d: int = global_rep_row[gi_d]
+                if src_d.is_valid(rr_d):
+                    dk.append_decimal(src_d.get_decimal(rr_d))
+                else:
+                    dk.append_null()
+                gi_d = gi_d + 1
+            ks_d: Series = series_from_chunked(k_src0.name(), ChunkedArray(dt_k, [dk.finish()]).rechunk(default_chunk_rows()))
+            out_fields.append(FrameField(ks_d.name(), dt_k, not drop_nulls))
+            out_cols.append(ks_d)
+        elif pk_k == "binary_offsets":
+            bnk: BinaryColumnBuilder = BinaryColumnBuilder(ng)
+            gi_b: int = 0
+            while gi_b < ng:
+                src_b: Series = part_outs[global_rep_part[gi_b]].rep_keys.cols[ki_out]
+                rr_b: int = global_rep_row[gi_b]
+                if src_b.is_valid(rr_b):
+                    rb_v: list[u8] = src_b.get_bytes(rr_b)
+                    bnk.append_bytes(rb_v[0:len(rb_v)])
+                else:
+                    bnk.append_null()
+                gi_b = gi_b + 1
+            ks_b: Series = series_from_chunked(k_src0.name(), ChunkedArray(dt_k, [bnk.finish()]).rechunk(default_chunk_rows()))
+            out_fields.append(FrameField(ks_b.name(), dt_k, not drop_nulls))
+            out_cols.append(ks_b)
+        elif pk_k == "null":
+            ks_n: Series = df_series.series_all_null(k_src0.name(), dt_k, ng)
+            out_fields.append(FrameField(ks_n.name(), dt_k, not drop_nulls))
+            out_cols.append(ks_n)
+        elif pk_k == "categorical":
+            cbk: CategoricalColumnBuilder = CategoricalColumnBuilder()
+            gi_k5: int = 0
+            while gi_k5 < ng:
+                src_k5: Series = part_outs[global_rep_part[gi_k5]].rep_keys.cols[ki_out]
+                rr_k5: int = global_rep_row[gi_k5]
+                if src_k5.is_valid(rr_k5):
+                    cbk.append_str(src_k5.get_str(rr_k5))
+                else:
+                    cbk.append_null()
+                gi_k5 = gi_k5 + 1
+            ks_out5: Series = series_from_chunked(k_src0.name(), ChunkedArray(dt_k, [cbk.finish()]).rechunk(default_chunk_rows()))
+            out_fields.append(FrameField(ks_out5.name(), dt_k, not drop_nulls))
+            out_cols.append(ks_out5)
+        else:
+            raise UnsupportedFeatureError("parallel_group_by unsupported key dtype: " + dt_k.name())
+        ki_out = ki_out + 1
+
+    si_out: int = 0
+    while si_out < ns:
+        col_states: list[PartialAggState] = []
+        gi_s: int = 0
+        while gi_s < ng:
+            col_states.append(global_states[gi_s * ns + si_out])
+            gi_s = gi_s + 1
+        res_col: Series = _pgb_materialize_agg_series(specs[si_out], agg_out_dtypes[si_out], col_states)
+        out_fields.append(FrameField(res_col.name(), res_col.dtype(), True))
+        out_cols.append(res_col)
+        si_out = si_out + 1
+
+    final_gb: RelTable = RelTable(FrameSchema(out_fields), out_cols, ng)
+    el_p: int = nox.time.monotonic_ns() - t_start
+    prof_p: ExecutionProfile = ExecutionProfile(
+        True, 0, "parallel", [], el_p, len(final_gb.cols), rt.row_count, 0, [],
+        "parallel", _effective_backend_label(n_parts, backend_hint), n_parts,
+        use_ctx.metrics.peak_memory_bytes, clone_ns, _rel_bytes(rt), n_parts, "completed"
+    )
+    return ParallelPlanResult(final_gb, prof_p)
+
+async def parallel_group_by_rel(
+    rt: RelTable,
+    key_names: list[str],
+    specs: list[GroupAggSpec],
+    ctx: QueryContext,
+    drop_nulls: bool = False,
+    maintain_order: bool = True,
+    max_groups: int = 0,
+    backend_hint: str = "auto",
+    now_ns: int = 0
+) -> ParallelPlanResult:
+    """Executes partitioned hash GroupBy across isolated workers with deterministic left-to-right merge."""
+    t_start: int = nox.time.monotonic_ns() if now_ns == 0 else now_ns
+    use_ctx: QueryContext = ctx
+    use_ctx.check_alive(t_start)
+
+    prep: _GroupPrep = _prepare_group_by(
+        rt, key_names, specs, use_ctx, drop_nulls, maintain_order, max_groups, backend_hint, t_start
+    )
+    if prep.is_serial:
+        return prep.serial_res
+
+    clone_bytes: int = prep.clone_bytes
+    try:
+        tg: TaskGroup[_GroupWorkerOut] = TaskGroup[_GroupWorkerOut]()
+        ti: int = 0
+        while ti < len(prep.packets):
+            tg.add(spawn _groupby_worker(prep.packets[ti]))
+            ti = ti + 1
+
+        hs: list[TaskHandle[_GroupWorkerOut]] = tg.handles()
+        while tg.finished() < len(hs):
+            if use_ctx.cancel_token.is_cancelled():
+                tg.cancel_all()
+                break
+            cur_ns: int = nox.time.monotonic_ns()
+            if use_ctx.deadline_ns > 0 and cur_ns > use_ctx.deadline_ns:
+                use_ctx.cancel_token.cancel("query deadline exceeded")
+                tg.cancel_all()
+                break
+            _done: bool = tg.wait_all(10)
+
+        part_outs: list[_GroupWorkerOut] = []
+        had_err: bool = False
+        err_kind: str = ""
+        err_msg: str = ""
+        hi: int = 0
+        nh: int = len(hs)
+        while hi < nh:
+            try:
+                r: _GroupWorkerOut = await hs[hi].task
+                part_outs.append(r)
+            except CancelledError as ce:
+                if not had_err:
+                    had_err = True
+                    err_kind = "cancel"
+                    err_msg = str(ce)
+                    tg.cancel_all()
+            except BudgetExceededError as be:
+                if not had_err:
+                    had_err = True
+                    err_kind = "budget"
+                    err_msg = str(be)
+                    tg.cancel_all()
+            except ResourceLimitError as rl:
+                if not had_err:
+                    had_err = True
+                    err_kind = "resource"
+                    err_msg = str(rl)
+                    tg.cancel_all()
+            except AggregationError as ag:
+                if not had_err:
+                    had_err = True
+                    err_kind = "agg"
+                    err_msg = str(ag)
+                    tg.cancel_all()
+            except DTypeError as dt:
+                if not had_err:
+                    had_err = True
+                    err_kind = "dtype"
+                    err_msg = str(dt)
+                    tg.cancel_all()
+            except ColumnNotFoundError as cnf:
+                if not had_err:
+                    had_err = True
+                    err_kind = "col"
+                    err_msg = str(cnf)
+                    tg.cancel_all()
+            except AtlasError as ae:
+                if not had_err:
+                    had_err = True
+                    err_kind = "atlas"
+                    err_msg = str(ae)
+                    tg.cancel_all()
+            except Exception as ge:
+                if not had_err:
+                    had_err = True
+                    err_kind = "exec"
+                    err_msg = str(ge)
+                    tg.cancel_all()
+            hi = hi + 1
+
+        _rethrow_worker_error(use_ctx, "parallel group_by", err_kind, err_msg)
+        use_ctx.release_bytes(clone_bytes)
+        clone_bytes = 0
+        return _finalize_group_by(
+            rt, key_names, specs, prep.agg_in_dtypes, prep.agg_out_dtypes,
+            part_outs, drop_nulls, max_groups, use_ctx, backend_hint, t_start, prep.clone_ns
+        )
+    except AtlasError as e:
+        if clone_bytes > 0:
+            use_ctx.release_bytes(clone_bytes)
+        use_ctx.metrics.cleanup_calls = use_ctx.metrics.cleanup_calls + 1
+        raise e
+
+# --- 6. LogicalPlan Parallel Async Collect ---
+
+def _extract_source_rel(nd: PlanNode) -> RelTable | None:
+    if nd.kind == "DataFrameSource":
+        r_opt: RelTable | None = nd.rel_source
+        if r_opt == None:
+            return None
+        r_base: RelTable = r_opt
+        if len(nd.pushed_source_cols) > 0:
+            sel_f: list[FrameField] = []
+            sel_c: list[Series] = []
+            ci: int = 0
+            while ci < len(nd.pushed_source_cols):
+                cn: str = nd.pushed_source_cols[ci]
+                idx: int = r_base.schema.index_of(cn)
+                if idx < 0:
+                    raise ColumnNotFoundError("source column not found: '" + cn + "'")
+                sel_f.append(r_base.schema.field_at(idx))
+                sel_c.append(r_base.cols[idx])
+                ci = ci + 1
+            r_base = RelTable(FrameSchema(sel_f), sel_c, r_base.row_count)
+        if nd.pushed_source_limit >= 0 and r_base.row_count > nd.pushed_source_limit:
+            lim_c: list[Series] = []
+            li: int = 0
+            while li < len(r_base.cols):
+                lim_c.append(r_base.cols[li].slice(0, nd.pushed_source_limit))
+                li = li + 1
+            r_base = RelTable(r_base.schema, lim_c, nd.pushed_source_limit)
+        return r_base
+    if nd.kind == "Scan":
+        ss_opt: ScanSourceSpec | None = nd.scan_spec
+        if ss_opt == None:
+            return None
+        sp: ScanSourceSpec = ss_opt
+        in_opt: RelTable | None = sp.in_memory_rel
+        if in_opt == None:
+            return None
+        r_s: RelTable = in_opt
+        if len(sp.pushed_columns) > 0:
+            sf2: list[FrameField] = []
+            sc2: list[Series] = []
+            ci2: int = 0
+            while ci2 < len(sp.pushed_columns):
+                cn2: str = sp.pushed_columns[ci2]
+                idx2: int = r_s.schema.index_of(cn2)
+                if idx2 < 0:
+                    raise ColumnNotFoundError("scan column not found: '" + cn2 + "'")
+                sf2.append(r_s.schema.field_at(idx2))
+                sc2.append(r_s.cols[idx2])
+                ci2 = ci2 + 1
+            r_s = RelTable(FrameSchema(sf2), sc2, r_s.row_count)
+        p_sp: ColExpr | None = sp.pushed_predicate
+        if p_sp != None:
+            r_s = _apply_rel_filter_project_serial(r_s, p_sp, [], [])
+        if sp.pushed_limit >= 0 and r_s.row_count > sp.pushed_limit:
+            lc2: list[Series] = []
+            li2: int = 0
+            while li2 < len(r_s.cols):
+                lc2.append(r_s.cols[li2].slice(0, sp.pushed_limit))
+                li2 = li2 + 1
+            r_s = RelTable(r_s.schema, lc2, sp.pushed_limit)
+        return r_s
+    return None
+
+async def collect_parallel_async(
+    plan: LogicalPlan,
+    ctx: QueryContext,
+    backend_hint: str = "auto"
+) -> ParallelPlanResult:
+    """Executes an optimized LogicalPlan using partitioned parallel workers when eligible."""
+    t_start: int = nox.time.monotonic_ns()
+    use_ctx: QueryContext = ctx
+    use_ctx.check_alive(t_start)
+
+    root: PlanNode = plan.node_by_id(plan.root_id)
+    rk: str = root.kind
+
+    # Pattern 1: Single-stage Filter / Projection / WithColumns over source
+    if rk == "Filter" or rk == "Projection" or rk == "WithColumns":
+        src_rt: RelTable | None = _extract_source_rel(plan.node_by_id(root.inputs[0]))
+        if src_rt != None:
+            s_ok: RelTable = src_rt
+            empty_es: list[ColExpr] = []
+            pred_fp: ColExpr | None = None
+            if rk == "Filter":
+                pred_fp = root.pred
+            proj_fp: list[ColExpr] = root.exprs if rk == "Projection" else empty_es
+            wc_fp: list[ColExpr] = root.exprs if rk == "WithColumns" else empty_es
+            prep_f: _FilterProjPrep = _prepare_filter_proj(s_ok, pred_fp, proj_fp, wc_fp, use_ctx, backend_hint, t_start)
+            if prep_f.is_serial:
+                return prep_f.serial_res
+            cb1: int = prep_f.clone_bytes
+            try:
+                tg_f: TaskGroup[_FilterProjOut] = TaskGroup[_FilterProjOut]()
+                ti1: int = 0
+                while ti1 < len(prep_f.packets):
+                    tg_f.add(spawn _filter_proj_worker(prep_f.packets[ti1]))
+                    ti1 = ti1 + 1
+                hs1: list[TaskHandle[_FilterProjOut]] = tg_f.handles()
+                while tg_f.finished() < len(hs1):
+                    if use_ctx.cancel_token.is_cancelled():
+                        tg_f.cancel_all()
+                        break
+                    cur_ns1: int = nox.time.monotonic_ns()
+                    if use_ctx.deadline_ns > 0 and cur_ns1 > use_ctx.deadline_ns:
+                        use_ctx.cancel_token.cancel("query deadline exceeded")
+                        tg_f.cancel_all()
+                        break
+                    _d1: bool = tg_f.wait_all(10)
+                outs1: list[_FilterProjOut] = []
+                had_e1: bool = False
+                ek1: str = ""
+                em1: str = ""
+                hi1: int = 0
+                while hi1 < len(hs1):
+                    try:
+                        outs1.append(await hs1[hi1].task)
+                    except CancelledError as ce1:
+                        if not had_e1:
+                            had_e1 = True
+                            ek1 = "cancel"
+                            em1 = str(ce1)
+                            tg_f.cancel_all()
+                    except AtlasError as ae1:
+                        if not had_e1:
+                            had_e1 = True
+                            ek1 = "atlas"
+                            em1 = str(ae1)
+                            tg_f.cancel_all()
+                    except Exception as ge1:
+                        if not had_e1:
+                            had_e1 = True
+                            ek1 = "exec"
+                            em1 = str(ge1)
+                            tg_f.cancel_all()
+                    hi1 = hi1 + 1
+                _rethrow_worker_error(use_ctx, "parallel filter/project", ek1, em1)
+                use_ctx.release_bytes(cb1)
+                cb1 = 0
+                return _finalize_filter_proj(s_ok, outs1, use_ctx, backend_hint, t_start, prep_f.clone_ns)
+            except AtlasError as e1:
+                if cb1 > 0:
+                    use_ctx.release_bytes(cb1)
+                use_ctx.metrics.cleanup_calls = use_ctx.metrics.cleanup_calls + 1
+                raise e1
+
+    # Pattern 2: Aggregate over Source or over Filter/Projection/WithColumns
+    if rk == "Aggregate":
+        ch_nd: PlanNode = plan.node_by_id(root.inputs[0])
+        direct_rt: RelTable | None = _extract_source_rel(ch_nd)
+        mid_rt: RelTable | None = direct_rt
+        mid_clone_ns: int = 0
+        mid_clone_bytes: int = 0
+
+        if mid_rt == None and (ch_nd.kind == "Filter" or ch_nd.kind == "Projection" or ch_nd.kind == "WithColumns") and len(ch_nd.inputs) == 1:
+            up_rt: RelTable | None = _extract_source_rel(plan.node_by_id(ch_nd.inputs[0]))
+            if up_rt != None:
+                u_ok: RelTable = up_rt
+                empty_u: list[ColExpr] = []
+                p_u: ColExpr | None = None
+                if ch_nd.kind == "Filter":
+                    p_u = ch_nd.pred
+                pr_u: list[ColExpr] = ch_nd.exprs if ch_nd.kind == "Projection" else empty_u
+                wc_u: list[ColExpr] = ch_nd.exprs if ch_nd.kind == "WithColumns" else empty_u
+                prep_m: _FilterProjPrep = _prepare_filter_proj(u_ok, p_u, pr_u, wc_u, use_ctx, backend_hint, t_start)
+                if prep_m.is_serial:
+                    mid_rt = prep_m.serial_res.table
+                else:
+                    cb_m: int = prep_m.clone_bytes
+                    try:
+                        tg_m: TaskGroup[_FilterProjOut] = TaskGroup[_FilterProjOut]()
+                        ti_m: int = 0
+                        while ti_m < len(prep_m.packets):
+                            tg_m.add(spawn _filter_proj_worker(prep_m.packets[ti_m]))
+                            ti_m = ti_m + 1
+                        hs_m: list[TaskHandle[_FilterProjOut]] = tg_m.handles()
+                        while tg_m.finished() < len(hs_m):
+                            if use_ctx.cancel_token.is_cancelled():
+                                tg_m.cancel_all()
+                                break
+                            _dm: bool = tg_m.wait_all(10)
+                        outs_m: list[_FilterProjOut] = []
+                        had_em: bool = False
+                        ekm: str = ""
+                        emm: str = ""
+                        him: int = 0
+                        while him < len(hs_m):
+                            try:
+                                outs_m.append(await hs_m[him].task)
+                            except CancelledError as cem:
+                                if not had_em:
+                                    had_em = True
+                                    ekm = "cancel"
+                                    emm = str(cem)
+                                    tg_m.cancel_all()
+                            except AtlasError as aem:
+                                if not had_em:
+                                    had_em = True
+                                    ekm = "atlas"
+                                    emm = str(aem)
+                                    tg_m.cancel_all()
+                            except Exception as gem:
+                                if not had_em:
+                                    had_em = True
+                                    ekm = "exec"
+                                    emm = str(gem)
+                                    tg_m.cancel_all()
+                            him = him + 1
+                        _rethrow_worker_error(use_ctx, "parallel upstream", ekm, emm)
+                        use_ctx.release_bytes(cb_m)
+                        cb_m = 0
+                        fin_m: ParallelPlanResult = _finalize_filter_proj(u_ok, outs_m, use_ctx, backend_hint, t_start, prep_m.clone_ns)
+                        mid_rt = fin_m.table
+                        mid_clone_ns = fin_m.profile.isolation_clone_ns
+                        mid_clone_bytes = fin_m.profile.isolation_clone_bytes
+                    except AtlasError as em2:
+                        if cb_m > 0:
+                            use_ctx.release_bytes(cb_m)
+                        use_ctx.metrics.cleanup_calls = use_ctx.metrics.cleanup_calls + 1
+                        raise em2
+
+        if mid_rt != None:
+            agg_in_rel: RelTable = mid_rt
+            prep_g: _GroupPrep = _prepare_group_by(
+                agg_in_rel, root.agg_keys, root.agg_specs, use_ctx,
+                root.drop_nulls, root.maintain_order, root.max_groups, backend_hint, t_start
+            )
+            if prep_g.is_serial:
+                prep_g.serial_res.profile.isolation_clone_ns = mid_clone_ns
+                prep_g.serial_res.profile.isolation_clone_bytes = mid_clone_bytes
+                return prep_g.serial_res
+            cb_g: int = prep_g.clone_bytes
+            try:
+                tg_g: TaskGroup[_GroupWorkerOut] = TaskGroup[_GroupWorkerOut]()
+                ti_g: int = 0
+                while ti_g < len(prep_g.packets):
+                    tg_g.add(spawn _groupby_worker(prep_g.packets[ti_g]))
+                    ti_g = ti_g + 1
+                hs_g: list[TaskHandle[_GroupWorkerOut]] = tg_g.handles()
+                while tg_g.finished() < len(hs_g):
+                    if use_ctx.cancel_token.is_cancelled():
+                        tg_g.cancel_all()
+                        break
+                    cur_ns_g: int = nox.time.monotonic_ns()
+                    if use_ctx.deadline_ns > 0 and cur_ns_g > use_ctx.deadline_ns:
+                        use_ctx.cancel_token.cancel("query deadline exceeded")
+                        tg_g.cancel_all()
+                        break
+                    _dg: bool = tg_g.wait_all(10)
+                outs_g: list[_GroupWorkerOut] = []
+                had_eg: bool = False
+                ekg: str = ""
+                emg: str = ""
+                hig: int = 0
+                while hig < len(hs_g):
+                    try:
+                        outs_g.append(await hs_g[hig].task)
+                    except CancelledError as ceg:
+                        if not had_eg:
+                            had_eg = True
+                            ekg = "cancel"
+                            emg = str(ceg)
+                            tg_g.cancel_all()
+                    except AtlasError as aeg:
+                        if not had_eg:
+                            had_eg = True
+                            ekg = "atlas"
+                            emg = str(aeg)
+                            tg_g.cancel_all()
+                    except Exception as geg:
+                        if not had_eg:
+                            had_eg = True
+                            ekg = "exec"
+                            emg = str(geg)
+                            tg_g.cancel_all()
+                    hig = hig + 1
+                _rethrow_worker_error(use_ctx, "parallel group_by", ekg, emg)
+                use_ctx.release_bytes(cb_g)
+                cb_g = 0
+                gb_res: ParallelPlanResult = _finalize_group_by(
+                    agg_in_rel, root.agg_keys, root.agg_specs, prep_g.agg_in_dtypes, prep_g.agg_out_dtypes,
+                    outs_g, root.drop_nulls, root.max_groups, use_ctx, backend_hint, t_start, prep_g.clone_ns
+                )
+                gb_res.profile.isolation_clone_ns = mid_clone_ns + gb_res.profile.isolation_clone_ns
+                gb_res.profile.isolation_clone_bytes = mid_clone_bytes + gb_res.profile.isolation_clone_bytes
+                return gb_res
+            except AtlasError as eg2:
+                if cb_g > 0:
+                    use_ctx.release_bytes(cb_g)
+                use_ctx.metrics.cleanup_calls = use_ctx.metrics.cleanup_calls + 1
+                raise eg2
+
+    # Fallback: bounded/cancel-aware serial execution via df_exec
+    per: PlanExecResult = execute_plan_with_context(plan, use_ctx, t_start)
+    per.profile.backend_reported = _effective_backend_label(1, backend_hint)
+    per.profile.actual_workers = 1
+    if per.profile.engine_used == "in_memory":
+        per.profile.engine_used = "parallel_serial_fallback"
+    per.profile.total_elapsed_ns = nox.time.monotonic_ns() - t_start
+    return ParallelPlanResult(per.table, per.profile)

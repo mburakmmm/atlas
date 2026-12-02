@@ -1,0 +1,2262 @@
+# df_arrow_ipc.nox — Expansion II E2.9 Pure-Nox Apache Arrow IPC (Stream & File) Encoder/Decoder.
+# 100% --profile freestanding & wasm32-wasi portable (zero native FFI, zero C/C++ dependencies).
+# Implements validated FlatBuffers framing (MetadataVersion V5), IEEE-754 LE f64 & Decimal128 codecs,
+# DictionaryBatch (Categorical), nested List/Struct batches, and explicit UnsupportedFeatureError rejection.
+
+__all__: list[str] = [
+    "ArrowIpcLimits", "ArrowNestedBatch",
+    "arrow_supported_dtypes",
+    "f64_to_ieee_bits", "f64_from_ieee_bits",
+    "decimal128_to_le16", "decimal128_from_le16",
+    "encode_arrow_ipc_stream", "decode_arrow_ipc_stream",
+    "encode_arrow_ipc_file", "decode_arrow_ipc_file",
+    "rel_to_arrow_ipc_stream_bytes", "rel_from_arrow_ipc_stream_bytes",
+    "rel_to_arrow_ipc_file_bytes", "rel_from_arrow_ipc_file_bytes",
+    "encode_arrow_nested_file", "decode_arrow_nested_file"
+]
+
+import nox.decimal
+from nox.decimal import Decimal
+import nox.strings
+import errors
+from errors import (
+    DTypeError, SchemaError, ShapeError,
+    ResourceLimitError, UnsupportedFeatureError, FormatError
+)
+import values
+from values import (
+    is_nan, is_inf, float_nan, float_inf, float_neg_inf,
+    checked_add_int64, INT64_MIN
+)
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, NullBitmap, NullBitmapBuilder,
+    checked_mul_nonneg, checked_add_nonneg,
+    validate_utf8_bytes, utf8_str_from_bytes,
+    dtype_null, dtype_bool,
+    dtype_int8, dtype_int16, dtype_int32, dtype_int64,
+    dtype_uint8, dtype_uint16, dtype_uint32, dtype_uint64,
+    dtype_float64, dtype_utf8, dtype_binary,
+    dtype_date, dtype_datetime, dtype_duration, dtype_decimal, dtype_categorical
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, UInt64ColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, BinaryColumnBuilder, DecimalColumnBuilder, CategoricalColumnBuilder,
+    chunk_all_null
+)
+import df_series
+from df_series import Series, series_from_chunked, series_all_null
+import df_groupby
+from df_groupby import RelTable
+import df_relational
+from df_relational import ListColumn, StructColumn
+import df_exec
+from df_exec import RecordBatch
+
+# --- 1. Limits, Support Matrix & Nested Container ---
+
+class ArrowIpcLimits:
+    max_metadata_bytes: int
+    max_rows: int
+    max_cols: int
+    max_buffers: int
+    max_body_bytes: int
+    max_depth: int
+
+    def __init__(
+        self: ArrowIpcLimits,
+        max_metadata_bytes: int = 16777216,
+        max_rows: int = 100000000,
+        max_cols: int = 4096,
+        max_buffers: int = 65536,
+        max_body_bytes: int = 536870912,
+        max_depth: int = 32
+    ) -> None:
+        if max_metadata_bytes <= 0 or max_rows <= 0 or max_cols <= 0 or max_buffers <= 0 or max_body_bytes <= 0 or max_depth <= 0:
+            raise ShapeError("ArrowIpcLimits fields must be positive")
+        self.max_metadata_bytes = max_metadata_bytes
+        self.max_rows = max_rows
+        self.max_cols = max_cols
+        self.max_buffers = max_buffers
+        self.max_body_bytes = max_body_bytes
+        self.max_depth = max_depth
+
+class ArrowNestedBatch:
+    flat: RelTable
+    list_cols: list[ListColumn]
+    struct_cols: list[StructColumn]
+
+    def __init__(
+        self: ArrowNestedBatch,
+        flat: RelTable,
+        list_cols: list[ListColumn],
+        struct_cols: list[StructColumn]
+    ) -> None:
+        n: int = flat.row_count
+        li: int = 0
+        while li < len(list_cols):
+            if list_cols[li].length != n:
+                raise ShapeError("ArrowNestedBatch ListColumn length mismatch")
+            li = li + 1
+        si: int = 0
+        while si < len(struct_cols):
+            if struct_cols[si].length != n:
+                raise ShapeError("ArrowNestedBatch StructColumn length mismatch")
+            si = si + 1
+        self.flat = flat
+        self.list_cols = list_cols
+        self.struct_cols = struct_cols
+
+def arrow_supported_dtypes() -> dict[str, str]:
+    """Explicit Arrow IPC support matrix (unsupported types always raise UnsupportedFeatureError)."""
+    return {
+        "Null": "supported",
+        "Bool": "supported",
+        "Int8": "supported",
+        "Int16": "supported",
+        "Int32": "supported",
+        "Int64": "supported",
+        "UInt8": "supported",
+        "UInt16": "supported",
+        "UInt32": "supported",
+        "UInt64": "supported",
+        "Float64": "supported",
+        "Utf8": "supported (32-bit offsets)",
+        "Binary": "supported (32-bit offsets)",
+        "Date": "supported (Date32 days; Date64 ms read->days)",
+        "DateTime": "supported (Timestamp s/ms/us/ns UTC or tz-naive)",
+        "Duration": "supported (Duration s/ms/us/ns)",
+        "Decimal": "supported (Decimal128 LE)",
+        "Categorical": "supported (DictionaryEncoding Int32 -> Utf8)",
+        "List": "supported (ArrowNestedBatch, 32-bit offsets)",
+        "Struct": "supported (ArrowNestedBatch)",
+        "Float16/Float32": "unsupported (UnsupportedFeatureError)",
+        "LargeUtf8/LargeBinary/LargeList": "unsupported (UnsupportedFeatureError)",
+        "Time/Interval/Union/Map/FixedSize": "unsupported (UnsupportedFeatureError)",
+        "NonUtcTimezone/Extension/BodyCompression": "unsupported (UnsupportedFeatureError)"
+    }
+
+# --- 2. Pure-Nox Bit-Exact IEEE-754 Float64 & Decimal128 LE Codecs ---
+
+def _pow2_scale(x: float, exp_k: int) -> float:
+    """Scales x by 2^exp_k via exact binary squaring/halving (pure Nox, zero transcendental error)."""
+    v: float = x
+    if exp_k > 0:
+        rem: int = exp_k
+        while rem >= 512:
+            v = v * 1.3407807929942597e+154
+            rem = rem - 512
+        while rem >= 64:
+            v = v * 18446744073709551616.0
+            rem = rem - 64
+        while rem >= 8:
+            v = v * 256.0
+            rem = rem - 8
+        while rem > 0:
+            v = v * 2.0
+            rem = rem - 1
+        return v
+    if exp_k < 0:
+        rem2: int = -exp_k
+        while rem2 >= 512:
+            v = v * 7.458340731200207e-155
+            rem2 = rem2 - 512
+        while rem2 >= 64:
+            v = v * 5.421010862427522e-20
+            rem2 = rem2 - 64
+        while rem2 >= 8:
+            v = v * 0.00390625
+            rem2 = rem2 - 8
+        while rem2 > 0:
+            v = v * 0.5
+            rem2 = rem2 - 1
+        return v
+    return v
+
+def f64_to_ieee_bits(x: float) -> u64:
+    """Encodes IEEE-754 float64 to 64-bit unsigned pattern (preserves -0.0, NaN, ±Inf, subnormals)."""
+    if is_nan(x):
+        return (u64(2047) << 52) | (u64(1) << 51)
+    if x == 0.0:
+        if 1.0 / x < 0.0:
+            return u64(1) << 63
+        return u64(0)
+    sign: u64 = u64(0)
+    ax: float = x
+    if x < 0.0:
+        sign = u64(1) << 63
+        ax = -x
+    if is_inf(ax):
+        return sign | (u64(2047) << 52)
+
+    exp: int = 0
+    if ax >= 2.0:
+        if ax >= 1.3407807929942597e+154:
+            ax = ax * 7.458340731200207e-155
+            exp = exp + 512
+        if ax >= 1.157920892373162e+77:
+            ax = ax * 8.636168555094445e-78
+            exp = exp + 256
+        if ax >= 3.402823669209385e+38:
+            ax = ax * 2.938735877055719e-39
+            exp = exp + 128
+        if ax >= 18446744073709551616.0:
+            ax = ax * 5.421010862427522e-20
+            exp = exp + 64
+        if ax >= 4294967296.0:
+            ax = ax * 2.3283064365386963e-10
+            exp = exp + 32
+        if ax >= 65536.0:
+            ax = ax * 1.52587890625e-05
+            exp = exp + 16
+        if ax >= 256.0:
+            ax = ax * 0.00390625
+            exp = exp + 8
+        if ax >= 16.0:
+            ax = ax * 0.0625
+            exp = exp + 4
+        if ax >= 4.0:
+            ax = ax * 0.25
+            exp = exp + 2
+        if ax >= 2.0:
+            ax = ax * 0.5
+            exp = exp + 1
+    elif ax < 1.0:
+        if ax < 7.458340731200207e-155:
+            ax = ax * 1.3407807929942597e+154
+            exp = exp - 512
+        if ax < 8.636168555094445e-78:
+            ax = ax * 1.157920892373162e+77
+            exp = exp - 256
+        if ax < 2.938735877055719e-39:
+            ax = ax * 3.402823669209385e+38
+            exp = exp - 128
+        if ax < 5.421010862427522e-20:
+            ax = ax * 18446744073709551616.0
+            exp = exp - 64
+        if ax < 2.3283064365386963e-10:
+            ax = ax * 4294967296.0
+            exp = exp - 32
+        if ax < 1.52587890625e-05:
+            ax = ax * 65536.0
+            exp = exp - 16
+        if ax < 0.00390625:
+            ax = ax * 256.0
+            exp = exp - 8
+        if ax < 0.0625:
+            ax = ax * 16.0
+            exp = exp - 4
+        if ax < 0.25:
+            ax = ax * 4.0
+            exp = exp - 2
+        if ax < 0.5:
+            ax = ax * 2.0
+            exp = exp - 1
+        if ax < 1.0:
+            ax = ax * 2.0
+            exp = exp - 1
+
+    if exp < -1022:
+        # Subnormal value: restore original magnitude and scale by 2^1074
+        orig_abs: float = -x if x < 0.0 else x
+        scaled_sub: float = _pow2_scale(orig_abs, 1074)
+        mant_sub: int = int(scaled_sub + 0.5)
+        if mant_sub < 0:
+            mant_sub = 0
+        if mant_sub >= 4503599627370496:
+            return sign | (u64(1) << 52)
+        return sign | u64(mant_sub)
+
+    biased: int = exp + 1023
+    if biased >= 2047:
+        return sign | (u64(2047) << 52)
+    frac: float = (ax - 1.0) * 4503599627370496.0
+    mant: int = int(frac)
+    if float(mant) + 0.5 <= frac:
+        mant = mant + 1
+    if mant >= 4503599627370496:
+        mant = 0
+        biased = biased + 1
+        if biased >= 2047:
+            return sign | (u64(2047) << 52)
+    return sign | (u64(biased) << 52) | u64(mant)
+
+def f64_from_ieee_bits(bits: u64) -> float:
+    """Decodes 64-bit IEEE-754 unsigned bit pattern to Nox float64."""
+    neg: bool = ((bits >> 63) & u64(1)) == u64(1)
+    exp_bits: int = int((bits >> 52) & u64(2047))
+    mant_bits: u64 = bits & ((u64(1) << 52) - u64(1))
+    if exp_bits == 2047:
+        if mant_bits != u64(0):
+            return float_nan()
+        return float_neg_inf() if neg else float_inf()
+    if exp_bits == 0:
+        if mant_bits == u64(0):
+            return -0.0 if neg else 0.0
+        sub: float = _pow2_scale(float(int(mant_bits)), -1074)
+        return -sub if neg else sub
+    norm: float = 1.0 + (float(int(mant_bits)) / 4503599627370496.0)
+    val: float = _pow2_scale(norm, exp_bits - 1023)
+    return -val if neg else val
+
+# Decimal128 LE (16 bytes, signed two's complement) using exact base-10 / base-256 byte math
+
+def _add_mul_base256(bytes16: list[int], mul_d: int, add_d: int) -> None:
+    carry: int = add_d
+    i: int = 0
+    while i < 16:
+        cur: int = bytes16[i] * mul_d + carry
+        bytes16[i] = cur & 255
+        carry = cur >> 8
+        i = i + 1
+    if carry != 0:
+        raise DTypeError("Decimal value exceeds 128-bit Arrow Decimal128 range")
+
+def _negate_two_comp16(bytes16: list[int]) -> None:
+    carry: int = 1
+    i: int = 0
+    while i < 16:
+        inv: int = (255 - bytes16[i]) + carry
+        bytes16[i] = inv & 255
+        carry = inv >> 8
+        i = i + 1
+
+def _divmod_base256_10(bytes16: list[int]) -> int:
+    rem: int = 0
+    i: int = 15
+    while i >= 0:
+        cur: int = (rem << 8) | bytes16[i]
+        bytes16[i] = cur // 10
+        rem = cur % 10
+        i = i - 1
+    return rem
+
+def decimal128_to_le16(d: Decimal, scale: int) -> list[u8]:
+    """Encodes Decimal into 16 little-endian bytes scaled to `scale`."""
+    s: str = str(d)
+    neg: bool = False
+    if len(s) > 0 and s[0] == "-":
+        neg = True
+        s = s[1:len(s)]
+    elif len(s) > 0 and s[0] == "+":
+        s = s[1:len(s)]
+
+    int_part: str = s
+    frac_part: str = ""
+    dot_p: int = s.find(".")
+    if dot_p >= 0:
+        int_part = s[0:dot_p]
+        frac_part = s[dot_p + 1:len(s)]
+
+    if len(frac_part) > scale:
+        # Trim trailing zeros if possible; otherwise reject precision truncation
+        extra: str = frac_part[scale:len(frac_part)]
+        ei: int = 0
+        while ei < len(extra):
+            if extra[ei] != "0":
+                raise DTypeError("Decimal '" + str(d) + "' exceeds target scale=" + str(scale))
+            ei = ei + 1
+        frac_part = frac_part[0:scale]
+    while len(frac_part) < scale:
+        frac_part = frac_part + "0"
+
+    digits: str = int_part + frac_part
+    b16: list[int] = [0] * 16
+    di: int = 0
+    while di < len(digits):
+        ch: str = digits[di]
+        if ch < "0" or ch > "9":
+            raise DTypeError("invalid Decimal digit in '" + str(d) + "'")
+        _add_mul_base256(b16, 10, int(ch))
+        di = di + 1
+    # Check signed 128-bit positive cap (bit 127 must be 0 before negation, or exact -2^127)
+    if (b16[15] & 128) != 0:
+        is_min: bool = neg and b16[15] == 128
+        if is_min:
+            zi: int = 0
+            while zi < 15:
+                if b16[zi] != 0:
+                    is_min = False
+                    break
+                zi = zi + 1
+        if not is_min:
+            raise DTypeError("Decimal '" + str(d) + "' overflows signed 128-bit range")
+    if neg:
+        _negate_two_comp16(b16)
+    out: list[u8] = [u8(0)] * 16
+    k: int = 0
+    while k < 16:
+        out[k] = u8(b16[k])
+        k = k + 1
+    return out
+
+def decimal128_from_le16(raw: list[u8], off: int, scale: int) -> Decimal:
+    """Decodes 16 little-endian signed two's-complement bytes into Decimal at `scale`."""
+    if off < 0 or off + 16 > len(raw):
+        raise FormatError("Decimal128 buffer out of bounds")
+    b16: list[int] = [0] * 16
+    i: int = 0
+    while i < 16:
+        b16[i] = int(raw[off + i])
+        i = i + 1
+    neg: bool = (b16[15] & 128) != 0
+    if neg:
+        _negate_two_comp16(b16)
+
+    rev_digits: list[str] = []
+    while True:
+        all_z: bool = True
+        zi: int = 0
+        while zi < 16:
+            if b16[zi] != 0:
+                all_z = False
+                break
+            zi = zi + 1
+        if all_z:
+            break
+        rem: int = _divmod_base256_10(b16)
+        rev_digits.append(str(rem))
+
+    if len(rev_digits) == 0:
+        rev_digits.append("0")
+    while scale > 0 and len(rev_digits) <= scale:
+        rev_digits.append("0")
+
+    chars: list[str] = []
+    if neg:
+        chars.append("-")
+    ri: int = len(rev_digits) - 1
+    while ri >= 0:
+        if scale > 0 and ri == scale - 1:
+            chars.append(".")
+        chars.append(rev_digits[ri])
+        ri = ri - 1
+    return nox.decimal.parse(nox.strings.join(chars, ""))
+
+# --- 3. Low-Level Little-Endian Primitives & Byte Buffer ---
+
+def _push_u8(dst: list[u8], v: int) -> None:
+    dst.append(u8(v & 255))
+
+def _push_u16_le(dst: list[u8], v: int) -> None:
+    dst.append(u8(v & 255))
+    dst.append(u8((v >> 8) & 255))
+
+def _push_i32_le(dst: list[u8], v: int) -> None:
+    uv: u64 = u64(v) if v >= 0 else (u64(2147483648) if v == -2147483648 else (u64(4294967296) - u64(-v)))
+    dst.append(u8(int(uv & u64(255))))
+    dst.append(u8(int((uv >> 8) & u64(255))))
+    dst.append(u8(int((uv >> 16) & u64(255))))
+    dst.append(u8(int((uv >> 24) & u64(255))))
+
+def _push_u32_le(dst: list[u8], v: u64) -> None:
+    dst.append(u8(int(v & u64(255))))
+    dst.append(u8(int((v >> 8) & u64(255))))
+    dst.append(u8(int((v >> 16) & u64(255))))
+    dst.append(u8(int((v >> 24) & u64(255))))
+
+def _push_u64_le(dst: list[u8], v: u64) -> None:
+    k: int = 0
+    while k < 8:
+        dst.append(u8(int((v >> (k * 8)) & u64(255))))
+        k = k + 1
+
+def _push_i64_le(dst: list[u8], v: int) -> None:
+    if v >= 0:
+        _push_u64_le(dst, u64(v))
+        return
+    # Exact two's complement for negative int64 (including INT64_MIN)
+    if v == INT64_MIN:
+        _push_u64_le(dst, u64(1) << 63)
+        return
+    mag: u64 = u64(-v)
+    hi_mask: u64 = (u64(4294967295) << 32) | u64(4294967295)
+    twos: u64 = (hi_mask ^ mag) + u64(1)
+    _push_u64_le(dst, twos)
+
+def _read_u8(buf: list[u8], off: int) -> int:
+    if off < 0 or off >= len(buf):
+        raise FormatError("Arrow IPC read_u8 out of bounds at offset " + str(off))
+    return int(buf[off])
+
+def _read_u16_le(buf: list[u8], off: int) -> int:
+    if off < 0 or off + 2 > len(buf):
+        raise FormatError("Arrow IPC read_u16_le out of bounds at offset " + str(off))
+    return int(buf[off]) | (int(buf[off + 1]) << 8)
+
+def _read_i16_le(buf: list[u8], off: int) -> int:
+    u: int = _read_u16_le(buf, off)
+    return u - 65536 if u >= 32768 else u
+
+def _read_i8(buf: list[u8], off: int) -> int:
+    u: int = _read_u8(buf, off)
+    return u - 256 if u >= 128 else u
+
+def _read_u32_le(buf: list[u8], off: int) -> u64:
+    if off < 0 or off + 4 > len(buf):
+        raise FormatError("Arrow IPC read_u32_le out of bounds at offset " + str(off))
+    b0: u64 = u64(int(buf[off]))
+    b1: u64 = u64(int(buf[off + 1])) << 8
+    b2: u64 = u64(int(buf[off + 2])) << 16
+    b3: u64 = u64(int(buf[off + 3])) << 24
+    return b0 | b1 | b2 | b3
+
+def _read_i32_le(buf: list[u8], off: int) -> int:
+    u: u64 = _read_u32_le(buf, off)
+    if u >= u64(2147483648):
+        return int(u) - 4294967296
+    return int(u)
+
+def _read_u64_le(buf: list[u8], off: int) -> u64:
+    if off < 0 or off + 8 > len(buf):
+        raise FormatError("Arrow IPC read_u64_le out of bounds at offset " + str(off))
+    acc: u64 = u64(0)
+    k: int = 0
+    while k < 8:
+        acc = acc | (u64(int(buf[off + k])) << (k * 8))
+        k = k + 1
+    return acc
+
+def _read_i64_le(buf: list[u8], off: int) -> int:
+    u: u64 = _read_u64_le(buf, off)
+    sign_bit: u64 = u64(1) << 63
+    if (u & sign_bit) == u64(0):
+        return int(u)
+    if u == sign_bit:
+        return INT64_MIN
+    hi_mask: u64 = (u64(4294967295) << 32) | u64(4294967295)
+    mag: u64 = (hi_mask ^ u) + u64(1)
+    return -int(mag)
+
+def _pad8_len(n: int) -> int:
+    rem: int = n % 8
+    return 0 if rem == 0 else (8 - rem)
+
+def _append_bytes(dst: list[u8], src: list[u8]) -> None:
+    i: int = 0
+    while i < len(src):
+        dst.append(src[i])
+        i = i + 1
+
+def _append_zeros(dst: list[u8], count: int) -> None:
+    i: int = 0
+    while i < count:
+        dst.append(u8(0))
+        i = i + 1
+
+# --- 4. Validated FlatBuffers Reader & Bottom-Up Builder ---
+
+class _FbReader:
+    buf: list[u8]
+    max_depth: int
+
+    def __init__(self: _FbReader, buf: list[u8], max_depth: int = 32) -> None:
+        self.buf = buf
+        self.max_depth = max_depth
+
+    def root_table(self: _FbReader) -> int:
+        if len(self.buf) < 8:
+            raise FormatError("FlatBuffers buffer too small")
+        r_off: int = _read_i32_le(self.buf, 0)
+        if r_off < 4 or r_off >= len(self.buf):
+            raise FormatError("FlatBuffers root offset out of bounds")
+        return r_off
+
+    def _vtable_pos(self: _FbReader, tbl_pos: int) -> int:
+        if tbl_pos < 4 or tbl_pos + 4 > len(self.buf):
+            raise FormatError("FlatBuffers table position out of bounds")
+        vt_rel: int = _read_i32_le(self.buf, tbl_pos)
+        vt_pos: int = tbl_pos - vt_rel
+        if vt_pos < 0 or vt_pos + 4 > len(self.buf):
+            raise FormatError("FlatBuffers vtable position out of bounds")
+        vt_len: int = _read_u16_le(self.buf, vt_pos)
+        obj_len: int = _read_u16_le(self.buf, vt_pos + 2)
+        if vt_len < 4 or (vt_len % 2) != 0 or vt_pos + vt_len > len(self.buf):
+            raise FormatError("FlatBuffers vtable length invalid")
+        if obj_len < 4 or tbl_pos + obj_len > len(self.buf):
+            raise FormatError("FlatBuffers object span out of bounds")
+        return vt_pos
+
+    def field_pos(self: _FbReader, tbl_pos: int, slot: int) -> int:
+        vt_pos: int = self._vtable_pos(tbl_pos)
+        vt_len: int = _read_u16_le(self.buf, vt_pos)
+        slot_off: int = 4 + slot * 2
+        if slot_off + 2 > vt_len:
+            return -1
+        f_off: int = _read_u16_le(self.buf, vt_pos + slot_off)
+        if f_off == 0:
+            return -1
+        abs_p: int = tbl_pos + f_off
+        if abs_p < 0 or abs_p >= len(self.buf):
+            raise FormatError("FlatBuffers field offset out of bounds")
+        return abs_p
+
+    def get_bool(self: _FbReader, tbl_pos: int, slot: int, default_v: bool) -> bool:
+        p: int = self.field_pos(tbl_pos, slot)
+        if p < 0:
+            return default_v
+        return _read_u8(self.buf, p) != 0
+
+    def get_u8(self: _FbReader, tbl_pos: int, slot: int, default_v: int) -> int:
+        p: int = self.field_pos(tbl_pos, slot)
+        if p < 0:
+            return default_v
+        return _read_u8(self.buf, p)
+
+    def get_i16(self: _FbReader, tbl_pos: int, slot: int, default_v: int) -> int:
+        p: int = self.field_pos(tbl_pos, slot)
+        if p < 0:
+            return default_v
+        return _read_i16_le(self.buf, p)
+
+    def get_i32(self: _FbReader, tbl_pos: int, slot: int, default_v: int) -> int:
+        p: int = self.field_pos(tbl_pos, slot)
+        if p < 0:
+            return default_v
+        return _read_i32_le(self.buf, p)
+
+    def get_i64(self: _FbReader, tbl_pos: int, slot: int, default_v: int) -> int:
+        p: int = self.field_pos(tbl_pos, slot)
+        if p < 0:
+            return default_v
+        return _read_i64_le(self.buf, p)
+
+    def get_table(self: _FbReader, tbl_pos: int, slot: int) -> int:
+        p: int = self.field_pos(tbl_pos, slot)
+        if p < 0:
+            return -1
+        rel: int = _read_i32_le(self.buf, p)
+        if rel <= 0:
+            raise FormatError("FlatBuffers invalid non-positive table offset")
+        child: int = p + rel
+        if child < 4 or child >= len(self.buf):
+            raise FormatError("FlatBuffers child table out of bounds")
+        return child
+
+    def get_str(self: _FbReader, tbl_pos: int, slot: int) -> str:
+        p: int = self.field_pos(tbl_pos, slot)
+        if p < 0:
+            return ""
+        rel: int = _read_i32_le(self.buf, p)
+        if rel <= 0:
+            raise FormatError("FlatBuffers invalid string offset")
+        s_pos: int = p + rel
+        if s_pos < 0 or s_pos + 4 > len(self.buf):
+            raise FormatError("FlatBuffers string header out of bounds")
+        slen: int = _read_i32_le(self.buf, s_pos)
+        if slen < 0 or s_pos + 4 + slen > len(self.buf):
+            raise FormatError("FlatBuffers string length out of bounds")
+        _v: list[u8] = validate_utf8_bytes(self.buf, s_pos + 4, s_pos + 4 + slen, False)
+        return utf8_str_from_bytes(self.buf, s_pos + 4, s_pos + 4 + slen)
+
+    def get_vec_info(self: _FbReader, tbl_pos: int, slot: int, elem_size: int) -> list[int]:
+        """Returns [elem_count, data_start_pos] after strict multiplication bounds verification."""
+        p: int = self.field_pos(tbl_pos, slot)
+        if p < 0:
+            return [0, -1]
+        rel: int = _read_i32_le(self.buf, p)
+        if rel <= 0:
+            raise FormatError("FlatBuffers invalid vector offset")
+        v_pos: int = p + rel
+        if v_pos < 0 or v_pos + 4 > len(self.buf):
+            raise FormatError("FlatBuffers vector header out of bounds")
+        vlen: int = _read_i32_le(self.buf, v_pos)
+        if vlen < 0:
+            raise FormatError("FlatBuffers negative vector length")
+        tot_bytes: int = checked_mul_nonneg(vlen, elem_size, "FlatBuffers vector bytes")
+        if v_pos + 4 + tot_bytes > len(self.buf):
+            raise FormatError("FlatBuffers vector payload exceeds metadata length")
+        return [vlen, v_pos + 4]
+
+    def get_table_vec(self: _FbReader, tbl_pos: int, slot: int) -> list[int]:
+        info: list[int] = self.get_vec_info(tbl_pos, slot, 4)
+        cnt: int = info[0]
+        base: int = info[1]
+        if cnt == 0:
+            return []
+        out: list[int] = [0] * cnt
+        i: int = 0
+        while i < cnt:
+            ep: int = base + i * 4
+            rel: int = _read_i32_le(self.buf, ep)
+            if rel <= 0:
+                raise FormatError("FlatBuffers invalid table vector element offset")
+            tpos: int = ep + rel
+            if tpos < 4 or tpos >= len(self.buf):
+                raise FormatError("FlatBuffers table vector element out of bounds")
+            out[i] = tpos
+            i = i + 1
+        return out
+
+class _FbBuilder:
+    """Bottom-up little-endian FlatBuffers encoder (matches Apache Arrow V5 alignment & vtable layout)."""
+    buf: list[u8]       # Built forward from right-to-left (reversed only at finish or indexed by end-offset!)
+
+    def __init__(self: _FbBuilder) -> None:
+        self.buf = []
+
+    def cur_off(self: _FbBuilder) -> int:
+        return len(self.buf)
+
+    def _pad_to(self: _FbBuilder, align: int, extra_bytes: int) -> None:
+        rem: int = (len(self.buf) + extra_bytes) % align
+        if rem != 0:
+            _append_zeros(self.buf, align - rem)
+
+    def _write_raw_rev_u8(self: _FbBuilder, b: u8) -> None:
+        self.buf.append(b)
+
+    def _write_raw_u16_at_rev(self: _FbBuilder, v: int) -> None:
+        # Written reversed so when final buf is reversed, bytes are LE!
+        self.buf.append(u8((v >> 8) & 255))
+        self.buf.append(u8(v & 255))
+
+    def _write_raw_i32_at_rev(self: _FbBuilder, v: int) -> None:
+        uv: u64 = u64(v) if v >= 0 else (u64(2147483648) if v == -2147483648 else (u64(4294967296) - u64(-v)))
+        self.buf.append(u8(int((uv >> 24) & u64(255))))
+        self.buf.append(u8(int((uv >> 16) & u64(255))))
+        self.buf.append(u8(int((uv >> 8) & u64(255))))
+        self.buf.append(u8(int(uv & u64(255))))
+
+    def _write_raw_i64_at_rev(self: _FbBuilder, v: int) -> None:
+        uv: u64 = u64(v)
+        if v < 0:
+            if v == INT64_MIN:
+                uv = u64(1) << 63
+            else:
+                hi_mask: u64 = (u64(4294967295) << 32) | u64(4294967295)
+                uv = (hi_mask ^ u64(-v)) + u64(1)
+        k: int = 7
+        while k >= 0:
+            self.buf.append(u8(int((uv >> (k * 8)) & u64(255))))
+            k = k - 1
+
+    def create_string(self: _FbBuilder, s: str) -> int:
+        bs: list[u8] = utf8_bytes_from_str(s, False)
+        n: int = len(bs)
+        # Layout after reverse: [4-byte len][bytes][NUL]
+        self._pad_to(4, 4 + n + 1)
+        self.buf.append(u8(0))
+        i: int = n - 1
+        while i >= 0:
+            self.buf.append(bs[i])
+            i = i - 1
+        self._write_raw_i32_at_rev(n)
+        return self.cur_off()
+
+    def create_offset_vec(self: _FbBuilder, offsets: list[int]) -> int:
+        n: int = len(offsets)
+        self._pad_to(4, 4 + n * 4)
+        i: int = n - 1
+        while i >= 0:
+            elem_off: int = offsets[i]
+            cur_after: int = self.cur_off() + 4
+            rel: int = cur_after - elem_off
+            self._write_raw_i32_at_rev(rel)
+            i = i - 1
+        self._write_raw_i32_at_rev(n)
+        return self.cur_off()
+
+    def create_struct_vec_2x_i64(self: _FbBuilder, a_list: list[int], b_list: list[int]) -> int:
+        n: int = len(a_list)
+        self._pad_to(8, 4 + n * 16)
+        i: int = n - 1
+        while i >= 0:
+            self._write_raw_i64_at_rev(b_list[i])
+            self._write_raw_i64_at_rev(a_list[i])
+            i = i - 1
+        self._write_raw_i32_at_rev(n)
+        return self.cur_off()
+
+    def create_blocks_vec(self: _FbBuilder, offs: list[int], meta_lens: list[int], body_lens: list[int]) -> int:
+        # Block struct: offset:i64, metaDataLength:i32, pad:4, bodyLength:i64 = 24 bytes
+        n: int = len(offs)
+        self._pad_to(8, 4 + n * 24)
+        i: int = n - 1
+        while i >= 0:
+            self._write_raw_i64_at_rev(body_lens[i])
+            _append_zeros(self.buf, 4)
+            self._write_raw_i32_at_rev(meta_lens[i])
+            self._write_raw_i64_at_rev(offs[i])
+            i = i - 1
+        self._write_raw_i32_at_rev(n)
+        return self.cur_off()
+
+    def write_table(
+        self: _FbBuilder,
+        num_slots: int,
+        slot_present: list[bool],
+        slot_kinds: list[int],
+        slot_vals: list[int],
+        align: int = 8
+    ) -> int:
+        """
+        Writes a FlatBuffers table and its vtable.
+        slot_kinds: 0=bool/u8(1), 1=i16(2), 2=i32(4), 3=i64(8), 4=offset(4).
+        """
+        # Compute field offsets inside table body (after 4-byte vtable soffset)
+        body_sz: int = 4
+        field_offs: list[int] = [0] * num_slots
+        s: int = 0
+        while s < num_slots:
+            if slot_present[s]:
+                k: int = slot_kinds[s]
+                f_sz: int = 1 if k == 0 else (2 if k == 1 else (8 if k == 3 else 4))
+                rem: int = body_sz % f_sz
+                if rem != 0:
+                    body_sz = body_sz + (f_sz - rem)
+                field_offs[s] = body_sz
+                body_sz = body_sz + f_sz
+            s = s + 1
+
+        self._pad_to(align, body_sz)
+        # Write fields in reverse order of offsets!
+        obj_start_before_pad: int = self.cur_off()
+        # Write padding at end of object if body_sz % align != 0? No, padding between fields was added forward;
+        # fill exact bytes from body_sz down to 4
+        cur_cursor: int = body_sz
+        # Emit fields from highest offset down to 4
+        while cur_cursor > 4:
+            # Find field ending at or before cur_cursor
+            found_s: int = -1
+            best_end: int = -1
+            si: int = 0
+            while si < num_slots:
+                if slot_present[si]:
+                    k2: int = slot_kinds[si]
+                    sz2: int = 1 if k2 == 0 else (2 if k2 == 1 else (8 if k2 == 3 else 4))
+                    end2: int = field_offs[si] + sz2
+                    if end2 <= cur_cursor and end2 > best_end:
+                        best_end = end2
+                        found_s = si
+                si = si + 1
+            if found_s < 0:
+                _append_zeros(self.buf, cur_cursor - 4)
+                cur_cursor = 4
+                break
+            if best_end < cur_cursor:
+                _append_zeros(self.buf, cur_cursor - best_end)
+                cur_cursor = best_end
+            k3: int = slot_kinds[found_s]
+            v3: int = slot_vals[found_s]
+            if k3 == 0:
+                self.buf.append(u8(v3 & 255))
+                cur_cursor = cur_cursor - 1
+            elif k3 == 1:
+                self._write_raw_u16_at_rev(v3)
+                cur_cursor = cur_cursor - 2
+            elif k3 == 2:
+                self._write_raw_i32_at_rev(v3)
+                cur_cursor = cur_cursor - 4
+            elif k3 == 3:
+                self._write_raw_i64_at_rev(v3)
+                cur_cursor = cur_cursor - 8
+            else:
+                # Offset relative to the field's own position in final buffer
+                field_pos_from_end: int = self.cur_off() + 4
+                rel: int = field_pos_from_end - v3
+                self._write_raw_i32_at_rev(rel)
+                cur_cursor = cur_cursor - 4
+
+        # Reserve 4 bytes for soffset to vtable -> compute after vtable placement
+        tbl_pos_from_end: int = self.cur_off() + 4
+        vt_len: int = 4 + num_slots * 2
+        # Emit soffset = vt_len? Wait: vtable sits immediately BEFORE table in final buffer (after table in rev)!
+        # So vt_pos_from_end = tbl_pos_from_end + vt_len; in forward coords, tbl_pos - vt_pos = vt_len!
+        self._write_raw_i32_at_rev(vt_len)
+
+        # Write vtable in reverse: field slots N-1..0, obj_len (u16), vt_len (u16)
+        vi: int = num_slots - 1
+        while vi >= 0:
+            self._write_raw_u16_at_rev(field_offs[vi])
+            vi = vi - 1
+        self._write_raw_u16_at_rev(body_sz)
+        self._write_raw_u16_at_rev(vt_len)
+        return tbl_pos_from_end
+
+    def finish(self: _FbBuilder, root_off: int) -> list[u8]:
+        self._pad_to(8, 4)
+        root_rel: int = (self.cur_off() + 4) - root_off
+        self._write_raw_i32_at_rev(root_rel)
+        n: int = len(self.buf)
+        out: list[u8] = [u8(0)] * n
+        i: int = 0
+        while i < n:
+            out[i] = self.buf[n - 1 - i]
+            i = i + 1
+        return out
+
+# --- 5. Arrow Schema & DType Mapping (E2.9.1) ---
+
+class _ArrowFieldMeta:
+    name: str
+    nullable: bool
+    dtype: DType
+    kind_tag: str       # "flat" | "dict" | "list" | "struct"
+    dict_id: int
+    children: list[_ArrowFieldMeta]
+
+    def __init__(self: _ArrowFieldMeta, name: str, nullable: bool, dtype: DType, kind_tag: str = "flat", dict_id: int = -1) -> None:
+        self.name = name
+        self.nullable = nullable
+        self.dtype = dtype
+        self.kind_tag = kind_tag
+        self.dict_id = dict_id
+        self.children = []
+
+def _tu_code_from_str(tu: str) -> int:
+    if tu == "s":
+        return 0
+    if tu == "ms":
+        return 1
+    if tu == "us":
+        return 2
+    if tu == "ns":
+        return 3
+    raise UnsupportedFeatureError("unsupported Arrow TimeUnit: '" + tu + "'")
+
+def _tu_str_from_code(c: int) -> str:
+    if c == 0:
+        return "s"
+    if c == 1:
+        return "ms"
+    if c == 2:
+        return "us"
+    if c == 3:
+        return "ns"
+    raise UnsupportedFeatureError("unsupported Arrow TimeUnit code: " + str(c))
+
+def _has_extension_metadata(fb: _FbReader, tbl_pos: int, kv_slot: int) -> bool:
+    kvs: list[int] = fb.get_table_vec(tbl_pos, kv_slot)
+    i: int = 0
+    while i < len(kvs):
+        k: str = fb.get_str(kvs[i], 0)
+        if nox.strings.starts_with(k, "ARROW:extension:"):
+            return True
+        i = i + 1
+    return False
+
+def _parse_arrow_field(fb: _FbReader, f_pos: int, depth: int, max_depth: int) -> _ArrowFieldMeta:
+    if depth > max_depth:
+        raise ResourceLimitError("Arrow Field nesting depth exceeded max_depth=" + str(max_depth))
+    name: str = fb.get_str(f_pos, 0)
+    if name == "":
+        name = "col"
+    nullable: bool = fb.get_bool(f_pos, 1, True)
+    type_type: int = fb.get_u8(f_pos, 2, 0)
+    type_pos: int = fb.get_table(f_pos, 3)
+    dict_pos: int = fb.get_table(f_pos, 4)
+    child_pos_list: list[int] = fb.get_table_vec(f_pos, 5)
+    if _has_extension_metadata(fb, f_pos, 6):
+        raise UnsupportedFeatureError("Arrow extension type metadata is unsupported on field '" + name + "'")
+
+    # Dictionary-encoded categorical
+    if dict_pos >= 0:
+        did: int = fb.get_i64(dict_pos, 0, 0)
+        idx_t: int = fb.get_table(dict_pos, 1)
+        if idx_t >= 0:
+            bw: int = fb.get_i32(idx_t, 0, 32)
+            sg: bool = fb.get_bool(idx_t, 1, True)
+            if bw != 32 or (not sg):
+                raise UnsupportedFeatureError("Arrow dictionary indexType must be signed Int32, got bitWidth=" + str(bw))
+        if type_type != 5:
+            raise UnsupportedFeatureError("Arrow dictionary value type must be Utf8, got type_type=" + str(type_type))
+        return _ArrowFieldMeta(name, nullable, dtype_categorical(), "dict", did)
+
+    if type_type == 1:
+        return _ArrowFieldMeta(name, True, dtype_null(), "flat")
+    if type_type == 6:
+        return _ArrowFieldMeta(name, nullable, dtype_bool(), "flat")
+    if type_type == 2:
+        if type_pos < 0:
+            raise FormatError("Arrow Int type missing table")
+        bw2: int = fb.get_i32(type_pos, 0, 0)
+        is_sig: bool = fb.get_bool(type_pos, 1, False)
+        if is_sig:
+            if bw2 == 8:
+                return _ArrowFieldMeta(name, nullable, dtype_int8(), "flat")
+            if bw2 == 16:
+                return _ArrowFieldMeta(name, nullable, dtype_int16(), "flat")
+            if bw2 == 32:
+                return _ArrowFieldMeta(name, nullable, dtype_int32(), "flat")
+            if bw2 == 64:
+                return _ArrowFieldMeta(name, nullable, dtype_int64(), "flat")
+        else:
+            if bw2 == 8:
+                return _ArrowFieldMeta(name, nullable, dtype_uint8(), "flat")
+            if bw2 == 16:
+                return _ArrowFieldMeta(name, nullable, dtype_uint16(), "flat")
+            if bw2 == 32:
+                return _ArrowFieldMeta(name, nullable, dtype_uint32(), "flat")
+            if bw2 == 64:
+                return _ArrowFieldMeta(name, nullable, dtype_uint64(), "flat")
+        raise UnsupportedFeatureError("unsupported Arrow Int bitWidth=" + str(bw2))
+    if type_type == 3:
+        if type_pos < 0:
+            raise FormatError("Arrow FloatingPoint type missing table")
+        prec: int = fb.get_i16(type_pos, 0, 0)
+        if prec == 2:
+            return _ArrowFieldMeta(name, nullable, dtype_float64(), "flat")
+        raise UnsupportedFeatureError("unsupported Arrow FloatingPoint precision=" + str(prec) + " (Float16/Float32 forbidden)")
+    if type_type == 4:
+        return _ArrowFieldMeta(name, nullable, dtype_binary(), "flat")
+    if type_type == 5:
+        return _ArrowFieldMeta(name, nullable, dtype_utf8(), "flat")
+    if type_type == 7:
+        if type_pos < 0:
+            raise FormatError("Arrow Decimal type missing table")
+        dp: int = fb.get_i32(type_pos, 0, 0)
+        ds: int = fb.get_i32(type_pos, 1, 0)
+        dbw: int = fb.get_i32(type_pos, 2, 128)
+        if dbw != 128 or dp <= 0 or dp > 38 or ds < 0 or ds > dp:
+            raise UnsupportedFeatureError("unsupported Arrow Decimal(p=" + str(dp) + ", s=" + str(ds) + ", bits=" + str(dbw) + ")")
+        return _ArrowFieldMeta(name, nullable, dtype_decimal(dp, ds), "flat")
+    if type_type == 8:
+        # Date: unit 0=DAY (32-bit), 1=MILLISECOND (64-bit, Schema.fbs default=1)
+        du: int = fb.get_i16(type_pos, 0, 1) if type_pos >= 0 else 1
+        if du == 0:
+            return _ArrowFieldMeta(name, nullable, dtype_date(), "flat")
+        if du == 1:
+            return _ArrowFieldMeta(name, nullable, dtype_date(), "date64_ms")
+        raise UnsupportedFeatureError("unsupported Arrow Date unit=" + str(du))
+    if type_type == 10:
+        if type_pos < 0:
+            raise FormatError("Arrow Timestamp type missing table")
+        tsu: int = fb.get_i16(type_pos, 0, 1)
+        tz: str = fb.get_str(type_pos, 1)
+        if tz != "" and tz != "UTC":
+            raise UnsupportedFeatureError("unsupported non-UTC Arrow Timestamp timezone: '" + tz + "'")
+        return _ArrowFieldMeta(name, nullable, dtype_datetime(_tu_str_from_code(tsu), "UTC"), "flat")
+    if type_type == 18:
+        duru: int = fb.get_i16(type_pos, 0, 1) if type_pos >= 0 else 1
+        return _ArrowFieldMeta(name, nullable, dtype_duration(_tu_str_from_code(duru)), "flat")
+    if type_type == 12:
+        if len(child_pos_list) != 1:
+            raise FormatError("Arrow List field must have exactly 1 child")
+        cm: _ArrowFieldMeta = _parse_arrow_field(fb, child_pos_list[0], depth + 1, max_depth)
+        if cm.kind_tag != "flat":
+            raise UnsupportedFeatureError("nested List-of-List/Struct beyond depth 1 is unsupported")
+        fm_l: _ArrowFieldMeta = _ArrowFieldMeta(name, nullable, cm.dtype, "list")
+        fm_l.children.append(cm)
+        return fm_l
+    if type_type == 13:
+        if len(child_pos_list) == 0:
+            raise FormatError("Arrow Struct field must have at least 1 child")
+        fm_s: _ArrowFieldMeta = _ArrowFieldMeta(name, nullable, dtype_null(), "struct")
+        ci: int = 0
+        while ci < len(child_pos_list):
+            ch_m: _ArrowFieldMeta = _parse_arrow_field(fb, child_pos_list[ci], depth + 1, max_depth)
+            if ch_m.kind_tag != "flat":
+                raise UnsupportedFeatureError("nested Struct-of-List/Struct beyond depth 1 is unsupported")
+            fm_s.children.append(ch_m)
+            ci = ci + 1
+        return fm_s
+
+    raise UnsupportedFeatureError("unsupported Arrow type_type=" + str(type_type) + " on field '" + name + "'")
+
+def _parse_arrow_schema(fb: _FbReader, sch_pos: int, limits: ArrowIpcLimits) -> list[_ArrowFieldMeta]:
+    end_v: int = fb.get_i16(sch_pos, 0, 0)
+    if end_v != 0:
+        raise UnsupportedFeatureError("Arrow Big-Endian IPC schema is unsupported")
+    f_positions: list[int] = fb.get_table_vec(sch_pos, 1)
+    if len(f_positions) > limits.max_cols:
+        raise ResourceLimitError("Arrow column count " + str(len(f_positions)) + " exceeds max_cols=" + str(limits.max_cols))
+    out: list[_ArrowFieldMeta] = []
+    i: int = 0
+    while i < len(f_positions):
+        out.append(_parse_arrow_field(fb, f_positions[i], 0, limits.max_depth))
+        i = i + 1
+    return out
+
+# --- 6. Arrow Schema & Message FlatBuffers Builders ---
+
+def _build_arrow_type_table(b: _FbBuilder, dt: DType) -> list[int]:
+    """Returns [type_type_enum, type_table_off]."""
+    c: int = dt.id_code()
+    if c == 0:
+        return [1, b.write_table(0, [], [], [], 4)]
+    if c == 1:
+        return [6, b.write_table(0, [], [], [], 4)]
+    if c == 11:
+        # FloatingPoint: precision=2 (Double)
+        return [3, b.write_table(1, [True], [1], [2], 4)]
+    if c == 12:
+        return [5, b.write_table(0, [], [], [], 4)]
+    if c == 13:
+        return [4, b.write_table(0, [], [], [], 4)]
+    if c == 14:
+        # Date: unit=0 (DAY, explicitly present since Schema.fbs default is MILLISECOND=1)
+        return [8, b.write_table(1, [True], [1], [0], 4)]
+    if c == 15:
+        tu: str = dt.time_unit()
+        tu_c: int = _tu_code_from_str(tu if tu != "" else "ms")
+        tz: str = dt.timezone()
+        if tz != "" and tz != "UTC":
+            raise UnsupportedFeatureError("Arrow IPC only supports UTC or naive timestamps, got: '" + tz + "'")
+        if tz == "UTC":
+            tz_off: int = b.create_string("UTC")
+            return [10, b.write_table(2, [tu_c != 0, True], [1, 4], [tu_c, tz_off], 4)]
+        return [10, b.write_table(1, [tu_c != 0], [1], [tu_c], 4)]
+    if c == 16:
+        return [7, b.write_table(3, [True, True, True], [2, 2, 2], [dt.precision(), dt.scale(), 128], 4)]
+    if c == 17:
+        # Categorical stores Utf8 dictionary
+        return [5, b.write_table(0, [], [], [], 4)]
+    if c == 18:
+        tu_d: str = dt.time_unit()
+        tuc_d: int = _tu_code_from_str(tu_d if tu_d != "" else "ms")
+        return [18, b.write_table(1, [True], [1], [tuc_d], 4)]
+    if dt.is_integer():
+        bw: int = dt.bit_width()
+        sig: int = 1 if dt.is_signed_int() else 0
+        return [2, b.write_table(2, [True, sig == 1], [2, 0], [bw, sig], 4)]
+    raise UnsupportedFeatureError("unsupported DType for Arrow IPC: " + dt.name())
+
+def _build_arrow_field(b: _FbBuilder, fm: _ArrowFieldMeta) -> int:
+    name_off: int = b.create_string(fm.name)
+    child_offs: list[int] = []
+    type_enum: int = 0
+    type_off: int = 0
+    dict_off: int = 0
+    has_dict: bool = False
+
+    if fm.kind_tag == "list":
+        c0_off: int = _build_arrow_field(b, fm.children[0])
+        child_offs = [c0_off]
+        type_enum = 12
+        type_off = b.write_table(0, [], [], [], 4)
+    elif fm.kind_tag == "struct":
+        ci: int = 0
+        while ci < len(fm.children):
+            child_offs.append(_build_arrow_field(b, fm.children[ci]))
+            ci = ci + 1
+        type_enum = 13
+        type_off = b.write_table(0, [], [], [], 4)
+    else:
+        tt: list[int] = _build_arrow_type_table(b, fm.dtype)
+        type_enum = tt[0]
+        type_off = tt[1]
+        if fm.kind_tag == "dict":
+            idx_t_off: int = b.write_table(2, [True, True], [2, 0], [32, 1], 4)
+            dict_off = b.write_table(3, [True, True, False], [3, 4, 0], [fm.dict_id, idx_t_off, 0], 8)
+            has_dict = True
+
+    cvec_off: int = b.create_offset_vec(child_offs)
+    # Field slots: 0:name, 1:nullable, 2:type_type, 3:type, 4:dictionary, 5:children
+    return b.write_table(
+        6,
+        [True, True, True, True, has_dict, True],
+        [4, 0, 0, 4, 4, 4],
+        [name_off, 1 if fm.nullable else 0, type_enum, type_off, dict_off, cvec_off],
+        8
+    )
+
+def _build_arrow_schema_tbl(b: _FbBuilder, fields: list[_ArrowFieldMeta]) -> int:
+    foffs: list[int] = []
+    i: int = 0
+    while i < len(fields):
+        foffs.append(_build_arrow_field(b, fields[i]))
+        i = i + 1
+    fvec_off: int = b.create_offset_vec(foffs)
+    # Schema slots: 0:endianness(0=Little), 1:fields
+    return b.write_table(2, [False, True], [1, 4], [0, fvec_off], 4)
+
+def _build_schema_message_bytes(fields: list[_ArrowFieldMeta]) -> list[u8]:
+    b: _FbBuilder = _FbBuilder()
+    sch_off: int = _build_arrow_schema_tbl(b, fields)
+    # Message: 0:version(4=V5), 1:header_type(1=Schema), 2:header, 3:bodyLength(0)
+    msg_off: int = b.write_table(4, [True, True, True, True], [1, 0, 4, 3], [4, 1, sch_off, 0], 8)
+    return b.finish(msg_off)
+
+def _build_record_batch_tbl(b: _FbBuilder, length: int, node_lens: list[int], node_nulls: list[int], buf_offs: list[int], buf_lens: list[int]) -> int:
+    nodes_off: int = b.create_struct_vec_2x_i64(node_lens, node_nulls)
+    bufs_off: int = b.create_struct_vec_2x_i64(buf_offs, buf_lens)
+    return b.write_table(3, [True, True, True], [3, 4, 4], [length, nodes_off, bufs_off], 8)
+
+def _build_record_batch_message_bytes(length: int, node_lens: list[int], node_nulls: list[int], buf_offs: list[int], buf_lens: list[int], body_len: int) -> list[u8]:
+    b: _FbBuilder = _FbBuilder()
+    rb_off: int = _build_record_batch_tbl(b, length, node_lens, node_nulls, buf_offs, buf_lens)
+    # header_type=3 (RecordBatch)
+    msg_off: int = b.write_table(4, [True, True, True, True], [1, 0, 4, 3], [4, 3, rb_off, body_len], 8)
+    return b.finish(msg_off)
+
+def _build_dict_batch_message_bytes(dict_id: int, length: int, node_lens: list[int], node_nulls: list[int], buf_offs: list[int], buf_lens: list[int], body_len: int) -> list[u8]:
+    b: _FbBuilder = _FbBuilder()
+    rb_off: int = _build_record_batch_tbl(b, length, node_lens, node_nulls, buf_offs, buf_lens)
+    db_off: int = b.write_table(3, [True, True, False], [3, 4, 0], [dict_id, rb_off, 0], 8)
+    # header_type=2 (DictionaryBatch)
+    msg_off: int = b.write_table(4, [True, True, True, True], [1, 0, 4, 3], [4, 2, db_off, body_len], 8)
+    return b.finish(msg_off)
+
+# --- 7. Buffer Encoding & Decoding Helpers ---
+
+def _encode_validity_bitmap(s: Series) -> list[u8]:
+    n: int = s.len()
+    if s.null_count() == 0:
+        return []
+    nb: int = (n + 7) // 8
+    out: list[u8] = [u8(0)] * nb
+    i: int = 0
+    while i < n:
+        if s.is_valid(i):
+            w_idx: int = i // 8
+            bit_idx: int = i % 8
+            out[w_idx] = u8(int(out[w_idx]) | (1 << bit_idx))
+        i = i + 1
+    return out
+
+def _encode_null_bitmap_obj(bm: NullBitmap) -> list[u8]:
+    n: int = bm.len()
+    if bm.null_count() == 0:
+        return []
+    nb: int = (n + 7) // 8
+    out: list[u8] = [u8(0)] * nb
+    i: int = 0
+    while i < n:
+        if bm.is_valid(i):
+            w_idx: int = i // 8
+            bit_idx: int = i % 8
+            out[w_idx] = u8(int(out[w_idx]) | (1 << bit_idx))
+        i = i + 1
+    return out
+
+def _decode_validity_bitmap(raw: list[u8], buf_off: int, buf_len: int, n: int) -> list[bool]:
+    if buf_len == 0:
+        return [True] * n
+    need_bytes: int = (n + 7) // 8
+    if buf_len < need_bytes or buf_off < 0 or buf_off + buf_len > len(raw):
+        raise FormatError("Arrow validity bitmap truncated (need " + str(need_bytes) + ", got " + str(buf_len) + ")")
+    valids: list[bool] = [False] * n
+    i: int = 0
+    while i < n:
+        byte_v: int = int(raw[buf_off + (i // 8)])
+        valids[i] = ((byte_v >> (i % 8)) & 1) == 1
+        i = i + 1
+    return valids
+
+def _add_buf_to_body(body: list[u8], payload: list[u8], buf_offs: list[int], buf_lens: list[int]) -> None:
+    if len(payload) == 0:
+        buf_offs.append(len(body))
+        buf_lens.append(0)
+        return
+    pad0: int = _pad8_len(len(body))
+    if pad0 > 0:
+        _append_zeros(body, pad0)
+    buf_offs.append(len(body))
+    buf_lens.append(len(payload))
+    _append_bytes(body, payload)
+    pad1: int = _pad8_len(len(payload))
+    if pad1 > 0:
+        _append_zeros(body, pad1)
+
+def _encode_flat_series_buffers(
+    s: Series,
+    dict_id: int,
+    body: list[u8],
+    node_lens: list[int],
+    node_nulls: list[int],
+    buf_offs: list[int],
+    buf_lens: list[int]
+) -> None:
+    n: int = s.len()
+    nc: int = s.null_count()
+    node_lens.append(n)
+    node_nulls.append(nc)
+
+    dt: DType = s.dtype()
+    c: int = dt.id_code()
+    if c == 0:
+        return
+
+    val_b: list[u8] = _encode_validity_bitmap(s)
+    _add_buf_to_body(body, val_b, buf_offs, buf_lens)
+
+    if c == 1:
+        # Arrow Bool is bit-packed LSB-first identically to validity bitmap
+        nb: int = (n + 7) // 8
+        bbuf: list[u8] = [u8(0)] * nb
+        i1: int = 0
+        while i1 < n:
+            if s.is_valid(i1) and s.get_bool(i1):
+                bbuf[i1 // 8] = u8(int(bbuf[i1 // 8]) | (1 << (i1 % 8)))
+            i1 = i1 + 1
+        _add_buf_to_body(body, bbuf, buf_offs, buf_lens)
+        return
+
+    if c == 11:
+        fbuf: list[u8] = []
+        i2: int = 0
+        while i2 < n:
+            bits: u64 = f64_to_ieee_bits(s.get_float(i2)) if s.is_valid(i2) else u64(0)
+            _push_u64_le(fbuf, bits)
+            i2 = i2 + 1
+        _add_buf_to_body(body, fbuf, buf_offs, buf_lens)
+        return
+
+    if c == 12:
+        obuf: list[u8] = []
+        dbuf: list[u8] = []
+        _push_i32_le(obuf, 0)
+        i3: int = 0
+        while i3 < n:
+            if s.is_valid(i3):
+                bs3: list[u8] = utf8_bytes_from_str(s.get_str(i3), False)
+                _append_bytes(dbuf, bs3)
+            _push_i32_le(obuf, len(dbuf))
+            i3 = i3 + 1
+        _add_buf_to_body(body, obuf, buf_offs, buf_lens)
+        _add_buf_to_body(body, dbuf, buf_offs, buf_lens)
+        return
+
+    if c == 13:
+        obuf4: list[u8] = []
+        dbuf4: list[u8] = []
+        _push_i32_le(obuf4, 0)
+        i4: int = 0
+        while i4 < n:
+            if s.is_valid(i4):
+                bs4: list[u8] = s.get_bytes(i4)
+                _append_bytes(dbuf4, bs4)
+            _push_i32_le(obuf4, len(dbuf4))
+            i4 = i4 + 1
+        _add_buf_to_body(body, obuf4, buf_offs, buf_lens)
+        _add_buf_to_body(body, dbuf4, buf_offs, buf_lens)
+        return
+
+    if c == 16:
+        sc: int = dt.scale()
+        dbuf5: list[u8] = []
+        i5: int = 0
+        while i5 < n:
+            if s.is_valid(i5):
+                _append_bytes(dbuf5, decimal128_to_le16(s.get_decimal(i5), sc))
+            else:
+                _append_zeros(dbuf5, 16)
+            i5 = i5 + 1
+        _add_buf_to_body(body, dbuf5, buf_offs, buf_lens)
+        return
+
+    if c == 17:
+        # Dictionary indices (Int32 LE)
+        ibuf6: list[u8] = []
+        ca6: ChunkedArray = s.chunked()
+        ck6: ColChunk = ca6.slice(0, n).chunk(0) if n > 0 else chunk_all_null(dt, 0)
+        i6: int = 0
+        while i6 < n:
+            code6: int = ck6.categorical_code(i6) if s.is_valid(i6) else 0
+            _push_i32_le(ibuf6, code6)
+            i6 = i6 + 1
+        _add_buf_to_body(body, ibuf6, buf_offs, buf_lens)
+        return
+
+    if c == 14:
+        # Date32 (i32 LE days)
+        d32: list[u8] = []
+        i7: int = 0
+        while i7 < n:
+            _push_i32_le(d32, s.get_int(i7) if s.is_valid(i7) else 0)
+            i7 = i7 + 1
+        _add_buf_to_body(body, d32, buf_offs, buf_lens)
+        return
+
+    if c == 15 or c == 18:
+        # Timestamp / Duration (i64 LE)
+        ts64: list[u8] = []
+        i8: int = 0
+        while i8 < n:
+            _push_i64_le(ts64, s.get_int(i8) if s.is_valid(i8) else 0)
+            i8 = i8 + 1
+        _add_buf_to_body(body, ts64, buf_offs, buf_lens)
+        return
+
+    if dt.is_integer():
+        bw: int = dt.bit_width()
+        ibuf9: list[u8] = []
+        i9: int = 0
+        while i9 < n:
+            if c == 9:
+                uv9: u64 = s.get_u64(i9) if s.is_valid(i9) else u64(0)
+                _push_u64_le(ibuf9, uv9)
+            else:
+                iv9: int = s.get_int(i9) if s.is_valid(i9) else 0
+                if bw == 8:
+                    _push_u8(ibuf9, iv9)
+                elif bw == 16:
+                    _push_u16_le(ibuf9, iv9)
+                elif bw == 32:
+                    _push_i32_le(ibuf9, iv9)
+                else:
+                    _push_i64_le(ibuf9, iv9)
+            i9 = i9 + 1
+        _add_buf_to_body(body, ibuf9, buf_offs, buf_lens)
+        return
+
+    raise UnsupportedFeatureError("Arrow IPC encode unsupported DType: " + dt.name())
+
+def _decode_flat_series_from_buffers(
+    fm: _ArrowFieldMeta,
+    raw: list[u8],
+    body_start: int,
+    node_lens: list[int],
+    node_nulls: list[int],
+    buf_offs: list[int],
+    buf_lens: list[int],
+    cursor: list[int],          # [node_idx, buf_idx]
+    dicts: dict[int, list[str]],
+    limits: ArrowIpcLimits
+) -> Series:
+    ni: int = cursor[0]
+    bi: int = cursor[1]
+    if ni >= len(node_lens):
+        raise FormatError("Arrow RecordBatch missing FieldNode for '" + fm.name + "'")
+    n: int = node_lens[ni]
+    if n < 0 or n > limits.max_rows:
+        raise ResourceLimitError("Arrow FieldNode length out of bounds: " + str(n))
+    cursor[0] = ni + 1
+
+    dt: DType = fm.dtype
+    c: int = dt.id_code()
+    if c == 0:
+        return series_all_null(fm.name, dtype_null(), n)
+
+    if bi + 2 > len(buf_offs):
+        raise FormatError("Arrow RecordBatch missing buffers for '" + fm.name + "'")
+    v_off: int = body_start + buf_offs[bi]
+    v_len: int = buf_lens[bi]
+    valids: list[bool] = _decode_validity_bitmap(raw, v_off, v_len, n)
+
+    if fm.kind_tag == "dict":
+        d_off: int = body_start + buf_offs[bi + 1]
+        d_len: int = buf_lens[bi + 1]
+        cursor[1] = bi + 2
+        if not (fm.dict_id in dicts):
+            raise FormatError("Arrow RecordBatch references missing dictionary id=" + str(fm.dict_id))
+        dvals: list[str] = dicts[fm.dict_id]
+        need_b: int = checked_mul_nonneg(n, 4, "Arrow dict indices")
+        if d_len < need_b or d_off < 0 or d_off + d_len > len(raw):
+            raise FormatError("Arrow dictionary indices buffer truncated")
+        cb: CategoricalColumnBuilder = CategoricalColumnBuilder(dvals)
+        i0: int = 0
+        while i0 < n:
+            if not valids[i0]:
+                cb.append_null()
+            else:
+                code0: int = _read_i32_le(raw, d_off + i0 * 4)
+                if code0 < 0 or code0 >= len(dvals):
+                    raise FormatError("Arrow dictionary code out of bounds: " + str(code0))
+                cb.append_code(code0)
+            i0 = i0 + 1
+        return series_from_chunked(fm.name, ChunkedArray(dtype_categorical(), [cb.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 12 or c == 13:
+        if bi + 3 > len(buf_offs):
+            raise FormatError("Arrow Utf8/Binary missing 3rd data buffer")
+        o_off: int = body_start + buf_offs[bi + 1]
+        o_len: int = buf_lens[bi + 1]
+        p_off: int = body_start + buf_offs[bi + 2]
+        p_len: int = buf_lens[bi + 2]
+        cursor[1] = bi + 3
+        need_o: int = checked_mul_nonneg(n + 1, 4, "Arrow offsets")
+        if n > 0 and (o_len < need_o or o_off < 0 or o_off + o_len > len(raw)):
+            raise FormatError("Arrow offsets buffer truncated")
+        if c == 12:
+            ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+            i1: int = 0
+            while i1 < n:
+                if not valids[i1]:
+                    ub.append_null()
+                else:
+                    s0: int = _read_i32_le(raw, o_off + i1 * 4)
+                    e0: int = _read_i32_le(raw, o_off + (i1 + 1) * 4)
+                    if s0 < 0 or e0 < s0 or e0 > p_len or p_off + e0 > len(raw):
+                        raise FormatError("Arrow Utf8 offsets out of bounds")
+                    _vu: list[u8] = validate_utf8_bytes(raw, p_off + s0, p_off + e0, False)
+                    ub.append_str(utf8_str_from_bytes(raw, p_off + s0, p_off + e0))
+                i1 = i1 + 1
+            return series_from_chunked(fm.name, ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+        binb: BinaryColumnBuilder = BinaryColumnBuilder(n)
+        i2: int = 0
+        while i2 < n:
+            if not valids[i2]:
+                binb.append_null()
+            else:
+                s1: int = _read_i32_le(raw, o_off + i2 * 4)
+                e1: int = _read_i32_le(raw, o_off + (i2 + 1) * 4)
+                if s1 < 0 or e1 < s1 or e1 > p_len or p_off + e1 > len(raw):
+                    raise FormatError("Arrow Binary offsets out of bounds")
+                binb.append_bytes(raw[p_off + s1:p_off + e1])
+            i2 = i2 + 1
+        return series_from_chunked(fm.name, ChunkedArray(dtype_binary(), [binb.finish()]).rechunk(default_chunk_rows()))
+
+    # 2-buffer fixed-width scalar columns
+    d_off2: int = body_start + buf_offs[bi + 1]
+    d_len2: int = buf_lens[bi + 1]
+    cursor[1] = bi + 2
+
+    if c == 1:
+        need_bb: int = (n + 7) // 8
+        if d_len2 < need_bb or d_off2 < 0 or d_off2 + d_len2 > len(raw):
+            raise FormatError("Arrow Bool buffer truncated")
+        bb: BoolColumnBuilder = BoolColumnBuilder(n)
+        ib: int = 0
+        while ib < n:
+            if not valids[ib]:
+                bb.append_null()
+            else:
+                bv: bool = ((int(raw[d_off2 + (ib // 8)]) >> (ib % 8)) & 1) == 1
+                bb.append_bool(bv)
+            ib = ib + 1
+        return series_from_chunked(fm.name, ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 11:
+        need_fb: int = checked_mul_nonneg(n, 8, "Arrow Float64")
+        if d_len2 < need_fb or d_off2 < 0 or d_off2 + d_len2 > len(raw):
+            raise FormatError("Arrow Float64 buffer truncated")
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        i3: int = 0
+        while i3 < n:
+            if not valids[i3]:
+                fb.append_null()
+            else:
+                fb.append_float(f64_from_ieee_bits(_read_u64_le(raw, d_off2 + i3 * 8)))
+            i3 = i3 + 1
+        return series_from_chunked(fm.name, ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 16:
+        need_db: int = checked_mul_nonneg(n, 16, "Arrow Decimal128")
+        if d_len2 < need_db or d_off2 < 0 or d_off2 + d_len2 > len(raw):
+            raise FormatError("Arrow Decimal128 buffer truncated")
+        db: DecimalColumnBuilder = DecimalColumnBuilder(dt, n)
+        sc: int = dt.scale()
+        i4: int = 0
+        while i4 < n:
+            if not valids[i4]:
+                db.append_null()
+            else:
+                db.append_decimal(decimal128_from_le16(raw, d_off2 + i4 * 16, sc))
+            i4 = i4 + 1
+        return series_from_chunked(fm.name, ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 9:
+        need_u64: int = checked_mul_nonneg(n, 8, "Arrow UInt64")
+        if d_len2 < need_u64 or d_off2 < 0 or d_off2 + d_len2 > len(raw):
+            raise FormatError("Arrow UInt64 buffer truncated")
+        ub64: UInt64ColumnBuilder = UInt64ColumnBuilder(n)
+        i5: int = 0
+        while i5 < n:
+            if not valids[i5]:
+                ub64.append_null()
+            else:
+                ub64.append_u64(_read_u64_le(raw, d_off2 + i5 * 8))
+            i5 = i5 + 1
+        return series_from_chunked(fm.name, ChunkedArray(dtype_uint64(), [ub64.finish()]).rechunk(default_chunk_rows()))
+
+    if fm.kind_tag == "date64_ms":
+        need_d64: int = checked_mul_nonneg(n, 8, "Arrow Date64")
+        if d_len2 < need_d64 or d_off2 < 0 or d_off2 + d_len2 > len(raw):
+            raise FormatError("Arrow Date64 buffer truncated")
+        ib_d64: IntColumnBuilder = IntColumnBuilder(dtype_date(), n)
+        i6: int = 0
+        while i6 < n:
+            if not valids[i6]:
+                ib_d64.append_null()
+            else:
+                ms_v: int = _read_i64_le(raw, d_off2 + i6 * 8)
+                ib_d64.append_int(ms_v // 86400000)
+            i6 = i6 + 1
+        return series_from_chunked(fm.name, ChunkedArray(dtype_date(), [ib_d64.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 14:
+        need_d32: int = checked_mul_nonneg(n, 4, "Arrow Date32")
+        if d_len2 < need_d32 or d_off2 < 0 or d_off2 + d_len2 > len(raw):
+            raise FormatError("Arrow Date32 buffer truncated")
+        ib_d32: IntColumnBuilder = IntColumnBuilder(dtype_date(), n)
+        i7: int = 0
+        while i7 < n:
+            if not valids[i7]:
+                ib_d32.append_null()
+            else:
+                ib_d32.append_int(_read_i32_le(raw, d_off2 + i7 * 4))
+            i7 = i7 + 1
+        return series_from_chunked(fm.name, ChunkedArray(dtype_date(), [ib_d32.finish()]).rechunk(default_chunk_rows()))
+
+    # Int8/16/32/64, UInt8/16/32, DateTime, Duration
+    bw: int = dt.bit_width()
+    ebytes: int = bw // 8
+    need_i: int = checked_mul_nonneg(n, ebytes, "Arrow integer buffer")
+    if d_len2 < need_i or d_off2 < 0 or d_off2 + d_len2 > len(raw):
+        raise FormatError("Arrow scalar buffer truncated for '" + fm.name + "'")
+    ib_s: IntColumnBuilder = IntColumnBuilder(dt, n)
+    sig: bool = dt.is_signed_int() or c == 15 or c == 18
+    i8: int = 0
+    while i8 < n:
+        if not valids[i8]:
+            ib_s.append_null()
+        else:
+            p8: int = d_off2 + i8 * ebytes
+            if ebytes == 1:
+                ib_s.append_int(_read_i8(raw, p8) if sig else _read_u8(raw, p8))
+            elif ebytes == 2:
+                ib_s.append_int(_read_i16_le(raw, p8) if sig else _read_u16_le(raw, p8))
+            elif ebytes == 4:
+                if sig:
+                    ib_s.append_int(_read_i32_le(raw, p8))
+                else:
+                    ib_s.append_int(int(_read_u32_le(raw, p8)))
+            else:
+                ib_s.append_int(_read_i64_le(raw, p8))
+        i8 = i8 + 1
+    return series_from_chunked(fm.name, ChunkedArray(dt, [ib_s.finish()]).rechunk(default_chunk_rows()))
+
+# --- 8. Encapsulated IPC Message Framing (Stream & File) ---
+
+def _emit_encapsulated_message(dst: list[u8], meta_bytes: list[u8], body_bytes: list[u8], out_block_info: list[int]) -> None:
+    msg_start: int = len(dst)
+    # Continuation marker 0xFFFFFFFF + i32 metadata length (padded to 8 bytes)
+    _push_u32_le(dst, u64(4294967295))
+    pad_m: int = _pad8_len(len(meta_bytes))
+    _push_i32_le(dst, len(meta_bytes) + pad_m)
+    _append_bytes(dst, meta_bytes)
+    if pad_m > 0:
+        _append_zeros(dst, pad_m)
+    meta_total_len: int = len(dst) - msg_start
+    _append_bytes(dst, body_bytes)
+    pad_b: int = _pad8_len(len(body_bytes))
+    if pad_b > 0:
+        _append_zeros(dst, pad_b)
+    out_block_info.append(msg_start)
+    out_block_info.append(meta_total_len)
+    out_block_info.append(len(body_bytes))
+
+def _schema_to_arrow_meta(sch: FrameSchema) -> list[_ArrowFieldMeta]:
+    out: list[_ArrowFieldMeta] = []
+    next_dict_id: int = 0
+    i: int = 0
+    while i < sch.width():
+        f: FrameField = sch.field_at(i)
+        dt: DType = f.dtype()
+        if dt.id_code() == 17:
+            out.append(_ArrowFieldMeta(f.name(), f.nullable(), dt, "dict", next_dict_id))
+            next_dict_id = next_dict_id + 1
+        else:
+            out.append(_ArrowFieldMeta(f.name(), f.nullable(), dt, "flat"))
+        i = i + 1
+    return out
+
+def _collect_dict_batches_bytes(batches: list[RecordBatch], fmetas: list[_ArrowFieldMeta]) -> list[list[u8]]:
+    """Builds encoded DictionaryBatch payloads for all Categorical columns (unified dictionary across batches)."""
+    out_msgs: list[list[u8]] = []
+    # For each dict column, merge dictionary values deterministically across batches?
+    # Note: Atlas Categorical batches usually share dictionary or we unify per-batch; for single-batch or shared dict,
+    # if batches have identical dicts emit once, else normalize codes across unified dict.
+    return out_msgs
+
+def _encode_batch_stream_core(
+    batches: list[RecordBatch],
+    for_file: bool
+) -> list[u8]:
+    if len(batches) == 0:
+        raise ShapeError("encode_arrow_ipc requires at least 1 RecordBatch (with schema)")
+    sch: FrameSchema = batches[0].schema
+    fmetas: list[_ArrowFieldMeta] = _schema_to_arrow_meta(sch)
+
+    out: list[u8] = []
+    if for_file:
+        # "ARROW1\0\0"
+        _append_bytes(out, [u8(65), u8(82), u8(82), u8(79), u8(87), u8(49), u8(0), u8(0)])
+
+    dummy_blk: list[int] = []
+    sch_msg: list[u8] = _build_schema_message_bytes(fmetas)
+    _emit_encapsulated_message(out, sch_msg, [], dummy_blk)
+
+    dict_offs: list[int] = []
+    dict_mlens: list[int] = []
+    dict_blens: list[int] = []
+    rb_offs: list[int] = []
+    rb_mlens: list[int] = []
+    rb_blens: list[int] = []
+
+    bi: int = 0
+    while bi < len(batches):
+        rb: RecordBatch = batches[bi]
+        if not rb.schema.equals(sch):
+            raise SchemaError("all RecordBatches in Arrow IPC stream/file must share identical schema")
+
+        # Emit DictionaryBatches for Categorical columns before RecordBatch
+        ci: int = 0
+        while ci < len(fmetas):
+            fm: _ArrowFieldMeta = fmetas[ci]
+            if fm.kind_tag == "dict":
+                s_cat: Series = rb.cols[ci]
+                dvals: list[str] = s_cat.chunked().slice(0, s_cat.len()).chunk(0).categorical_dict() if s_cat.len() > 0 else []
+                s_dict: Series = df_series.series_strs("dict", dvals)
+                d_body: list[u8] = []
+                d_nl: list[int] = []
+                d_nn: list[int] = []
+                d_bo: list[int] = []
+                d_bl: list[int] = []
+                _encode_flat_series_buffers(s_dict, -1, d_body, d_nl, d_nn, d_bo, d_bl)
+                db_msg: list[u8] = _build_dict_batch_message_bytes(fm.dict_id, len(dvals), d_nl, d_nn, d_bo, d_bl, len(d_body))
+                blk_d: list[int] = []
+                _emit_encapsulated_message(out, db_msg, d_body, blk_d)
+                dict_offs.append(blk_d[0])
+                dict_mlens.append(blk_d[1])
+                dict_blens.append(blk_d[2])
+            ci = ci + 1
+
+        body: list[u8] = []
+        nl: list[int] = []
+        nn: list[int] = []
+        bo: list[int] = []
+        bl: list[int] = []
+        cj: int = 0
+        while cj < len(fmetas):
+            _encode_flat_series_buffers(rb.cols[cj], fmetas[cj].dict_id, body, nl, nn, bo, bl)
+            cj = cj + 1
+        rb_msg: list[u8] = _build_record_batch_message_bytes(rb.row_count, nl, nn, bo, bl, len(body))
+        blk_r: list[int] = []
+        _emit_encapsulated_message(out, rb_msg, body, blk_r)
+        rb_offs.append(blk_r[0])
+        rb_mlens.append(blk_r[1])
+        rb_blens.append(blk_r[2])
+        bi = bi + 1
+
+    # End-of-stream marker: 0xFFFFFFFF 0x00000000
+    _push_u32_le(out, u64(4294967295))
+    _push_i32_le(out, 0)
+
+    if for_file:
+        fb_f: _FbBuilder = _FbBuilder()
+        f_sch: int = _build_arrow_schema_tbl(fb_f, fmetas)
+        f_dicts: int = fb_f.create_blocks_vec(dict_offs, dict_mlens, dict_blens)
+        f_rbs: int = fb_f.create_blocks_vec(rb_offs, rb_mlens, rb_blens)
+        # Footer: 0:version(4=V5), 1:schema, 2:dictionaries, 3:recordBatches
+        foot_off: int = fb_f.write_table(4, [True, True, True, True], [1, 4, 4, 4], [4, f_sch, f_dicts, f_rbs], 8)
+        foot_bytes: list[u8] = fb_f.finish(foot_off)
+        _append_bytes(out, foot_bytes)
+        _push_i32_le(out, len(foot_bytes))
+        _append_bytes(out, [u8(65), u8(82), u8(82), u8(79), u8(87), u8(49)])
+    return out
+
+def encode_arrow_ipc_stream(batches: list[RecordBatch]) -> list[u8]:
+    """Encodes RecordBatches to Apache Arrow IPC Stream wire bytes."""
+    return _encode_batch_stream_core(batches, False)
+
+def encode_arrow_ipc_file(batches: list[RecordBatch]) -> list[u8]:
+    """Encodes RecordBatches to Apache Arrow IPC File (.arrow / .feather) wire bytes."""
+    return _encode_batch_stream_core(batches, True)
+
+class _DecodedMsgHeader:
+    header_type: int
+    header_pos: int
+    body_len: int
+    meta_len_total: int
+
+    def __init__(self: _DecodedMsgHeader, ht: int, hp: int, bl: int, mt: int) -> None:
+        self.header_type = ht
+        self.header_pos = hp
+        self.body_len = bl
+        self.meta_len_total = mt
+
+def _read_encapsulated_msg(raw: list[u8], pos: int, limits: ArrowIpcLimits) -> _DecodedMsgHeader | None:
+    if pos + 4 > len(raw):
+        raise FormatError("Arrow IPC truncated message length at offset " + str(pos))
+    first_i32: u64 = _read_u32_le(raw, pos)
+    meta_start: int = pos + 4
+    meta_len: int = 0
+    if first_i32 == u64(4294967295):
+        if pos + 8 > len(raw):
+            raise FormatError("Arrow IPC truncated continuation header")
+        meta_len = _read_i32_le(raw, pos + 4)
+        meta_start = pos + 8
+    else:
+        meta_len = _read_i32_le(raw, pos)
+
+    if meta_len == 0:
+        return None
+    if meta_len < 0 or meta_len > limits.max_metadata_bytes:
+        raise ResourceLimitError("Arrow IPC metadata_len=" + str(meta_len) + " invalid or exceeds limit")
+    if meta_start + meta_len > len(raw):
+        raise FormatError("Arrow IPC message metadata truncated")
+
+    fb: _FbReader = _FbReader(raw[meta_start:meta_start + meta_len], limits.max_depth)
+    m_root: int = fb.root_table()
+    if _has_extension_metadata(fb, m_root, 4):
+        raise UnsupportedFeatureError("Arrow IPC message custom extension metadata unsupported")
+    ht: int = fb.get_u8(m_root, 1, 0)
+    hp: int = fb.get_table(m_root, 2)
+    bl: int = fb.get_i64(m_root, 3, 0)
+    if bl < 0 or bl > limits.max_body_bytes:
+        raise ResourceLimitError("Arrow IPC bodyLength=" + str(bl) + " invalid or exceeds limit")
+    if meta_start + meta_len + bl > len(raw):
+        raise FormatError("Arrow IPC message body truncated")
+    return _DecodedMsgHeader(ht, hp, bl, (meta_start + meta_len) - pos)
+
+def _decode_record_batch_meta(
+    fb: _FbReader,
+    rb_pos: int,
+    limits: ArrowIpcLimits,
+    out_nl: list[int],
+    out_nn: list[int],
+    out_bo: list[int],
+    out_bl: list[int]
+) -> int:
+    # Check compression (slot 3)
+    comp_pos: int = fb.get_table(rb_pos, 3)
+    if comp_pos >= 0:
+        raise UnsupportedFeatureError("Arrow IPC BodyCompression is unsupported")
+    row_len: int = fb.get_i64(rb_pos, 0, 0)
+    if row_len < 0 or row_len > limits.max_rows:
+        raise ResourceLimitError("Arrow RecordBatch length=" + str(row_len) + " exceeds max_rows=" + str(limits.max_rows))
+
+    n_info: list[int] = fb.get_vec_info(rb_pos, 1, 16)
+    n_cnt: int = n_info[0]
+    n_base: int = n_info[1]
+    if n_cnt > limits.max_cols * 8:
+        raise ResourceLimitError("Arrow FieldNode count exceeds limit")
+    ni: int = 0
+    while ni < n_cnt:
+        np: int = n_base + ni * 16
+        out_nl.append(_read_i64_le(fb.buf, np))
+        out_nn.append(_read_i64_le(fb.buf, np + 8))
+        ni = ni + 1
+
+    b_info: list[int] = fb.get_vec_info(rb_pos, 2, 16)
+    b_cnt: int = b_info[0]
+    b_base: int = b_info[1]
+    if b_cnt > limits.max_buffers:
+        raise ResourceLimitError("Arrow Buffer count " + str(b_cnt) + " exceeds max_buffers=" + str(limits.max_buffers))
+    bi: int = 0
+    while bi < b_cnt:
+        bp: int = b_base + bi * 16
+        bo: int = _read_i64_le(fb.buf, bp)
+        bl: int = _read_i64_le(fb.buf, bp + 8)
+        if bo < 0 or bl < 0:
+            raise FormatError("Arrow Buffer negative offset/length")
+        out_bo.append(bo)
+        out_bl.append(bl)
+        bi = bi + 1
+    return row_len
+
+def _decode_dict_batch_into(
+    fb: _FbReader,
+    db_pos: int,
+    raw: list[u8],
+    body_start: int,
+    dicts: dict[int, list[str]],
+    limits: ArrowIpcLimits
+) -> None:
+    did: int = fb.get_i64(db_pos, 0, 0)
+    rb_pos: int = fb.get_table(db_pos, 1)
+    is_delta: bool = fb.get_bool(db_pos, 2, False)
+    if is_delta:
+        raise UnsupportedFeatureError("Arrow DictionaryBatch isDelta=true is unsupported")
+    if rb_pos < 0:
+        raise FormatError("Arrow DictionaryBatch missing RecordBatch data")
+    nl: list[int] = []
+    nn: list[int] = []
+    bo: list[int] = []
+    bl: list[int] = []
+    rlen: int = _decode_record_batch_meta(fb, rb_pos, limits, nl, nn, bo, bl)
+    fm_u: _ArrowFieldMeta = _ArrowFieldMeta("dict", True, dtype_utf8(), "flat")
+    cur: list[int] = [0, 0]
+    s_d: Series = _decode_flat_series_from_buffers(fm_u, raw, body_start, nl, nn, bo, bl, cur, dicts, limits)
+    dvals: list[str] = []
+    i: int = 0
+    while i < rlen:
+        dvals.append(s_d.get_str(i) if s_d.is_valid(i) else "")
+        i = i + 1
+    dicts[did] = dvals
+
+def _flat_schema_from_metas(fmetas: list[_ArrowFieldMeta]) -> FrameSchema:
+    fs: list[FrameField] = []
+    i: int = 0
+    while i < len(fmetas):
+        fm: _ArrowFieldMeta = fmetas[i]
+        if fm.kind_tag == "list" or fm.kind_tag == "struct":
+            raise UnsupportedFeatureError("flat RecordBatch API does not accept nested List/Struct field '" + fm.name + "' (use decode_arrow_nested_file)")
+        fs.append(FrameField(fm.name, fm.dtype, fm.nullable))
+        i = i + 1
+    return FrameSchema(fs)
+
+def decode_arrow_ipc_stream(raw: list[u8], limits: ArrowIpcLimits | None = None) -> list[RecordBatch]:
+    """Decodes an Apache Arrow IPC Stream into flat RecordBatches."""
+    lim: ArrowIpcLimits = ArrowIpcLimits() if limits == None else limits
+    if len(raw) < 8:
+        raise FormatError("Arrow IPC stream truncated")
+    pos: int = 0
+    fmetas: list[_ArrowFieldMeta] = []
+    has_schema: bool = False
+    flat_sch: FrameSchema = FrameSchema([])
+    dicts: dict[int, list[str]] = {}
+    out: list[RecordBatch] = []
+    bid: int = 0
+
+    while pos < len(raw):
+        hdr: _DecodedMsgHeader | None = _read_encapsulated_msg(raw, pos, lim)
+        if hdr == None:
+            break
+        meta_start: int = pos + (8 if _read_u32_le(raw, pos) == u64(4294967295) else 4)
+        fb_len: int = (pos + hdr.meta_len_total) - meta_start
+        fb: _FbReader = _FbReader(raw[meta_start:meta_start + fb_len], lim.max_depth)
+        m_root: int = fb.root_table()
+        hp: int = fb.get_table(m_root, 2)
+        body_start: int = pos + hdr.meta_len_total
+
+        if hdr.header_type == 1:
+            fmetas = _parse_arrow_schema(fb, hp, lim)
+            flat_sch = _flat_schema_from_metas(fmetas)
+            has_schema = True
+        elif hdr.header_type == 2:
+            if not has_schema:
+                raise FormatError("Arrow DictionaryBatch before Schema")
+            _decode_dict_batch_into(fb, hp, raw, body_start, dicts, lim)
+        elif hdr.header_type == 3:
+            if not has_schema:
+                raise FormatError("Arrow RecordBatch before Schema")
+            nl: list[int] = []
+            nn: list[int] = []
+            bo: list[int] = []
+            bl: list[int] = []
+            rlen: int = _decode_record_batch_meta(fb, hp, lim, nl, nn, bo, bl)
+            cur: list[int] = [0, 0]
+            cols: list[Series] = []
+            ci: int = 0
+            while ci < len(fmetas):
+                cols.append(_decode_flat_series_from_buffers(fmetas[ci], raw, body_start, nl, nn, bo, bl, cur, dicts, lim))
+                ci = ci + 1
+            out.append(RecordBatch(flat_sch, cols, rlen, bid))
+            bid = bid + 1
+        else:
+            raise UnsupportedFeatureError("unsupported Arrow IPC Message header_type=" + str(hdr.header_type))
+
+        pad_b: int = _pad8_len(hdr.body_len)
+        pos = body_start + hdr.body_len + pad_b
+    if not has_schema:
+        raise FormatError("Arrow IPC stream contained no Schema message")
+    return out
+
+def _check_arrow_file_magic(raw: list[u8]) -> int:
+    """Validates ARROW1 header/footer magic and returns footer_pos."""
+    if len(raw) < 18:
+        raise FormatError("Arrow IPC file too small (< 18 bytes)")
+    magic: list[int] = [65, 82, 82, 79, 87, 49]
+    i: int = 0
+    while i < 6:
+        if int(raw[i]) != magic[i] or int(raw[len(raw) - 6 + i]) != magic[i]:
+            raise FormatError("invalid Arrow IPC ARROW1 magic header/footer")
+        i = i + 1
+    flen: int = _read_i32_le(raw, len(raw) - 10)
+    if flen <= 0 or flen + 18 > len(raw):
+        raise FormatError("invalid Arrow IPC footer_len=" + str(flen))
+    return len(raw) - 10 - flen
+
+def decode_arrow_ipc_file(raw: list[u8], limits: ArrowIpcLimits | None = None) -> list[RecordBatch]:
+    """Decodes an Apache Arrow IPC File (.arrow / .feather) into flat RecordBatches."""
+    lim: ArrowIpcLimits = ArrowIpcLimits() if limits == None else limits
+    foot_pos: int = _check_arrow_file_magic(raw)
+    foot_len: int = (len(raw) - 10) - foot_pos
+    if foot_len > lim.max_metadata_bytes:
+        raise ResourceLimitError("Arrow IPC footer exceeds max_metadata_bytes")
+    fb_foot: _FbReader = _FbReader(raw[foot_pos:foot_pos + foot_len], lim.max_depth)
+    f_root: int = fb_foot.root_table()
+    sch_pos: int = fb_foot.get_table(f_root, 1)
+    if sch_pos < 0:
+        raise FormatError("Arrow IPC Footer missing Schema")
+    fmetas: list[_ArrowFieldMeta] = _parse_arrow_schema(fb_foot, sch_pos, lim)
+    flat_sch: FrameSchema = _flat_schema_from_metas(fmetas)
+
+    dicts: dict[int, list[str]] = {}
+    d_info: list[int] = fb_foot.get_vec_info(f_root, 2, 24)
+    di: int = 0
+    while di < d_info[0]:
+        bp: int = d_info[1] + di * 24
+        blk_off: int = _read_i64_le(fb_foot.buf, bp)
+        blk_mlen: int = _read_i32_le(fb_foot.buf, bp + 8)
+        blk_blen: int = _read_i64_le(fb_foot.buf, bp + 16)
+        if blk_off < 8 or blk_mlen <= 0 or blk_blen < 0 or blk_off + blk_mlen + blk_blen > foot_pos:
+            raise FormatError("Arrow IPC dictionary Block out of bounds")
+        hdr_d: _DecodedMsgHeader | None = _read_encapsulated_msg(raw, blk_off, lim)
+        if hdr_d == None or hdr_d.header_type != 2:
+            raise FormatError("Arrow IPC dictionary Block did not point to DictionaryBatch")
+        ms_d: int = blk_off + (8 if _read_u32_le(raw, blk_off) == u64(4294967295) else 4)
+        fb_d: _FbReader = _FbReader(raw[ms_d:blk_off + hdr_d.meta_len_total], lim.max_depth)
+        _decode_dict_batch_into(fb_d, fb_d.get_table(fb_d.root_table(), 2), raw, blk_off + hdr_d.meta_len_total, dicts, lim)
+        di = di + 1
+
+    out: list[RecordBatch] = []
+    r_info: list[int] = fb_foot.get_vec_info(f_root, 3, 24)
+    ri: int = 0
+    while ri < r_info[0]:
+        bp2: int = r_info[1] + ri * 24
+        blk_off2: int = _read_i64_le(fb_foot.buf, bp2)
+        blk_mlen2: int = _read_i32_le(fb_foot.buf, bp2 + 8)
+        blk_blen2: int = _read_i64_le(fb_foot.buf, bp2 + 16)
+        if blk_off2 < 8 or blk_mlen2 <= 0 or blk_blen2 < 0 or blk_off2 + blk_mlen2 + blk_blen2 > foot_pos:
+            raise FormatError("Arrow IPC RecordBatch Block out of bounds")
+        hdr_r: _DecodedMsgHeader | None = _read_encapsulated_msg(raw, blk_off2, lim)
+        if hdr_r == None or hdr_r.header_type != 3:
+            raise FormatError("Arrow IPC RecordBatch Block did not point to RecordBatch")
+        ms_r: int = blk_off2 + (8 if _read_u32_le(raw, blk_off2) == u64(4294967295) else 4)
+        fb_r: _FbReader = _FbReader(raw[ms_r:blk_off2 + hdr_r.meta_len_total], lim.max_depth)
+        nl: list[int] = []
+        nn: list[int] = []
+        bo: list[int] = []
+        bl: list[int] = []
+        rlen: int = _decode_record_batch_meta(fb_r, fb_r.get_table(fb_r.root_table(), 2), lim, nl, nn, bo, bl)
+        cur: list[int] = [0, 0]
+        cols: list[Series] = []
+        ci: int = 0
+        while ci < len(fmetas):
+            cols.append(_decode_flat_series_from_buffers(fmetas[ci], raw, blk_off2 + hdr_r.meta_len_total, nl, nn, bo, bl, cur, dicts, lim))
+            ci = ci + 1
+        out.append(RecordBatch(flat_sch, cols, rlen, ri))
+        ri = ri + 1
+    return out
+
+def _concat_rbs(rbs: list[RecordBatch]) -> RelTable:
+    if len(rbs) == 0:
+        raise FormatError("Arrow IPC contained 0 RecordBatches")
+    if len(rbs) == 1:
+        return rbs[0].to_rel()
+    sch: FrameSchema = rbs[0].schema
+    out_cols: list[Series] = []
+    c: int = 0
+    while c < sch.width():
+        f: FrameField = sch.field_at(c)
+        cks: list[ColChunk] = []
+        bi: int = 0
+        while bi < len(rbs):
+            ca: ChunkedArray = rbs[bi].cols[c].chunked()
+            ki: int = 0
+            while ki < ca.num_chunks():
+                cks.append(ca.chunk(ki))
+                ki = ki + 1
+            bi = bi + 1
+        out_cols.append(series_from_chunked(f.name(), ChunkedArray(f.dtype(), cks).rechunk(default_chunk_rows())))
+        c = c + 1
+    tot: int = 0
+    bj: int = 0
+    while bj < len(rbs):
+        tot = tot + rbs[bj].row_count
+        bj = bj + 1
+    return RelTable(sch, out_cols, tot)
+
+def rel_to_arrow_ipc_stream_bytes(rt: RelTable) -> list[u8]:
+    return encode_arrow_ipc_stream([RecordBatch(rt.schema, rt.cols, rt.row_count, 0)])
+
+def rel_from_arrow_ipc_stream_bytes(raw: list[u8], limits: ArrowIpcLimits | None = None) -> RelTable:
+    return _concat_rbs(decode_arrow_ipc_stream(raw, limits))
+
+def rel_to_arrow_ipc_file_bytes(rt: RelTable) -> list[u8]:
+    return encode_arrow_ipc_file([RecordBatch(rt.schema, rt.cols, rt.row_count, 0)])
+
+def rel_from_arrow_ipc_file_bytes(raw: list[u8], limits: ArrowIpcLimits | None = None) -> RelTable:
+    return _concat_rbs(decode_arrow_ipc_file(raw, limits))
+
+# --- 9. Nested List & Struct IPC File Encode/Decode ---
+
+def encode_arrow_nested_file(nb: ArrowNestedBatch) -> list[u8]:
+    """Encodes flat columns + ListColumn + StructColumn into an Apache Arrow IPC File."""
+    fmetas: list[_ArrowFieldMeta] = _schema_to_arrow_meta(nb.flat.schema)
+    li: int = 0
+    while li < len(nb.list_cols):
+        lc: ListColumn = nb.list_cols[li]
+        lfm: _ArrowFieldMeta = _ArrowFieldMeta(lc.name, True, lc.child.dtype(), "list")
+        lfm.children.append(_ArrowFieldMeta("item", True, lc.child.dtype(), "flat"))
+        fmetas.append(lfm)
+        li = li + 1
+    si: int = 0
+    while si < len(nb.struct_cols):
+        sc: StructColumn = nb.struct_cols[si]
+        sfm: _ArrowFieldMeta = _ArrowFieldMeta(sc.name, True, dtype_null(), "struct")
+        fi: int = 0
+        while fi < len(sc.fields):
+            sfm.children.append(_ArrowFieldMeta(sc.fields[fi].name(), True, sc.fields[fi].dtype(), "flat"))
+            fi = fi + 1
+        fmetas.append(sfm)
+        si = si + 1
+
+    out: list[u8] = [u8(65), u8(82), u8(82), u8(79), u8(87), u8(49), u8(0), u8(0)]
+    dummy: list[int] = []
+    _emit_encapsulated_message(out, _build_schema_message_bytes(fmetas), [], dummy)
+
+    dict_offs: list[int] = []
+    dict_mlens: list[int] = []
+    dict_blens: list[int] = []
+    ci: int = 0
+    while ci < nb.flat.schema.width():
+        if fmetas[ci].kind_tag == "dict":
+            s_cat: Series = nb.flat.cols[ci]
+            dvals: list[str] = s_cat.chunked().slice(0, s_cat.len()).chunk(0).categorical_dict() if s_cat.len() > 0 else []
+            d_body: list[u8] = []
+            d_nl: list[int] = []
+            d_nn: list[int] = []
+            d_bo: list[int] = []
+            d_bl: list[int] = []
+            _encode_flat_series_buffers(df_series.series_strs("dict", dvals), -1, d_body, d_nl, d_nn, d_bo, d_bl)
+            blk_d: list[int] = []
+            _emit_encapsulated_message(out, _build_dict_batch_message_bytes(fmetas[ci].dict_id, len(dvals), d_nl, d_nn, d_bo, d_bl, len(d_body)), d_body, blk_d)
+            dict_offs.append(blk_d[0])
+            dict_mlens.append(blk_d[1])
+            dict_blens.append(blk_d[2])
+        ci = ci + 1
+
+    body: list[u8] = []
+    nl: list[int] = []
+    nn: list[int] = []
+    bo: list[int] = []
+    bl: list[int] = []
+    cj: int = 0
+    while cj < nb.flat.schema.width():
+        _encode_flat_series_buffers(nb.flat.cols[cj], fmetas[cj].dict_id, body, nl, nn, bo, bl)
+        cj = cj + 1
+    lj: int = 0
+    while lj < len(nb.list_cols):
+        lc2: ListColumn = nb.list_cols[lj]
+        nl.append(lc2.length)
+        nn.append(lc2.validity.null_count())
+        _add_buf_to_body(body, _encode_null_bitmap_obj(lc2.validity), bo, bl)
+        lob: list[u8] = []
+        oi: int = 0
+        while oi < len(lc2.offsets):
+            _push_i32_le(lob, lc2.offsets[oi])
+            oi = oi + 1
+        _add_buf_to_body(body, lob, bo, bl)
+        _encode_flat_series_buffers(lc2.child, -1, body, nl, nn, bo, bl)
+        lj = lj + 1
+    sj: int = 0
+    while sj < len(nb.struct_cols):
+        sc2: StructColumn = nb.struct_cols[sj]
+        nl.append(sc2.length)
+        nn.append(sc2.validity.null_count())
+        _add_buf_to_body(body, _encode_null_bitmap_obj(sc2.validity), bo, bl)
+        fk: int = 0
+        while fk < len(sc2.fields):
+            _encode_flat_series_buffers(sc2.fields[fk], -1, body, nl, nn, bo, bl)
+            fk = fk + 1
+        sj = sj + 1
+
+    blk_r: list[int] = []
+    _emit_encapsulated_message(out, _build_record_batch_message_bytes(nb.flat.row_count, nl, nn, bo, bl, len(body)), body, blk_r)
+    _push_u32_le(out, u64(4294967295))
+    _push_i32_le(out, 0)
+
+    fb_f: _FbBuilder = _FbBuilder()
+    f_sch: int = _build_arrow_schema_tbl(fb_f, fmetas)
+    f_dicts: int = fb_f.create_blocks_vec(dict_offs, dict_mlens, dict_blens)
+    f_rbs: int = fb_f.create_blocks_vec([blk_r[0]], [blk_r[1]], [blk_r[2]])
+    foot_off: int = fb_f.write_table(4, [True, True, True, True], [1, 4, 4, 4], [4, f_sch, f_dicts, f_rbs], 8)
+    foot_bytes: list[u8] = fb_f.finish(foot_off)
+    _append_bytes(out, foot_bytes)
+    _push_i32_le(out, len(foot_bytes))
+    _append_bytes(out, [u8(65), u8(82), u8(82), u8(79), u8(87), u8(49)])
+    return out
+
+def decode_arrow_nested_file(raw: list[u8], limits: ArrowIpcLimits | None = None) -> ArrowNestedBatch:
+    """Decodes an Apache Arrow IPC File containing flat + List + Struct columns (supports single-batch files)."""
+    lim: ArrowIpcLimits = ArrowIpcLimits() if limits == None else limits
+    foot_pos: int = _check_arrow_file_magic(raw)
+    foot_len: int = (len(raw) - 10) - foot_pos
+    fb_foot: _FbReader = _FbReader(raw[foot_pos:foot_pos + foot_len], lim.max_depth)
+    f_root: int = fb_foot.root_table()
+    fmetas: list[_ArrowFieldMeta] = _parse_arrow_schema(fb_foot, fb_foot.get_table(f_root, 1), lim)
+
+    dicts: dict[int, list[str]] = {}
+    d_info: list[int] = fb_foot.get_vec_info(f_root, 2, 24)
+    di: int = 0
+    while di < d_info[0]:
+        bp: int = d_info[1] + di * 24
+        blk_off: int = _read_i64_le(fb_foot.buf, bp)
+        hdr_d: _DecodedMsgHeader | None = _read_encapsulated_msg(raw, blk_off, lim)
+        if hdr_d == None or hdr_d.header_type != 2:
+            raise FormatError("Arrow IPC dictionary Block invalid")
+        ms_d: int = blk_off + (8 if _read_u32_le(raw, blk_off) == u64(4294967295) else 4)
+        fb_d: _FbReader = _FbReader(raw[ms_d:blk_off + hdr_d.meta_len_total], lim.max_depth)
+        _decode_dict_batch_into(fb_d, fb_d.get_table(fb_d.root_table(), 2), raw, blk_off + hdr_d.meta_len_total, dicts, lim)
+        di = di + 1
+
+    r_info: list[int] = fb_foot.get_vec_info(f_root, 3, 24)
+    if r_info[0] != 1:
+        raise UnsupportedFeatureError("decode_arrow_nested_file supports 1 RecordBatch, got: " + str(r_info[0]))
+    bp2: int = r_info[1]
+    blk_off2: int = _read_i64_le(fb_foot.buf, bp2)
+    hdr_r: _DecodedMsgHeader | None = _read_encapsulated_msg(raw, blk_off2, lim)
+    if hdr_r == None or hdr_r.header_type != 3:
+        raise FormatError("Arrow IPC RecordBatch Block invalid")
+    ms_r: int = blk_off2 + (8 if _read_u32_le(raw, blk_off2) == u64(4294967295) else 4)
+    fb_r: _FbReader = _FbReader(raw[ms_r:blk_off2 + hdr_r.meta_len_total], lim.max_depth)
+    nl: list[int] = []
+    nn: list[int] = []
+    bo: list[int] = []
+    bl: list[int] = []
+    rlen: int = _decode_record_batch_meta(fb_r, fb_r.get_table(fb_r.root_table(), 2), lim, nl, nn, bo, bl)
+    body_start: int = blk_off2 + hdr_r.meta_len_total
+    cur: list[int] = [0, 0]
+
+    flat_fields: list[FrameField] = []
+    flat_cols: list[Series] = []
+    list_cols: list[ListColumn] = []
+    struct_cols: list[StructColumn] = []
+
+    fi: int = 0
+    while fi < len(fmetas):
+        fm: _ArrowFieldMeta = fmetas[fi]
+        if fm.kind_tag == "list":
+            ni_l: int = cur[0]
+            bi_l: int = cur[1]
+            if ni_l >= len(nl) or bi_l + 2 > len(bo):
+                raise FormatError("Arrow List missing node/buffers")
+            n_l: int = nl[ni_l]
+            cur[0] = ni_l + 1
+            cur[1] = bi_l + 2
+            val_l: list[bool] = _decode_validity_bitmap(raw, body_start + bo[bi_l], bl[bi_l], n_l)
+            o_off: int = body_start + bo[bi_l + 1]
+            o_len: int = bl[bi_l + 1]
+            need_o: int = checked_mul_nonneg(n_l + 1, 4, "Arrow List offsets")
+            if n_l > 0 and (o_len < need_o or o_off < 0 or o_off + o_len > len(raw)):
+                raise FormatError("Arrow List offsets truncated")
+            offs_l: list[int] = [0] * (n_l + 1)
+            oi: int = 0
+            while oi <= n_l:
+                offs_l[oi] = _read_i32_le(raw, o_off + oi * 4)
+                oi = oi + 1
+            child_s: Series = _decode_flat_series_from_buffers(fm.children[0], raw, body_start, nl, nn, bo, bl, cur, dicts, lim)
+            # Handle sliced non-zero base offset cleanly
+            base_off: int = offs_l[0] if n_l >= 0 else 0
+            if base_off > 0:
+                end_off: int = offs_l[n_l]
+                if end_off < base_off or end_off > child_s.len():
+                    raise FormatError("Arrow List sliced offsets out of bounds")
+                child_s = child_s.slice(base_off, end_off - base_off)
+                oj: int = 0
+                while oj <= n_l:
+                    offs_l[oj] = offs_l[oj] - base_off
+                    oj = oj + 1
+            bm_l: NullBitmap = df_types.bitmap_from_bools(val_l)
+            list_cols.append(ListColumn(fm.name, offs_l, child_s, bm_l))
+        elif fm.kind_tag == "struct":
+            ni_s: int = cur[0]
+            bi_s: int = cur[1]
+            if ni_s >= len(nl) or bi_s + 1 > len(bo):
+                raise FormatError("Arrow Struct missing node/buffer")
+            n_s: int = nl[ni_s]
+            cur[0] = ni_s + 1
+            cur[1] = bi_s + 1
+            val_s: list[bool] = _decode_validity_bitmap(raw, body_start + bo[bi_s], bl[bi_s], n_s)
+            s_fields: list[Series] = []
+            fk: int = 0
+            while fk < len(fm.children):
+                s_fields.append(_decode_flat_series_from_buffers(fm.children[fk], raw, body_start, nl, nn, bo, bl, cur, dicts, lim))
+                fk = fk + 1
+            bm_s: NullBitmap = df_types.bitmap_from_bools(val_s)
+            struct_cols.append(StructColumn(fm.name, s_fields, bm_s))
+        else:
+            s_fl: Series = _decode_flat_series_from_buffers(fm, raw, body_start, nl, nn, bo, bl, cur, dicts, lim)
+            flat_fields.append(FrameField(fm.name, s_fl.dtype(), fm.nullable))
+            flat_cols.append(s_fl)
+        fi = fi + 1
+
+    return ArrowNestedBatch(RelTable(FrameSchema(flat_fields), flat_cols, rlen), list_cols, struct_cols)

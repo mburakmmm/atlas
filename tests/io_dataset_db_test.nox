@@ -1,0 +1,372 @@
+# tests/io_dataset_db_test.nox — Expansion II E2.8 Columnar Batch CSV/NDJSON,
+# Bounded Decompression, Partitioned Dataset Glob/Pruning, Atomic Multi-Part Sinks & SQLite Transactions.
+
+import nox.test
+import nox.fs
+import nox.tempfile
+import nox.strings
+import nox.bytes
+import nox.gzip
+import nox.sqlite
+import nox.decimal
+from nox.decimal import Decimal, parse as dec_parse
+import values
+from values import float_nan
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8, dtype_bool, dtype_decimal, dtype_date,
+    FrameField, FrameSchema, Series, RelTable, Table, RecordBatch, BatchPullResult,
+    series_ints, series_floats, series_strs, series_bools, series_decimals, series_opt_ints, series_opt_floats,
+    col, lit_int, lit_str, expr_gt, expr_eq,
+    read_csv, read_csv_file,
+    CsvScanOptions, CsvScanStats, CsvReadResult, ColumnarCsvReader,
+    open_csv_batch_reader, read_csv_frame, read_csv_frame_with_stats,
+    NdjsonScanOptions, NdjsonScanStats, NdjsonReadResult,
+    read_ndjson_frame, read_ndjson_frame_with_stats,
+    read_compressed_bounded,
+    CsvSinkOptions, NdjsonSinkOptions, SinkReport,
+    CsvBatchWriter, NdjsonBatchWriter,
+    write_csv_frame, write_ndjson_frame, sink_csv_batches,
+    DatasetPartitionEntry, DatasetScanOptions, DatasetScanStats, DatasetReadResult,
+    discover_dataset_files, read_dataset_frame, read_dataset_frame_with_stats, dataset_pushdown_capabilities,
+    DbParam, db_param_int, db_param_str,
+    quote_db_identifier, db_placeholder, redact_db_url,
+    DbReadOptions, DbWriteOptions, DbWriteReport,
+    read_sqlite_query, write_sqlite_table,
+    CsvImportError, JsonImportError, SchemaError, ResourceLimitError
+)
+import df_db
+from df_db import read_db_query, write_db_table
+
+def test_csv_streaming_parity_edges_and_pushdown(tmp_dir: str) -> None:
+    cr: str = nox.strings.char_from_byte(13)
+    bom: str = nox.bytes.str_from_list([239, 187, 191])
+    # BOM + CRLF + multi-line quoted field + escaped "" + leading-zero ID + >2^53 Int64 + UTF-8 Şişli + blank line + null token
+    csv_body: str = (
+        bom + "id,big_i,note,score,active" + cr + "\n"
+        + "007,9007199254740993,\"Şişli\nline\"\"2\"\"\",12.5,true" + cr + "\n"
+        + "\n"
+        + "042,9007199254740992,NA,,false" + cr + "\n"
+    )
+    p_csv: str = tmp_dir + "/edge_cases.csv"
+    nox.fs.write_string(p_csv, csv_body)
+
+    # Compare against legacy read_csv on canonical content without BOM/blank line quirks
+    legacy_tbl: Table = read_csv(
+        "id,big_i,note,score,active\n"
+        "007,9007199254740993,\"Şişli\nline\"\"2\"\"\",12.5,true\n"
+        "042,9007199254740992,NA,,false\n",
+        True, None, True
+    )
+    # Chunk size = 11 bytes forces multi-byte UTF-8 and quoted newlines to split across multiple OS chunks!
+    c_opts: CsvScanOptions = CsvScanOptions(",", True, None, None, None, 1, 11, 100, True, None, True, True, "error", True)
+    res_full: CsvReadResult = read_csv_frame_with_stats(p_csv, c_opts)
+    rt: RelTable = res_full.table
+    nox.test.assert_eq_int(2, rt.row_count, "CSV streaming row count == 2")
+    nox.test.assert_eq_int(5, rt.schema.width(), "CSV width == 5")
+    nox.test.assert_eq_int(legacy_tbl.cell(0, 1).as_int(), rt.cols[1].get_int(0), "exact Int64 matches legacy")
+    nox.test.assert_eq_str(legacy_tbl.cell(0, 2).as_str(), rt.cols[2].get_str(0), "multi-line quote matches legacy")
+    nox.test.assert_eq_str("007", rt.cols[0].get_str(0), "leading-zero '007' preserved as Utf8")
+    nox.test.assert_eq_str("042", rt.cols[0].get_str(1), "leading-zero '042' preserved as Utf8")
+    nox.test.assert_eq_int(9007199254740993, rt.cols[1].get_int(0), "exact >2^53 Int64 row 0")
+    nox.test.assert_eq_int(9007199254740992, rt.cols[1].get_int(1), "exact 2^53 Int64 row 1")
+    nox.test.assert_eq_str("Şişli\nline\"2\"", rt.cols[2].get_str(0), "multi-line UTF-8 quote unescaped cleanly across 11B chunks")
+    nox.test.assert_true(rt.cols[2].is_null(1), "NA mapped to null")
+    nox.test.assert_true(rt.cols[3].is_null(1), "blank field mapped to null")
+    nox.test.assert_true(rt.cols[4].get_bool(0) and (not rt.cols[4].get_bool(1)), "Bool parsed")
+    nox.test.assert_true(res_full.stats.batches_emitted >= 2, "streaming batch_rows=1 emitted 2 batches")
+
+    # Projection + predicate pushdown (framing still validated on all columns!)
+    p_opts: CsvScanOptions = CsvScanOptions(",", True, None, ["id", "big_i"], expr_gt(col("big_i"), lit_int(9007199254740992)), 2, 17)
+    res_p: CsvReadResult = read_csv_frame_with_stats(p_csv, p_opts)
+    nox.test.assert_eq_int(1, res_p.table.row_count, "predicate pushdown kept 1 row")
+    nox.test.assert_eq_int(2, res_p.stats.columns_projected, "2 columns projected")
+    nox.test.assert_eq_int(5, res_p.stats.columns_total, "5 columns total framed")
+    nox.test.assert_eq_str("007", res_p.table.cols[0].get_str(0), "projected row 0 ID")
+
+    # Strict vs permissive later-row incompatibility
+    p_bad: str = tmp_dir + "/bad_rows.csv"
+    nox.fs.write_string(p_bad, "a,b\n1,10\n2,oops\n3\n4,20\n")
+    got_strict: bool = False
+    try:
+        _fail: RelTable = read_csv_frame(p_bad, CsvScanOptions(",", True, None, None, None, 10, 64, 1, True, None, True, True, "error", True))
+    except CsvImportError:
+        got_strict = True
+    nox.test.assert_true(got_strict, "strict rejects later bad row")
+
+    res_perm: CsvReadResult = read_csv_frame_with_stats(p_bad, CsvScanOptions(",", True, None, None, None, 10, 64, 1, True, None, True, True, "error", False))
+    nox.test.assert_eq_int(3, res_perm.table.row_count, "permissive skips malformed width row and keeps 3 rows")
+    nox.test.assert_eq_int(1, res_perm.stats.bad_rows, "permissive bad_rows == 1")
+    nox.test.assert_eq_int(1, res_perm.stats.type_errors, "permissive type_errors == 1")
+    nox.test.assert_true(res_perm.table.cols[1].is_null(1), "bad cell nulled in permissive mode")
+
+def test_ndjson_and_compressed_limits(tmp_dir: str) -> None:
+    p_nd: str = tmp_dir + "/events.ndjson"
+    nox.fs.write_string(
+        p_nd,
+        "{\"id\":9007199254740993,\"amt\":\"12.3400\",\"tag\":\"alpha\"}\n"
+        "\n"
+        "{\"id\":9007199254740992,\"amt\":\"0.6600\"}\n"
+        "{\"id\":5,\"amt\":null,\"tag\":\"omega\"}\n"
+    )
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("amt", dtype_decimal(18, 4), True),
+        FrameField("tag", dtype_utf8(), True)
+    ])
+    res_nd: NdjsonReadResult = read_ndjson_frame_with_stats(
+        p_nd, NdjsonScanOptions(sch, ["id", "amt", "tag"], None, 2, 19)
+    )
+    nox.test.assert_eq_int(3, res_nd.table.row_count, "NDJSON read 3 rows across 19B chunks")
+    nox.test.assert_eq_int(9007199254740993, res_nd.table.cols[0].get_int(0), "NDJSON exact Int64 > 2^53")
+    nox.test.assert_true(res_nd.table.cols[1].get_decimal(0) == dec_parse("12.3400"), "NDJSON Decimal exact")
+    nox.test.assert_true(res_nd.table.cols[2].is_null(1), "NDJSON missing key -> null")
+    nox.test.assert_true(res_nd.table.cols[1].is_null(2), "NDJSON JSON null -> null")
+
+    # Bounded Gzip decompression & ratio bomb guard
+    p_gz: str = tmp_dir + "/data.csv.gz"
+    csv_gz_src: str = "k,v\n1,100\n2,200\n3,300\n"
+    gz_bytes: list[int] = nox.gzip.compress(csv_gz_src)
+    nox.fs.write_string(p_gz, nox.bytes.str_from_list(gz_bytes))
+    rt_gz: RelTable = read_csv_frame(p_gz, CsvScanOptions(",", True, None, None, None, 2, 16))
+    nox.test.assert_eq_int(3, rt_gz.row_count, "CSV .gz read cleanly")
+    nox.test.assert_eq_int(200, rt_gz.cols[1].get_int(1), "CSV .gz value match")
+
+    # Ratio / decompressed byte bomb test
+    bomb_src: str = nox.strings.repeat("A", 8192)
+    p_bomb: str = tmp_dir + "/bomb.gz"
+    nox.fs.write_string(p_bomb, nox.bytes.str_from_list(nox.gzip.compress(bomb_src)))
+    got_bomb: bool = False
+    try:
+        _bad_dec: str = read_compressed_bounded(p_bomb, "gzip", 2048, 20.0)
+    except ResourceLimitError:
+        got_bomb = True
+    nox.test.assert_true(got_bomb, "decompression byte/ratio bomb rejected with ResourceLimitError")
+
+    # Permissive invalid NDJSON & max_line_bytes cap
+    p_nd_bad: str = tmp_dir + "/bad.ndjson"
+    nox.fs.write_string(p_nd_bad, "{\"x\":1}\n[1,2,3]\n{broken\n{\"x\":2}\n")
+    res_nb: NdjsonReadResult = read_ndjson_frame_with_stats(p_nd_bad, NdjsonScanOptions(None, None, None, 10, 64, 100, True, False, 10))
+    nox.test.assert_eq_int(2, res_nb.table.row_count, "NDJSON permissive skipped invalid lines")
+    nox.test.assert_eq_int(2, res_nb.stats.bad_rows, "NDJSON bad_rows == 2")
+
+def test_partitioned_dataset_glob_pruning_and_security(tmp_dir: str) -> None:
+    ds_root: str = tmp_dir + "/ds"
+    nox.fs.create_dir_all(ds_root + "/year=2024/region=TR")
+    nox.fs.create_dir_all(ds_root + "/year=2025/region=EU")
+    nox.fs.write_string(ds_root + "/year=2024/region=TR/part_b.csv", "id,amt\n2,200\n")
+    nox.fs.write_string(ds_root + "/year=2024/region=TR/part_a.csv", "id,amt\n1,100\n")
+    nox.fs.write_string(ds_root + "/year=2025/region=EU/part_c.csv", "id,amt\n3,300\n")
+
+    # Discovery deterministic sorted order
+    ds_opts_all: DatasetScanOptions = DatasetScanOptions(ds_root, "*.csv", "csv", True, 100, True, {"year": dtype_int64()})
+    files: list[DatasetPartitionEntry] = discover_dataset_files(ds_opts_all)
+    nox.test.assert_eq_int(3, len(files), "discovered 3 csv files")
+    nox.test.assert_eq_str("year=2024/region=TR/part_a.csv", files[0].rel_path, "sorted deterministic order 0")
+    nox.test.assert_eq_str("year=2024/region=TR/part_b.csv", files[1].rel_path, "sorted deterministic order 1")
+
+    # Partition pruning + typed Hive partition column + projection + predicate pushdown
+    ds_opts_pruned: DatasetScanOptions = DatasetScanOptions(
+        ds_root, "*.csv", "csv", True, 100, True,
+        {"year": dtype_int64()}, {"region": "TR"},
+        ["id", "amt", "year", "region"],
+        expr_gt(col("amt"), lit_int(150)),
+        2
+    )
+    res_ds: DatasetReadResult = read_dataset_frame_with_stats(ds_opts_pruned)
+    nox.test.assert_eq_int(3, res_ds.stats.files_matched, "files_matched == 3")
+    nox.test.assert_eq_int(1, res_ds.stats.files_pruned, "pruned EU partition before open")
+    nox.test.assert_eq_int(2, res_ds.stats.files_scanned, "scanned only 2 TR files")
+    nox.test.assert_eq_int(1, res_ds.table.row_count, "predicate amt > 150 kept 1 row")
+    nox.test.assert_eq_int(2024, res_ds.table.cols[2].get_int(0), "typed Hive year Int64 == 2024")
+    nox.test.assert_eq_str("TR", res_ds.table.cols[3].get_str(0), "Hive region == 'TR'")
+
+    # Traversal rejection & max_files cap
+    got_trav: bool = False
+    try:
+        _bad_ds: list[DatasetPartitionEntry] = discover_dataset_files(DatasetScanOptions(ds_root, "../*.csv"))
+    except CsvImportError:
+        got_trav = True
+    nox.test.assert_true(got_trav, "glob '..' traversal rejected")
+
+    got_mf: bool = False
+    try:
+        _too_many: list[DatasetPartitionEntry] = discover_dataset_files(DatasetScanOptions(ds_root, "*.csv", "csv", True, 2))
+    except ResourceLimitError:
+        got_mf = True
+    nox.test.assert_true(got_mf, "max_files limit enforced")
+
+    caps: dict[str, bool] = dataset_pushdown_capabilities("csv")
+    nox.test.assert_true(caps["partition_pruning"] and (not caps["columnar_rowgroup_skip"]), "honest capability matrix")
+
+def test_atomic_multipart_csv_and_ndjson_sinks(tmp_dir: str) -> None:
+    rt_sink: RelTable = RelTable(
+        FrameSchema([
+            FrameField("id", dtype_int64(), False),
+            FrameField("amt", dtype_decimal(18, 2), True),
+            FrameField("note", dtype_utf8(), True),
+            FrameField("score", dtype_float64(), True)
+        ]),
+        [
+            series_ints("id", [9007199254740993, 2, 3]),
+            series_decimals("amt", [dec_parse("10.50"), dec_parse("20.00"), dec_parse("-1.25")], 18, 2),
+            series_strs("note", ["=1+1", "ok", "@SUM"]),
+            series_opt_floats("score", [1.5, float_nan(), 0.0], [True, True, False])
+        ],
+        3
+    )
+
+    # 1. NDJSON sink NaN error policy vs null + Decimal exact string + Int64 > 2^53
+    p_nd_err: str = tmp_dir + "/fail_nan.ndjson"
+    got_nan_err: bool = False
+    try:
+        _r_bad: SinkReport = write_ndjson_frame(rt_sink, p_nd_err, NdjsonSinkOptions("error", True, False, True))
+    except JsonImportError:
+        got_nan_err = True
+    nox.test.assert_true(got_nan_err, "NDJSON nan_policy='error' rejects NaN")
+    nox.test.assert_true((not nox.fs.exists(p_nd_err)) and (not nox.fs.exists(p_nd_err + ".atlas-tmp")), "aborted NDJSON write left zero temp/target files")
+
+    p_nd_multi: str = tmp_dir + "/out.ndjson"
+    rep_nd: SinkReport = write_ndjson_frame(rt_sink, p_nd_multi, NdjsonSinkOptions("null", True, False, False, 2))
+    nox.test.assert_eq_int(2, len(rep_nd.files_written), "NDJSON max_rows_per_file=2 emitted 2 part files")
+    nox.test.assert_eq_int(3, rep_nd.rows_written, "NDJSON rows_written == 3")
+    nox.test.assert_true(not rep_nd.used_full_collect_fallback, "direct streaming sink without full collect fallback")
+    p0_txt: str = nox.fs.read_to_string(rep_nd.files_written[0])
+    nox.test.assert_true(nox.strings.contains(p0_txt, "9007199254740993") and nox.strings.contains(p0_txt, "\"10.50\""), "NDJSON exact >2^53 int & Decimal string")
+
+    # 2. CSV sink spreadsheet-safe + overwrite protection + roundtrip
+    p_csv_safe: str = tmp_dir + "/safe.csv"
+    rep_c: SinkReport = write_csv_frame(rt_sink, p_csv_safe, CsvSinkOptions(",", True, "NULL", True, False, 0))
+    nox.test.assert_eq_int(1, len(rep_c.files_written), "single CSV file written")
+    c_txt: str = nox.fs.read_to_string(p_csv_safe)
+    nox.test.assert_true(nox.strings.contains(c_txt, "'=1+1") and nox.strings.contains(c_txt, "'@SUM"), "spreadsheet formula prefix escaped")
+    nox.test.assert_true(nox.strings.contains(c_txt, "NULL"), "explicit null_value emitted")
+
+    got_ow: bool = False
+    try:
+        _r_ow: SinkReport = write_csv_frame(rt_sink, p_csv_safe, CsvSinkOptions(",", True, "", False, False))
+    except CsvImportError:
+        got_ow = True
+    nox.test.assert_true(got_ow, "overwrite=False protects existing file")
+
+    # 3. Root dir confinement rejects escape
+    got_conf: bool = False
+    try:
+        _r_esc: SinkReport = write_csv_frame(rt_sink, "../escape.csv", CsvSinkOptions(",", True, "", False, True, 0, tmp_dir))
+    except CsvImportError:
+        got_conf = True
+    nox.test.assert_true(got_conf, "sink root_dir rejects traversal")
+
+def test_sqlite_roundtrip_transactions_and_redaction(tmp_dir: str) -> None:
+    # Dialect quoting, placeholder & password redaction
+    nox.test.assert_eq_str("\"my\"\"tbl\"", quote_db_identifier("my\"tbl", "sqlite"), "sqlite quote")
+    nox.test.assert_eq_str("`my``tbl`", quote_db_identifier("my`tbl", "mysql"), "mysql quote")
+    nox.test.assert_eq_str("$2", db_placeholder(1, "postgres"), "postgres 1-based placeholder")
+    nox.test.assert_eq_str("postgres://alice:***@db.local:5432/prod", redact_db_url("postgres://alice:s3cr3t@db.local:5432/prod"), "URI credential redacted")
+    nox.test.assert_eq_str("host=localhost password=*** user=u", redact_db_url("host=localhost password=topsecret user=u"), "KV password redacted")
+
+    db_path: str = tmp_dir + "/atlas_e28.db"
+    conn: nox.sqlite.Connection = nox.sqlite.open(db_path)
+    try:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER, amt TEXT)")
+
+        # Refuse silent DDL when create_table_if_missing=False on missing table
+        rt_w: RelTable = RelTable(
+            FrameSchema([
+                FrameField("id", dtype_int64(), False),
+                FrameField("name", dtype_utf8(), False),
+                FrameField("qty", dtype_int64(), True),
+                FrameField("amt", dtype_decimal(18, 2), False)
+            ]),
+            [
+                series_ints("id", [1, 2, 3]),
+                series_strs("name", ["alpha", "O'Reilly; --", "gamma"]),
+                series_opt_ints("qty", [10, 0, 30], [True, False, True]),
+                series_decimals("amt", [dec_parse("1.50"), dec_parse("2.25"), dec_parse("3.75")], 18, 2)
+            ],
+            3
+        )
+        got_no_ddl: bool = False
+        try:
+            _bad_w: DbWriteReport = write_db_table(conn, "missing_tbl", rt_w, DbWriteOptions("sqlite", 2, 1000, True, False))
+        except Exception:
+            got_no_ddl = True
+        nox.test.assert_true(got_no_ddl, "create_table_if_missing=False refuses silent DDL")
+
+        # Transactional batch write + COMMIT
+        wrep: DbWriteReport = write_db_table(conn, "items", rt_w, DbWriteOptions("sqlite", 2, 1000, True, False))
+        nox.test.assert_eq_int(3, wrep.rows_written, "SQLite committed 3 rows")
+        nox.test.assert_eq_int(2, wrep.batches_committed, "SQLite 2 batches")
+
+        # Parameterized SELECT query back into RelTable (with explicit Decimal + injection-safe param)
+        q_sch: FrameSchema = FrameSchema([
+            FrameField("id", dtype_int64(), False),
+            FrameField("name", dtype_utf8(), False),
+            FrameField("qty", dtype_int64(), True),
+            FrameField("amt", dtype_decimal(18, 2), False)
+        ])
+        got_q: RelTable = read_db_query(
+            conn,
+            "SELECT id, name, qty, amt FROM items WHERE id >= ? AND name = ?",
+            [db_param_int(1), db_param_str("O'Reilly; --")],
+            q_sch
+        )
+        nox.test.assert_eq_int(1, got_q.row_count, "parameterized query matched quoted/SQL-like value safely")
+        nox.test.assert_eq_int(2, got_q.cols[0].get_int(0), "id == 2")
+        nox.test.assert_true(got_q.cols[2].is_null(0), "NULL qty preserved")
+        nox.test.assert_true(got_q.cols[3].get_decimal(0) == dec_parse("2.25"), "Decimal preserved via DB roundtrip")
+
+        # Mid-batch failure (PK duplicate id=1 on row 2 after inserting id=100 in batch 1) -> ROLLBACK leaves 0 partial rows!
+        rt_dup: RelTable = RelTable(
+            rt_w.schema,
+            [
+                series_ints("id", [100, 101, 1]),
+                series_strs("name", ["ok1", "ok2", "dup_pk"]),
+                series_ints("qty", [1, 2, 3]),
+                series_decimals("amt", [dec_parse("1.00"), dec_parse("2.00"), dec_parse("3.00")], 18, 2)
+            ],
+            3
+        )
+        got_rb: bool = False
+        try:
+            _fail_rb: DbWriteReport = write_db_table(conn, "items", rt_dup, DbWriteOptions("sqlite", 2, 1000, True, False))
+        except Exception:
+            got_rb = True
+        nox.test.assert_true(got_rb, "duplicate PK triggered exception + rollback")
+
+        chk_cnt: RelTable = read_db_query(conn, "SELECT COUNT(*) AS cnt FROM items")
+        nox.test.assert_eq_int(3, chk_cnt.cols[0].get_int(0), "transaction rollback left 0 partial rows (still 3 rows)")
+    finally:
+        conn.close()
+
+    # Regression: >130KB multi-64KB buffer compaction boundaries across CSV and NDJSON streaming
+    big_csv_lines: list[str] = ["id,txt\n"]
+    big_nd_lines: list[str] = []
+    bi: int = 0
+    while bi < 4000:
+        payload: str = "rec_" + str(bi) + "_abcdefghijklmnopqrstuvwxyz"
+        big_csv_lines.append(str(bi) + "," + payload + "\n")
+        big_nd_lines.append("{\"id\":" + str(bi) + ",\"txt\":\"" + payload + "\"}\n")
+        bi = bi + 1
+    p_big_csv: str = tmp_dir + "/compaction_140kb.csv"
+    p_big_nd: str = tmp_dir + "/compaction_160kb.ndjson"
+    nox.fs.write_string(p_big_csv, nox.strings.join(big_csv_lines, ""))
+    nox.fs.write_string(p_big_nd, nox.strings.join(big_nd_lines, ""))
+    rt_bc: RelTable = read_csv_frame(p_big_csv, CsvScanOptions(",", True, None, None, None, 1024, 65536))
+    rt_bn: RelTable = read_ndjson_frame(p_big_nd, NdjsonScanOptions(None, None, None, 1024, 65536))
+    nox.test.assert_eq_int(4000, rt_bc.row_count, "CSV >130KB compaction regression rows == 4000")
+    nox.test.assert_eq_int(3999, rt_bc.cols[0].get_int(3999), "CSV >130KB last row exact")
+    nox.test.assert_eq_int(4000, rt_bn.row_count, "NDJSON >160KB compaction regression rows == 4000")
+    nox.test.assert_eq_int(3999, rt_bn.cols[0].get_int(3999), "NDJSON >160KB last row exact")
+
+tmp_root: str = nox.tempfile.mkdtemp("atlas_e28_test_")
+try:
+    test_csv_streaming_parity_edges_and_pushdown(tmp_root)
+    test_ndjson_and_compressed_limits(tmp_root)
+    test_partitioned_dataset_glob_pruning_and_security(tmp_root)
+    test_atomic_multipart_csv_and_ndjson_sinks(tmp_root)
+    test_sqlite_roundtrip_transactions_and_redaction(tmp_root)
+finally:
+    if nox.fs.exists(tmp_root):
+        nox.fs.remove_dir_all(tmp_root)
+print("io_dataset_db_test passed")

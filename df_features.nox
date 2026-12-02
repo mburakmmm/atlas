@@ -1,0 +1,462 @@
+# df_features.nox — Expansion II E2.12 Feature Engineering, Binning, Group Apply & Deterministic Split.
+# 100% --profile freestanding & wasm32-wasi portable (zero ML runtime deps, zero eval).
+
+__all__: list[str] = [
+    "SplitResult",
+    "one_hot_encode_rel", "series_cut", "series_qcut",
+    "rel_lag_features", "series_clean_strings",
+    "train_test_split_rel", "group_apply_rel"
+]
+
+import nox.strings
+import errors
+from errors import SchemaError, ShapeError, ColumnNotFoundError, DTypeError, ResourceLimitError, AggregationError
+import df_types
+from df_types import FrameField, FrameSchema, dtype_int64, dtype_utf8, dtype_float64
+import df_series
+from df_series import Series, series_ints, series_opt_strs, series_opt_floats
+import df_groupby
+from df_groupby import RelTable
+import df_kernels
+from df_kernels import stable_sort_indices_multi
+import df_relational
+from df_relational import rel_concat
+import df_stats
+from df_stats import series_quantile_exact
+
+def _feat_str_at(s: Series, i: int) -> str:
+    c: int = s.dtype().id_code()
+    if c == 12 or c == 17:
+        return s.get_str(i)
+    if c == 1:
+        return "true" if s.get_bool(i) else "false"
+    if c == 11:
+        return str(s.get_float(i))
+    if c == 9:
+        return str(s.get_u64(i))
+    if c == 16:
+        return str(s.get_decimal(i))
+    return str(s.get_int(i))
+
+def _feat_float_at(s: Series, i: int) -> float:
+    c: int = s.dtype().id_code()
+    if c == 11:
+        return s.get_float(i)
+    if c == 9:
+        return float(s.get_u64(i))
+    return float(s.get_int(i))
+
+class SplitResult:
+    train: RelTable
+    test: RelTable
+
+    def __init__(self: SplitResult, train: RelTable, test: RelTable) -> None:
+        self.train = train
+        self.test = test
+
+def _next_prng(x: int) -> int:
+    """Overflow-free Park-Miller Lehmer PRNG (max product 1.03e14 << INT64_MAX)."""
+    s: int = x % 2147483647
+    if s <= 0:
+        s = s + 2147483646
+    return (s * 48271) % 2147483647
+
+def one_hot_encode_rel(
+    rt: RelTable,
+    col_name: str,
+    categories: list[str] | None = None,
+    handle_unknown: str = "ignore",
+    prefix: str = ""
+) -> RelTable:
+    if handle_unknown != "ignore" and handle_unknown != "error":
+        raise ShapeError("handle_unknown must be 'ignore' or 'error'")
+    cidx: int = rt.schema.index_of(col_name)
+    if cidx < 0:
+        raise ColumnNotFoundError("one_hot_encode column not found: '" + col_name + "'")
+    s: Series = rt.cols[cidx]
+    if s.dtype().id_code() != 12:
+        raise DTypeError("one_hot_encode requires Utf8 column, got: " + s.dtype().name())
+
+    cats: list[str] = []
+    if categories != None:
+        cats = categories[:]
+    else:
+        seen: dict[str, bool] = {}
+        i: int = 0
+        while i < rt.row_count:
+            if s.is_valid(i):
+                v: str = s.get_str(i)
+                if not (v in seen):
+                    seen[v] = True
+                    cats.append(v)
+            i = i + 1
+        cats = sorted(cats)
+
+    cat_to_idx: dict[str, int] = {}
+    ci: int = 0
+    while ci < len(cats):
+        cat_to_idx[cats[ci]] = ci
+        ci = ci + 1
+
+    nrows: int = rt.row_count
+    ncats: int = len(cats)
+    mats: list[list[int]] = []
+    k: int = 0
+    while k < ncats:
+        mats.append([0] * nrows)
+        k = k + 1
+
+    r: int = 0
+    while r < nrows:
+        if s.is_valid(r):
+            sv: str = s.get_str(r)
+            if sv in cat_to_idx:
+                mats[cat_to_idx[sv]][r] = 1
+            elif handle_unknown == "error":
+                raise DTypeError("unseen category in one_hot_encode('" + col_name + "'): '" + sv + "'")
+        r = r + 1
+
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    fi: int = 0
+    while fi < len(rt.cols):
+        if fi != cidx:
+            out_fields.append(rt.schema.field_at(fi))
+            out_cols.append(rt.cols[fi])
+        fi = fi + 1
+    pfx: str = (col_name + "_") if prefix == "" else prefix
+    ci2: int = 0
+    while ci2 < ncats:
+        cnm: str = pfx + cats[ci2]
+        out_fields.append(FrameField(cnm, dtype_int64(), False))
+        out_cols.append(series_ints(cnm, mats[ci2]))
+        ci2 = ci2 + 1
+    return RelTable(FrameSchema(out_fields), out_cols, nrows)
+
+def series_cut(
+    s: Series,
+    edges: list[float],
+    labels: list[str] | None = None,
+    right: bool = True,
+    duplicates: str = "error"
+) -> Series:
+    if not s.dtype().is_numeric():
+        raise DTypeError("series_cut requires numeric Series, got: " + s.dtype().name())
+    if len(edges) < 2:
+        raise ShapeError("series_cut requires at least 2 bin edges")
+    if duplicates != "error" and duplicates != "drop":
+        raise ShapeError("duplicates must be 'error' or 'drop'")
+
+    clean_edges: list[float] = [edges[0]]
+    i: int = 1
+    while i < len(edges):
+        if edges[i] < edges[i - 1]:
+            raise ShapeError("series_cut edges must be monotonically non-decreasing")
+        if edges[i] == edges[i - 1]:
+            if duplicates == "error":
+                raise ShapeError("duplicate bin edge " + str(edges[i]) + " with duplicates='error'")
+        else:
+            clean_edges.append(edges[i])
+        i = i + 1
+    if len(clean_edges) < 2:
+        raise ShapeError("fewer than 2 distinct bin edges remain after dropping duplicates")
+
+    nbins: int = len(clean_edges) - 1
+    bin_lbls: list[str] = []
+    if labels != None:
+        if len(labels) != nbins:
+            raise ShapeError("labels length " + str(len(labels)) + " != bin count " + str(nbins))
+        bin_lbls = labels[:]
+    else:
+        bi: int = 0
+        while bi < nbins:
+            lo_br: str = "(" if right else "["
+            hi_br: str = "]" if right else ")"
+            bin_lbls.append(lo_br + str(clean_edges[bi]) + ", " + str(clean_edges[bi + 1]) + hi_br)
+            bi = bi + 1
+
+    n: int = s.len()
+    out_s: list[str] = [""] * n
+    out_v: list[bool] = [False] * n
+    r: int = 0
+    while r < n:
+        if s.is_valid(r):
+            fv: float = _feat_float_at(s, r)
+            found: int = -1
+            b: int = 0
+            while b < nbins:
+                lo_e: float = clean_edges[b]
+                hi_e: float = clean_edges[b + 1]
+                if right:
+                    if (b == 0 and fv >= lo_e and fv <= hi_e) or (fv > lo_e and fv <= hi_e):
+                        found = b
+                        break
+                else:
+                    if (b == nbins - 1 and fv >= lo_e and fv <= hi_e) or (fv >= lo_e and fv < hi_e):
+                        found = b
+                        break
+                b = b + 1
+            if found >= 0:
+                out_s[r] = bin_lbls[found]
+                out_v[r] = True
+        r = r + 1
+    return series_opt_strs(s.name() + "_bin", out_s, out_v)
+
+def series_qcut(
+    s: Series,
+    q: int,
+    labels: list[str] | None = None,
+    duplicates: str = "error"
+) -> Series:
+    if q <= 0:
+        raise ShapeError("qcut q must be positive")
+    edges: list[float] = []
+    k: int = 0
+    while k <= q:
+        qv: float | None = series_quantile_exact(s, float(k) / float(q), "linear")
+        if qv == None:
+            raise AggregationError("series_qcut cannot bin an all-null Series")
+        edges.append(qv)
+        k = k + 1
+    return series_cut(s, edges, labels, True, duplicates)
+
+def rel_lag_features(rt: RelTable, col_name: str, lags: list[int], group_col: str = "") -> RelTable:
+    cidx: int = rt.schema.index_of(col_name)
+    if cidx < 0:
+        raise ColumnNotFoundError("lag column not found: '" + col_name + "'")
+    s: Series = rt.cols[cidx]
+    if not s.dtype().is_numeric():
+        raise DTypeError("rel_lag_features currently supports numeric columns, got: " + s.dtype().name())
+    gidx: int = -1
+    if group_col != "":
+        gidx = rt.schema.index_of(group_col)
+        if gidx < 0:
+            raise ColumnNotFoundError("group_col not found: '" + group_col + "'")
+
+    n: int = rt.row_count
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    fi: int = 0
+    while fi < len(rt.cols):
+        out_fields.append(rt.schema.field_at(fi))
+        out_cols.append(rt.cols[fi])
+        fi = fi + 1
+
+    li: int = 0
+    while li < len(lags):
+        k: int = lags[li]
+        vals: list[float] = [0.0] * n
+        vflags: list[bool] = [False] * n
+        r: int = 0
+        while r < n:
+            src: int = r - k
+            if src >= 0 and src < n and s.is_valid(src):
+                same_grp: bool = True
+                if gidx >= 0:
+                    gs: Series = rt.cols[gidx]
+                    if gs.is_null(r) or gs.is_null(src) or _feat_str_at(gs, r) != _feat_str_at(gs, src):
+                        same_grp = False
+                if same_grp:
+                    vals[r] = _feat_float_at(s, src)
+                    vflags[r] = True
+            r = r + 1
+        lnm: str = col_name + "_lag_" + str(k)
+        out_fields.append(FrameField(lnm, dtype_float64(), True))
+        out_cols.append(series_opt_floats(lnm, vals, vflags))
+        li = li + 1
+    return RelTable(FrameSchema(out_fields), out_cols, n)
+
+def series_clean_strings(s: Series, lower: bool = True, trim: bool = True, collapse_ws: bool = True) -> Series:
+    if s.dtype().id_code() != 12:
+        raise DTypeError("series_clean_strings requires Utf8 Series")
+    n: int = s.len()
+    out_s: list[str] = [""] * n
+    out_v: list[bool] = [False] * n
+    i: int = 0
+    while i < n:
+        if s.is_valid(i):
+            cur: str = s.get_str(i)
+            if trim:
+                cur = nox.strings.trim(cur)
+            if lower:
+                cur = nox.strings.lower(cur)
+            if collapse_ws:
+                parts: list[str] = []
+                in_ws: bool = False
+                ci: int = 0
+                while ci < len(cur):
+                    ch: str = cur[ci]
+                    if ch == " " or ch == "\t" or ch == "\n" or ch == "\r":
+                        if not in_ws:
+                            parts.append(" ")
+                            in_ws = True
+                    else:
+                        parts.append(ch)
+                        in_ws = False
+                    ci = ci + 1
+                cur = nox.strings.join(parts, "")
+            out_s[i] = cur
+            out_v[i] = True
+        i = i + 1
+    return series_opt_strs(s.name(), out_s, out_v)
+
+def _take_rt(rt: RelTable, idxs: list[int]) -> RelTable:
+    cols: list[Series] = []
+    i: int = 0
+    while i < len(rt.cols):
+        cols.append(rt.cols[i].take(idxs))
+        i = i + 1
+    return RelTable(rt.schema, cols, len(idxs))
+
+def train_test_split_rel(
+    rt: RelTable,
+    test_ratio: float = 0.2,
+    seed: int = 42,
+    group_col: str = "",
+    time_col: str = ""
+) -> SplitResult:
+    if test_ratio <= 0.0 or test_ratio >= 1.0:
+        raise ShapeError("test_ratio must be in (0.0, 1.0)")
+    n: int = rt.row_count
+    if n == 0:
+        return SplitResult(rt, rt)
+
+    if time_col != "":
+        tidx: int = rt.schema.index_of(time_col)
+        if tidx < 0:
+            raise ColumnNotFoundError("time_col not found: '" + time_col + "'")
+        s_idxs: list[int] = stable_sort_indices_multi([rt.cols[tidx]], [True], False)
+        sorted_rt: RelTable = _take_rt(rt, s_idxs)
+        n_test: int = int(float(n) * test_ratio)
+        if n_test < 1 and n > 1:
+            n_test = 1
+        n_train: int = n - n_test
+        tr_cols: list[Series] = []
+        te_cols: list[Series] = []
+        ci: int = 0
+        while ci < len(sorted_rt.cols):
+            tr_cols.append(sorted_rt.cols[ci].slice(0, n_train))
+            te_cols.append(sorted_rt.cols[ci].slice(n_train, n_test))
+            ci = ci + 1
+        return SplitResult(RelTable(sorted_rt.schema, tr_cols, n_train), RelTable(sorted_rt.schema, te_cols, n_test))
+
+    st: int = (seed % 2147483646) + 1
+    if st <= 0:
+        st = st + 2147483646
+    if group_col != "":
+        gidx: int = rt.schema.index_of(group_col)
+        if gidx < 0:
+            raise ColumnNotFoundError("group_col not found: '" + group_col + "'")
+        gs: Series = rt.cols[gidx]
+        g_order: list[str] = []
+        g_rows: dict[str, list[int]] = {}
+        r: int = 0
+        while r < n:
+            gk: str = "__NULL__" if gs.is_null(r) else ("V:" + _feat_str_at(gs, r))
+            if gk in g_rows:
+                arr: list[int] = g_rows[gk]
+                arr.append(r)
+            else:
+                g_order.append(gk)
+                g_rows[gk] = [r]
+            r = r + 1
+        ng: int = len(g_order)
+        gi: int = ng - 1
+        while gi > 0:
+            st = _next_prng(st)
+            j: int = st % (gi + 1)
+            tmp_g: str = g_order[gi]
+            g_order[gi] = g_order[j]
+            g_order[j] = tmp_g
+            gi = gi - 1
+        ng_test: int = int(float(ng) * test_ratio)
+        if ng_test < 1 and ng > 1:
+            ng_test = 1
+        ng_train: int = ng - ng_test
+        tr_idx: list[int] = []
+        te_idx: list[int] = []
+        k1: int = 0
+        while k1 < ng_train:
+            rlist: list[int] = g_rows[g_order[k1]]
+            ri: int = 0
+            while ri < len(rlist):
+                tr_idx.append(rlist[ri])
+                ri = ri + 1
+            k1 = k1 + 1
+        k2: int = ng_train
+        while k2 < ng:
+            rlist2: list[int] = g_rows[g_order[k2]]
+            ri2: int = 0
+            while ri2 < len(rlist2):
+                te_idx.append(rlist2[ri2])
+                ri2 = ri2 + 1
+            k2 = k2 + 1
+        return SplitResult(_take_rt(rt, tr_idx), _take_rt(rt, te_idx))
+
+    # Row-level deterministic Fisher-Yates shuffle
+    perm: list[int] = [0] * n
+    pi: int = 0
+    while pi < n:
+        perm[pi] = pi
+        pi = pi + 1
+    pj: int = n - 1
+    while pj > 0:
+        st = _next_prng(st)
+        sw: int = st % (pj + 1)
+        tmp_i: int = perm[pj]
+        perm[pj] = perm[sw]
+        perm[sw] = tmp_i
+        pj = pj - 1
+    n_te: int = int(float(n) * test_ratio)
+    if n_te < 1 and n > 1:
+        n_te = 1
+    n_tr: int = n - n_te
+    return SplitResult(_take_rt(rt, perm[0:n_tr]), _take_rt(rt, perm[n_tr:n]))
+
+def group_apply_rel(
+    rt: RelTable,
+    key_cols: list[str],
+    fn: (RelTable) -> RelTable,
+    max_groups: int = 10000
+) -> RelTable:
+    if len(key_cols) == 0:
+        raise SchemaError("group_apply_rel requires at least 1 key column")
+    kidxs: list[int] = []
+    ki: int = 0
+    while ki < len(key_cols):
+        idx: int = rt.schema.index_of(key_cols[ki])
+        if idx < 0:
+            raise ColumnNotFoundError("group_apply_rel key column not found: '" + key_cols[ki] + "'")
+        kidxs.append(idx)
+        ki = ki + 1
+
+    g_order: list[str] = []
+    g_rows: dict[str, list[int]] = {}
+    r: int = 0
+    while r < rt.row_count:
+        kparts: list[str] = []
+        j: int = 0
+        while j < len(kidxs):
+            ks: Series = rt.cols[kidxs[j]]
+            kparts.append("__N__" if ks.is_null(r) else ("V:" + _feat_str_at(ks, r)))
+            j = j + 1
+        gk: str = nox.strings.join(kparts, "\x1f")
+        if gk in g_rows:
+            arr: list[int] = g_rows[gk]
+            arr.append(r)
+        else:
+            if len(g_order) >= max_groups:
+                raise ResourceLimitError("group_apply_rel exceeded max_groups=" + str(max_groups))
+            g_order.append(gk)
+            g_rows[gk] = [r]
+        r = r + 1
+
+    if len(g_order) == 0:
+        return rt
+    out_tables: list[RelTable] = []
+    gi: int = 0
+    while gi < len(g_order):
+        sub: RelTable = _take_rt(rt, g_rows[g_order[gi]])
+        out_tables.append(fn(sub))
+        gi = gi + 1
+    return rel_concat(out_tables, "vertical")

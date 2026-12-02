@@ -1,0 +1,8 @@
+workload,description,backend,warmup_runs,measured_runs,rows,logical_bytes_est,peak_rss_bytes,rss_amplification_vs_logical,min_ms,median_ms,p95_ms,max_ms,wall_total_ms,checksum,pandas_ms,polars_ms
+numeric_100k,"100k rows x 4 cols (i64,str,i64,f64)",llvm --release,2,7,100000,3200000,47546368,14.86,17.556,18.719,19.119,19.119,203.84,65589050,unavailable,unavailable
+parallel_100k,100k rows parallel filter+groupby,llvm --release,2,7,100000,3200000,98091008,30.65,91.169,104.061,109.331,109.331,980.337,46812510,unavailable,unavailable
+groupby_50k,"50k rows, 10 groups, 5 aggs",llvm --release,2,7,50000,1600000,24788992,15.49,14.093,14.589,14.883,14.883,156.713,24975010,unavailable,unavailable
+window_50k,"50k rows, 10 parts, 4 windows",llvm --release,2,7,50000,1600000,46137344,28.84,45.205,61.199,66.073,66.073,565.515,62425987500,unavailable,unavailable
+csv_25k,25k rows CSV parse+dump,llvm --release,2,7,25000,625000,20398080,32.64,11.379,11.679,12.196,12.196,126.277,480659,unavailable,unavailable
+json_20k,20k rows pos_* tape JSON parse+dump,llvm --release,2,7,20000,1200000,34127872,28.44,14.267,14.451,14.637,14.637,156.242,1002291,unavailable,unavailable
+cold_table_build_100k,Cold process: allocate 100k Table + numeric + groupby,llvm --release,0,1,100000,3200000,45973504,14.37,56.169,56.169,56.169,56.169,56.169,115539060,unavailable,unavailable

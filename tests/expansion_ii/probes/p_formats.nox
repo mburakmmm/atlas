@@ -1,0 +1,37 @@
+# P-FORMATS probe: json.pos_* tape, binary reader/writer, pure gzip/zstd
+import nox.json
+import nox.gzip
+import nox.zstd
+import nox.buffer
+from nox.buffer import Buffer
+import nox.binary
+from nox.binary import BinaryReader, BinaryWriter
+
+def run_probe() -> None:
+    # 1. nox.json pos_* 64-bit integer precision (> 2^53)
+    raw: str = "[{\"big\": 9007199254740993, \"flag\": true, \"name\": \"atlas\"}]"
+    doc: JsonValue = nox.json.parse(raw)
+    root: int = nox.json.pos_root(doc)
+    row0: int = nox.json.pos_at(doc, root, 0)
+    big_pos: int = nox.json.pos_find(doc, row0, "big")
+    big_val: int = nox.json.pos_int(doc, big_pos)
+    assert big_val == 9007199254740993, "pos_int lost >2^53 precision"
+
+    # 2. nox.gzip pure round-trip
+    src_bytes: list[int] = [65, 66, 67, 68, 69, 70]
+    gz: list[int] = nox.gzip.compress_bytes(src_bytes)
+    dec: list[int] = nox.gzip.decompress_bytes(gz)
+    assert dec == src_bytes, "gzip round-trip failed"
+
+    # 3. BinaryWriter + BinaryReader roundtrip (Little Endian magic header + i64)
+    b: Buffer = Buffer(16)
+    bw: BinaryWriter = BinaryWriter(b)
+    bw.write_u32_le(u32(0x31524150))
+    bw.write_i64_le(-1234567890123)
+    br: BinaryReader = BinaryReader(b)
+    assert br.read_u32_le() == u32(0x31524150), "magic u32 failed"
+    assert br.read_i64_le() == i64(-1234567890123), "i64 round-trip failed"
+
+    print("P-FORMATS OK")
+
+run_probe()

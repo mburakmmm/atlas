@@ -1,0 +1,118 @@
+# adapters/ecosystem_interop.nox — Optional Ecosystem Presentation & Telemetry Bridges.
+# Separate adapter module: NEVER imported by atlas_core.nox or atlas.nox.
+# Unpinned external Nox packages are honestly marked NOT_PINNED_IN_NOX_JSON.
+
+__all__: list[str] = [
+    "rel_to_safe_html_table", "rel_to_markdown_table",
+    "rel_to_telemetry_summary_json", "ecosystem_adapter_status"
+]
+
+import nox.strings
+import df_series
+from df_series import Series
+import df_groupby
+from df_groupby import RelTable
+
+def _eco_str_at(s: Series, i: int) -> str:
+    c: int = s.dtype().id_code()
+    if c == 12 or c == 17:
+        return s.get_str(i)
+    if c == 1:
+        return "true" if s.get_bool(i) else "false"
+    if c == 11:
+        return str(s.get_float(i))
+    if c == 9:
+        return str(s.get_u64(i))
+    if c == 16:
+        return str(s.get_decimal(i))
+    return str(s.get_int(i))
+
+def _html_escape(s: str) -> str:
+    parts: list[str] = []
+    i: int = 0
+    n: int = len(s)
+    while i < n:
+        ch: str = s[i]
+        if ch == "&":
+            parts.append("&amp;")
+        elif ch == "<":
+            parts.append("&lt;")
+        elif ch == ">":
+            parts.append("&gt;")
+        elif ch == "\"":
+            parts.append("&quot;")
+        elif ch == "'":
+            parts.append("&#39;")
+        else:
+            parts.append(ch)
+        i = i + 1
+    return nox.strings.join(parts, "")
+
+def rel_to_safe_html_table(rt: RelTable, max_rows: int = 100) -> str:
+    """Renders escaped HTML table (safe against XSS for Nyx/Aether/Aura/Glyph)."""
+    parts: list[str] = ["<table><thead><tr>"]
+    c: int = 0
+    while c < rt.schema.width():
+        parts.append("<th>" + _html_escape(rt.schema.field_at(c).name()) + "</th>")
+        c = c + 1
+    parts.append("</tr></thead><tbody>")
+    lim: int = rt.row_count if rt.row_count < max_rows else max_rows
+    r: int = 0
+    while r < lim:
+        parts.append("<tr>")
+        ci: int = 0
+        while ci < len(rt.cols):
+            s: Series = rt.cols[ci]
+            cell_txt: str = "NULL" if s.is_null(r) else _html_escape(_eco_str_at(s, r))
+            parts.append("<td>" + cell_txt + "</td>")
+            ci = ci + 1
+        parts.append("</tr>")
+        r = r + 1
+    parts.append("</tbody></table>")
+    return nox.strings.join(parts, "")
+
+def rel_to_markdown_table(rt: RelTable, max_rows: int = 100) -> str:
+    if rt.schema.width() == 0:
+        return ""
+    hdr: list[str] = ["|"]
+    sep: list[str] = ["|"]
+    c: int = 0
+    while c < rt.schema.width():
+        hdr.append(" " + rt.schema.field_at(c).name() + " |")
+        sep.append(" --- |")
+        c = c + 1
+    lines: list[str] = [nox.strings.join(hdr, ""), nox.strings.join(sep, "")]
+    lim: int = rt.row_count if rt.row_count < max_rows else max_rows
+    r: int = 0
+    while r < lim:
+        row_p: list[str] = ["|"]
+        ci: int = 0
+        while ci < len(rt.cols):
+            s: Series = rt.cols[ci]
+            v: str = "NULL" if s.is_null(r) else _eco_str_at(s, r)
+            row_p.append(" " + v + " |")
+            ci = ci + 1
+        lines.append(nox.strings.join(row_p, ""))
+        r = r + 1
+    return nox.strings.join(lines, "\n")
+
+def rel_to_telemetry_summary_json(rt: RelTable, max_cardinality: int = 64) -> str:
+    """Bounded-cardinality structural summary (Pulse/Obsidian safe: zero raw cell values or query text)."""
+    cparts: list[str] = []
+    ci: int = 0
+    while ci < len(rt.cols) and ci < max_cardinality:
+        s: Series = rt.cols[ci]
+        nulls: int = s.null_count()
+        cparts.append("{\"name\":\"" + s.name() + "\",\"dtype\":\"" + s.dtype().name() + "\",\"null_count\":" + str(nulls) + "}")
+        ci = ci + 1
+    return "{\"row_count\":" + str(rt.row_count) + ",\"col_count\":" + str(rt.schema.width()) + ",\"columns\":[" + nox.strings.join(cparts, ",") + "]}"
+
+def ecosystem_adapter_status() -> dict[str, str]:
+    return {
+        "html_markdown_safe_output": "verified (adapters/ecosystem_interop.nox)",
+        "telemetry_zero_pii_summary": "verified (adapters/ecosystem_interop.nox)",
+        "sqlite_db_adapter": "verified (df_db.nox, std.DynLib nox.sqlite)",
+        "dataclass_json_bridge": "verified (json_adapter.nox)",
+        "noxen_feather_nova_prism_ember_chronos_pulse_obsidian_quartz_glyph_nyx_aether_aura": "NOT_PINNED_IN_NOX_JSON (external packages not pinned; no unverified API claims)",
+        "xlsx_export_import": "GATED_ON_A11 (not implemented)"
+    }

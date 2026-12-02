@@ -1,0 +1,1243 @@
+# df_exec.nox — Expansion II E2.5 Pull-Based Batch/Streaming Pipeline, QueryContext, ExecutionOptions & Memory Budget.
+# Pure Nox, zero global mutable state, 100% --profile freestanding, wasm32-wasi, QBE, LLVM & --strict-spawn-shared compatible.
+
+__all__: list[str] = [
+    "CancelToken", "ExecutionOptions", "execution_options_unbounded",
+    "QueryMetrics", "QueryContext",
+    "RecordBatch", "BatchPullResult", "BoundedBatchQueue",
+    "BatchSource", "BatchSink",
+    "check_plan_streaming_eligibility", "execute_plan_streaming", "execute_plan_with_context"
+]
+
+import nox.strings
+import errors
+from errors import (
+    PlanError, ExecutionError, CancelledQueryError, BudgetExceededError,
+    ResourceLimitError, ShapeError, DTypeError, ColumnNotFoundError, UnsupportedFeatureError
+)
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, checked_add_nonneg, checked_mul_nonneg,
+    dtype_int64, dtype_float64
+)
+import df_series
+from df_series import Series, series_ints, series_floats
+import df_kernels
+from df_kernels import mask_to_selection_indices, stable_sort_indices_multi
+import df_expr
+from df_expr import ColExpr, eval_expr_columns
+import df_groupby
+from df_groupby import RelTable, rel_group_by_specs
+import df_relational
+from df_relational import (
+    rel_join, rel_top_k, rel_unique, rel_concat, rel_explode_list, rel_window_apply
+)
+import df_plan
+from df_plan import ScanSourceSpec, PlanNode, LogicalPlan
+import df_optimizer
+from df_optimizer import OperatorProfile, ExecutionProfile, PlanExecResult
+
+# --- 1. Cooperative Per-Query CancelToken & Validated ExecutionOptions ---
+
+class CancelToken:
+    _cancelled: bool
+    _reason: str
+
+    def __init__(self: CancelToken) -> None:
+        self._cancelled = False
+        self._reason = ""
+
+    def cancel(self: CancelToken, reason: str = "query cancelled") -> None:
+        self._cancelled = True
+        self._reason = reason if reason != "" else "query cancelled"
+
+    def is_cancelled(self: CancelToken) -> bool:
+        return self._cancelled
+
+    def reason(self: CancelToken) -> str:
+        return self._reason
+
+    def check(self: CancelToken) -> None:
+        if self._cancelled:
+            msg: str = self._reason if self._reason != "" else "query cancelled"
+            raise CancelledQueryError(msg)
+
+class ExecutionOptions:
+    memory_budget_bytes: int
+    spill_budget_bytes: int
+    max_rows: int
+    max_cells: int
+    max_output_bytes: int
+    max_threads: int
+    batch_rows: int
+    batch_bytes: int
+    deadline_ms: int
+    deterministic: bool
+    allow_spill: bool
+    spill_root: str
+    strict_mode: bool
+    engine: str
+    min_parallel_rows: int
+    unbounded: bool
+    allow_partial_on_cancel: bool
+
+    def __init__(
+        self: ExecutionOptions,
+        memory_budget_bytes: int = 536870912,
+        spill_budget_bytes: int = 0,
+        max_rows: int = 0,
+        max_cells: int = 0,
+        max_output_bytes: int = 0,
+        max_threads: int = 0,
+        batch_rows: int = 65536,
+        batch_bytes: int = 8388608,
+        deadline_ms: int = 0,
+        deterministic: bool = True,
+        allow_spill: bool = False,
+        spill_root: str = "",
+        strict_mode: bool = True,
+        engine: str = "auto",
+        min_parallel_rows: int = 50000,
+        unbounded: bool = False,
+        allow_partial_on_cancel: bool = False
+    ) -> None:
+        if (not unbounded) and memory_budget_bytes <= 0:
+            raise PlanError("ExecutionOptions.memory_budget_bytes must be > 0 unless unbounded=True")
+        if memory_budget_bytes < 0 or spill_budget_bytes < 0:
+            raise PlanError("ExecutionOptions budget limits cannot be negative")
+        if max_rows < 0 or max_cells < 0 or max_output_bytes < 0:
+            raise PlanError("ExecutionOptions row/cell/output_bytes caps cannot be negative")
+        if max_threads < 0 or max_threads > 256:
+            raise PlanError("ExecutionOptions.max_threads must be in [0..256]")
+        if batch_rows <= 0 or batch_bytes <= 0:
+            raise PlanError("ExecutionOptions.batch_rows and batch_bytes must be > 0")
+        if deadline_ms < 0 or min_parallel_rows < 0:
+            raise PlanError("ExecutionOptions deadline_ms and min_parallel_rows cannot be negative")
+        if engine != "auto" and engine != "in_memory" and engine != "streaming_required":
+            raise PlanError("ExecutionOptions.engine must be 'auto', 'in_memory', or 'streaming_required', got: '" + engine + "'")
+
+        self.memory_budget_bytes = memory_budget_bytes
+        self.spill_budget_bytes = spill_budget_bytes
+        self.max_rows = max_rows
+        self.max_cells = max_cells
+        self.max_output_bytes = max_output_bytes
+        self.max_threads = max_threads
+        self.batch_rows = batch_rows
+        self.batch_bytes = batch_bytes
+        self.deadline_ms = deadline_ms
+        self.deterministic = deterministic
+        self.allow_spill = allow_spill
+        self.spill_root = spill_root
+        self.strict_mode = strict_mode
+        self.engine = engine
+        self.min_parallel_rows = min_parallel_rows
+        self.unbounded = unbounded
+        self.allow_partial_on_cancel = allow_partial_on_cancel
+
+def execution_options_unbounded(
+    batch_rows: int = 65536,
+    engine: str = "auto",
+    max_threads: int = 0
+) -> ExecutionOptions:
+    return ExecutionOptions(
+        536870912, 0, 0, 0, 0, max_threads,
+        batch_rows, 8388608, 0, True, False, "", True, engine, 50000, True, False
+    )
+
+# --- 2. QueryMetrics & Per-Query Context (Zero Global Mutable State) ---
+
+class QueryMetrics:
+    batches_read: int
+    batches_emitted: int
+    rows_in: int
+    rows_out: int
+    cells_out: int
+    output_bytes_total: int
+    live_memory_bytes: int
+    peak_memory_bytes: int
+    decoded_columns: int
+    spill_bytes: int
+    spill_files: int
+    isolation_clone_ns: int
+    isolation_clone_bytes: int
+    cleanup_calls: int
+
+    def __init__(self: QueryMetrics) -> None:
+        self.batches_read = 0
+        self.batches_emitted = 0
+        self.rows_in = 0
+        self.rows_out = 0
+        self.cells_out = 0
+        self.output_bytes_total = 0
+        self.live_memory_bytes = 0
+        self.peak_memory_bytes = 0
+        self.decoded_columns = 0
+        self.spill_bytes = 0
+        self.spill_files = 0
+        self.isolation_clone_ns = 0
+        self.isolation_clone_bytes = 0
+        self.cleanup_calls = 0
+
+class QueryContext:
+    query_id: int
+    options: ExecutionOptions
+    cancel_token: CancelToken
+    metrics: QueryMetrics
+    temp_workspace: str
+    nesting_depth: int
+    start_ns: int
+    deadline_ns: int
+    source_snapshots: list[str]
+    _closed: bool
+
+    def __init__(
+        self: QueryContext,
+        options: ExecutionOptions | None = None,
+        query_id: int = 1,
+        cancel_token: CancelToken | None = None,
+        temp_workspace: str = "",
+        start_ns: int = 0,
+        nesting_depth: int = 0
+    ) -> None:
+        if query_id <= 0:
+            raise PlanError("QueryContext.query_id must be positive")
+        if nesting_depth < 0:
+            raise PlanError("QueryContext.nesting_depth cannot be negative")
+        opts: ExecutionOptions = ExecutionOptions() if options is None else options
+        tok: CancelToken = CancelToken() if cancel_token is None else cancel_token
+        self.query_id = query_id
+        self.options = opts
+        self.cancel_token = tok
+        self.metrics = QueryMetrics()
+        self.temp_workspace = temp_workspace
+        self.nesting_depth = nesting_depth
+        self.start_ns = start_ns
+        if opts.deadline_ms > 0:
+            dl_ns: int = checked_mul_nonneg(opts.deadline_ms, 1000000, "QueryContext.deadline_ns")
+            self.deadline_ns = checked_add_nonneg(start_ns, dl_ns, "QueryContext.deadline_ns")
+        else:
+            self.deadline_ns = 0
+        self.source_snapshots = []
+        self._closed = False
+
+    def is_closed(self: QueryContext) -> bool:
+        return self._closed
+
+    def register_snapshot(self: QueryContext, desc: str) -> None:
+        snaps: list[str] = self.source_snapshots
+        snaps.append(desc)
+        self.source_snapshots = snaps
+
+    def check_alive(self: QueryContext, current_ns: int = 0) -> None:
+        self.cancel_token.check()
+        if self.deadline_ns > 0 and current_ns > self.deadline_ns:
+            self.cancel_token.cancel("query deadline exceeded")
+            raise CancelledQueryError("query deadline exceeded")
+
+    def reserve_bytes(self: QueryContext, nbytes: int, ctx_label: str = "reserve") -> None:
+        if nbytes < 0:
+            raise DTypeError("cannot reserve negative bytes in " + ctx_label)
+        if nbytes == 0:
+            return
+        next_live: int = checked_add_nonneg(self.metrics.live_memory_bytes, nbytes, ctx_label)
+        if (not self.options.unbounded) and next_live > self.options.memory_budget_bytes:
+            raise BudgetExceededError(
+                ctx_label + ": live memory " + str(next_live) +
+                " exceeds memory_budget_bytes=" + str(self.options.memory_budget_bytes)
+            )
+        self.metrics.live_memory_bytes = next_live
+        if next_live > self.metrics.peak_memory_bytes:
+            self.metrics.peak_memory_bytes = next_live
+
+    def release_bytes(self: QueryContext, nbytes: int) -> None:
+        if nbytes <= 0:
+            return
+        if nbytes >= self.metrics.live_memory_bytes:
+            self.metrics.live_memory_bytes = 0
+        else:
+            self.metrics.live_memory_bytes = self.metrics.live_memory_bytes - nbytes
+
+    def charge_output(self: QueryContext, rows: int, cols: int, nbytes: int, ctx_label: str = "output") -> None:
+        if rows < 0 or cols < 0 or nbytes < 0:
+            raise DTypeError("negative output metrics in " + ctx_label)
+        next_rows: int = checked_add_nonneg(self.metrics.rows_out, rows, ctx_label + ".rows")
+        cells_batch: int = checked_mul_nonneg(rows, cols, ctx_label + ".cells_batch")
+        next_cells: int = checked_add_nonneg(self.metrics.cells_out, cells_batch, ctx_label + ".cells")
+        next_out_bytes: int = checked_add_nonneg(self.metrics.output_bytes_total, nbytes, ctx_label + ".bytes")
+        if self.options.max_rows > 0 and next_rows > self.options.max_rows:
+            raise BudgetExceededError(ctx_label + ": rows " + str(next_rows) + " exceeds max_rows=" + str(self.options.max_rows))
+        if self.options.max_cells > 0 and next_cells > self.options.max_cells:
+            raise BudgetExceededError(ctx_label + ": cells " + str(next_cells) + " exceeds max_cells=" + str(self.options.max_cells))
+        if self.options.max_output_bytes > 0 and next_out_bytes > self.options.max_output_bytes:
+            raise BudgetExceededError(ctx_label + ": output bytes " + str(next_out_bytes) + " exceeds max_output_bytes=" + str(self.options.max_output_bytes))
+        self.metrics.rows_out = next_rows
+        self.metrics.cells_out = next_cells
+        self.metrics.output_bytes_total = next_out_bytes
+
+    def child_context(self: QueryContext, child_query_id: int = 0, max_depth: int = 8) -> QueryContext:
+        next_depth: int = self.nesting_depth + 1
+        if next_depth > max_depth:
+            raise ResourceLimitError("nested query depth " + str(next_depth) + " exceeds max_depth=" + str(max_depth))
+        # Clamp nested worker count to 1 to prevent oversubscription / pool deadlock
+        opts_c: ExecutionOptions = ExecutionOptions(
+            self.options.memory_budget_bytes, self.options.spill_budget_bytes,
+            self.options.max_rows, self.options.max_cells, self.options.max_output_bytes,
+            1, self.options.batch_rows, self.options.batch_bytes,
+            self.options.deadline_ms, self.options.deterministic,
+            self.options.allow_spill, self.options.spill_root,
+            self.options.strict_mode, self.options.engine,
+            self.options.min_parallel_rows, self.options.unbounded,
+            self.options.allow_partial_on_cancel
+        )
+        cid: int = child_query_id if child_query_id > 0 else (self.query_id * 100 + next_depth)
+        child: QueryContext = QueryContext(opts_c, cid, self.cancel_token, self.temp_workspace, self.start_ns, next_depth)
+        child.deadline_ns = self.deadline_ns
+        return child
+
+    def close(self: QueryContext) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.metrics.live_memory_bytes = 0
+        self.metrics.cleanup_calls = self.metrics.cleanup_calls + 1
+
+# --- 3. Pull-Based Batch Protocol & Bounded Backpressure Queue ---
+
+class RecordBatch:
+    schema: FrameSchema
+    cols: list[Series]
+    row_count: int
+    batch_id: int
+
+    def __init__(self: RecordBatch, schema: FrameSchema, cols: list[Series], row_count: int, batch_id: int = 0) -> None:
+        self.schema = schema
+        self.cols = cols
+        self.row_count = row_count
+        self.batch_id = batch_id
+
+    def logical_bytes(self: RecordBatch) -> int:
+        tot: int = 0
+        i: int = 0
+        while i < len(self.cols):
+            tot = checked_add_nonneg(tot, self.cols[i].logical_bytes(), "RecordBatch.logical_bytes")
+            i = i + 1
+        return tot
+
+    def cell_count(self: RecordBatch) -> int:
+        return checked_mul_nonneg(self.row_count, self.schema.width(), "RecordBatch.cell_count")
+
+    def to_rel(self: RecordBatch) -> RelTable:
+        return RelTable(self.schema, self.cols, self.row_count)
+
+class BatchPullResult:
+    kind: str  # "batch" | "empty" | "eos"
+    batch: RecordBatch | None
+
+    def __init__(self: BatchPullResult, kind: str, batch: RecordBatch | None = None) -> None:
+        if kind != "batch" and kind != "empty" and kind != "eos":
+            raise ExecutionError("invalid BatchPullResult kind: '" + kind + "'")
+        self.kind = kind
+        self.batch = batch
+
+    def is_eos(self: BatchPullResult) -> bool:
+        return self.kind == "eos"
+
+    def is_empty(self: BatchPullResult) -> bool:
+        return self.kind == "empty"
+
+    def has_batch(self: BatchPullResult) -> bool:
+        return self.kind == "batch" and self.batch != None
+
+    def unwrap(self: BatchPullResult) -> RecordBatch:
+        b_opt: RecordBatch | None = self.batch
+        if b_opt == None:
+            raise ExecutionError("BatchPullResult(" + self.kind + ") contains no RecordBatch")
+        return b_opt
+
+class BoundedBatchQueue:
+    """Pull-driven bounded queue capping queued batch count AND queued bytes."""
+    _cap_batches: int
+    _cap_bytes: int
+    _items: list[RecordBatch]
+    _bytes_used: int
+    _closed: bool
+
+    def __init__(self: BoundedBatchQueue, capacity_batches: int = 4, capacity_bytes: int = 33554432) -> None:
+        if capacity_batches <= 0 or capacity_bytes <= 0:
+            raise PlanError("BoundedBatchQueue capacities must be positive")
+        self._cap_batches = capacity_batches
+        self._cap_bytes = capacity_bytes
+        self._items = []
+        self._bytes_used = 0
+        self._closed = False
+
+    def len(self: BoundedBatchQueue) -> int:
+        return len(self._items)
+
+    def bytes_used(self: BoundedBatchQueue) -> int:
+        return self._bytes_used
+
+    def is_closed(self: BoundedBatchQueue) -> bool:
+        return self._closed
+
+    def can_push(self: BoundedBatchQueue, batch: RecordBatch) -> bool:
+        if self._closed:
+            return False
+        if len(self._items) >= self._cap_batches:
+            return False
+        b: int = batch.logical_bytes()
+        if len(self._items) > 0 and (self._bytes_used + b) > self._cap_bytes:
+            return False
+        return True
+
+    def try_push(self: BoundedBatchQueue, batch: RecordBatch) -> bool:
+        if not self.can_push(batch):
+            return False
+        items: list[RecordBatch] = self._items
+        items.append(batch)
+        self._items = items
+        self._bytes_used = checked_add_nonneg(self._bytes_used, batch.logical_bytes(), "BoundedBatchQueue.push")
+        return True
+
+    def try_pop(self: BoundedBatchQueue) -> BatchPullResult:
+        if len(self._items) == 0:
+            if self._closed:
+                return BatchPullResult("eos", None)
+            return BatchPullResult("empty", None)
+        head: RecordBatch = self._items[0]
+        rest: list[RecordBatch] = self._items[1:len(self._items)]
+        self._items = rest
+        hb: int = head.logical_bytes()
+        if hb >= self._bytes_used:
+            self._bytes_used = 0
+        else:
+            self._bytes_used = self._bytes_used - hb
+        return BatchPullResult("batch", head)
+
+    def close(self: BoundedBatchQueue) -> None:
+        self._closed = True
+
+    def clear_on_abort(self: BoundedBatchQueue) -> None:
+        self._closed = True
+        self._items = []
+        self._bytes_used = 0
+
+# --- 4. BatchSource & BatchSink (Open / Next / Write / Finish / Close / Abort) ---
+
+def _select_rel_cols(rt: RelTable, names: list[str]) -> RelTable:
+    if len(names) == 0:
+        return rt
+    out_f: list[FrameField] = []
+    out_c: list[Series] = []
+    i: int = 0
+    while i < len(names):
+        idx: int = rt.schema.index_of(names[i])
+        if idx < 0:
+            raise ColumnNotFoundError("source column not found: '" + names[i] + "'")
+        out_f.append(rt.schema.field_at(idx))
+        out_c.append(rt.cols[idx])
+        i = i + 1
+    return RelTable(FrameSchema(out_f), out_c, rt.row_count)
+
+def _slice_rel(rt: RelTable, off: int, length: int) -> RelTable:
+    cols: list[Series] = []
+    i: int = 0
+    while i < len(rt.cols):
+        cols.append(rt.cols[i].slice(off, length))
+        i = i + 1
+    return RelTable(rt.schema, cols, length)
+
+class BatchSource:
+    _base: RelTable
+    _pushed_cols: list[str]
+    _pushed_pred: ColExpr | None
+    _pushed_limit: int
+    _active: RelTable
+    _pos: int
+    _emitted_rows: int
+    _next_batch_id: int
+    _opened: bool
+    _closed: bool
+    _decoded_cols: int
+
+    def __init__(
+        self: BatchSource,
+        base: RelTable,
+        pushed_cols: list[str] | None = None,
+        pushed_pred: ColExpr | None = None,
+        pushed_limit: int = -1
+    ) -> None:
+        self._base = base
+        self._pushed_cols = []
+        if pushed_cols is not None:
+            i: int = 0
+            while i < len(pushed_cols):
+                self._pushed_cols.append(pushed_cols[i])
+                i = i + 1
+        self._pushed_pred = pushed_pred
+        self._pushed_limit = pushed_limit
+        self._active = base
+        self._pos = 0
+        self._emitted_rows = 0
+        self._next_batch_id = 0
+        self._opened = False
+        self._closed = False
+        self._decoded_cols = 0
+
+    def open(self: BatchSource, ctx: QueryContext) -> None:
+        if self._closed:
+            raise ExecutionError("cannot reopen closed BatchSource")
+        if self._opened:
+            return
+        self._active = _select_rel_cols(self._base, self._pushed_cols)
+        self._decoded_cols = len(self._active.cols)
+        ctx.metrics.decoded_columns = ctx.metrics.decoded_columns + self._decoded_cols
+        self._pos = 0
+        self._emitted_rows = 0
+        self._opened = True
+
+    def next_batch(self: BatchSource, ctx: QueryContext, now_ns: int = 0) -> BatchPullResult:
+        ctx.check_alive(now_ns)
+        if not self._opened:
+            self.open(ctx)
+        if self._closed or self._pos >= self._active.row_count:
+            return BatchPullResult("eos", None)
+        if self._pushed_limit >= 0 and self._emitted_rows >= self._pushed_limit:
+            return BatchPullResult("eos", None)
+
+        rem: int = self._active.row_count - self._pos
+        take_n: int = ctx.options.batch_rows
+        if take_n > rem:
+            take_n = rem
+
+        # Enforce batch_bytes cap cleanly alongside batch_rows
+        tot_b: int = 0
+        ci: int = 0
+        while ci < len(self._active.cols):
+            tot_b = checked_add_nonneg(tot_b, self._active.cols[ci].logical_bytes(), "BatchSource.est_bpr")
+            ci = ci + 1
+        bpr: int = (tot_b // self._active.row_count) if self._active.row_count > 0 else 8
+        if bpr < 8:
+            bpr = 8
+        max_rows_by_bytes: int = ctx.options.batch_bytes // bpr
+        if max_rows_by_bytes < 1:
+            max_rows_by_bytes = 1
+        if take_n > max_rows_by_bytes:
+            take_n = max_rows_by_bytes
+
+        # Note: if no pushed_pred, also bound read by remaining pushed_limit
+        if self._pushed_limit >= 0 and self._pushed_pred == None:
+            lim_rem: int = self._pushed_limit - self._emitted_rows
+            if take_n > lim_rem:
+                take_n = lim_rem
+
+        sl: RelTable = _slice_rel(self._active, self._pos, take_n)
+        self._pos = self._pos + take_n
+
+        # Apply pushed predicate cleanly on slice
+        p_opt: ColExpr | None = self._pushed_pred
+        if p_opt != None:
+            mask: Series = eval_expr_columns(p_opt, sl.schema, sl.cols, sl.row_count, False)
+            keep_idx: list[int] = mask_to_selection_indices(mask)
+            if len(keep_idx) == 0:
+                return BatchPullResult("empty", None)
+            kept_cols: list[Series] = []
+            k_i: int = 0
+            while k_i < len(sl.cols):
+                kept_cols.append(sl.cols[k_i].take(keep_idx))
+                k_i = k_i + 1
+            sl = RelTable(sl.schema, kept_cols, len(keep_idx))
+            if self._pushed_limit >= 0:
+                lim_rem2: int = self._pushed_limit - self._emitted_rows
+                if sl.row_count > lim_rem2:
+                    sl = _slice_rel(sl, 0, lim_rem2)
+
+        bid: int = self._next_batch_id
+        self._next_batch_id = self._next_batch_id + 1
+        self._emitted_rows = self._emitted_rows + sl.row_count
+        rb: RecordBatch = RecordBatch(sl.schema, sl.cols, sl.row_count, bid)
+        rb_bytes: int = rb.logical_bytes()
+        ctx.reserve_bytes(rb_bytes, "BatchSource.next_batch")
+        ctx.metrics.batches_read = ctx.metrics.batches_read + 1
+        ctx.metrics.rows_in = ctx.metrics.rows_in + rb.row_count
+        return BatchPullResult("batch", rb)
+
+    def close(self: BatchSource, ctx: QueryContext) -> None:
+        if self._closed:
+            return
+        self._closed = True
+
+class BatchSink:
+    kind: str  # "memory_collect" | "count_sum_agg" | "discard"
+    agg_target_col: str
+    _schema: FrameSchema | None
+    _chunks: list[RelTable]
+    _held_bytes: int
+    _total_rows: int
+    _sum_int: int
+    _sum_float: float
+    _opened: bool
+    _finished: bool
+    _aborted: bool
+
+    def __init__(self: BatchSink, kind: str = "memory_collect", agg_target_col: str = "") -> None:
+        if kind != "memory_collect" and kind != "count_sum_agg" and kind != "discard":
+            raise PlanError("unsupported BatchSink kind: '" + kind + "'")
+        self.kind = kind
+        self.agg_target_col = agg_target_col
+        self._schema = None
+        self._chunks = []
+        self._held_bytes = 0
+        self._total_rows = 0
+        self._sum_int = 0
+        self._sum_float = 0.0
+        self._opened = False
+        self._finished = False
+        self._aborted = False
+
+    def open(self: BatchSink, ctx: QueryContext) -> None:
+        self._opened = True
+
+    def write_batch(self: BatchSink, ctx: QueryContext, batch: RecordBatch, now_ns: int = 0) -> None:
+        ctx.check_alive(now_ns)
+        if not self._opened:
+            self.open(ctx)
+        if self._aborted or self._finished:
+            raise ExecutionError("cannot write to finished/aborted BatchSink")
+        if self._schema == None:
+            self._schema = batch.schema
+        b_bytes: int = batch.logical_bytes()
+        ctx.charge_output(batch.row_count, batch.schema.width(), b_bytes, "BatchSink.write_batch")
+        ctx.metrics.batches_emitted = ctx.metrics.batches_emitted + 1
+        self._total_rows = self._total_rows + batch.row_count
+
+        if self.kind == "memory_collect":
+            # Holds batches in RAM until finish()
+            ch_list: list[RelTable] = self._chunks
+            ch_list.append(batch.to_rel())
+            self._chunks = ch_list
+            self._held_bytes = checked_add_nonneg(self._held_bytes, b_bytes, "BatchSink.held_bytes")
+        elif self.kind == "count_sum_agg":
+            if self.agg_target_col != "" and batch.row_count > 0:
+                idx: int = batch.schema.index_of(self.agg_target_col)
+                if idx < 0:
+                    raise ColumnNotFoundError("BatchSink agg_target_col not found: '" + self.agg_target_col + "'")
+                s: Series = batch.cols[idx]
+                if s.dtype().is_signed_int() or (s.dtype().is_unsigned_int() and s.dtype().id_code() != 9):
+                    self._sum_int = checked_add_nonneg(self._sum_int, s.sum_int(), "BatchSink.sum_int") if s.sum_int() >= 0 else (self._sum_int + s.sum_int())
+                elif s.dtype().id_code() == 11:
+                    self._sum_float = self._sum_float + s.sum_float()
+            # Streaming sink frees batch memory immediately in O(1) RAM!
+            ctx.release_bytes(b_bytes)
+        else:
+            # discard sink releases memory immediately
+            ctx.release_bytes(b_bytes)
+
+    def finish(self: BatchSink, ctx: QueryContext, fallback_schema: FrameSchema | None = None) -> RelTable:
+        if self._finished and self._schema != None:
+            return self._build_result(ctx, fallback_schema)
+        self._finished = True
+        return self._build_result(ctx, fallback_schema)
+
+    def _build_result(self: BatchSink, ctx: QueryContext, fallback_schema: FrameSchema | None) -> RelTable:
+        if self.kind == "count_sum_agg":
+            out_fs: FrameSchema = FrameSchema([
+                FrameField("row_count", dtype_int64(), False),
+                FrameField("sum_int", dtype_int64(), False),
+                FrameField("sum_float", dtype_float64(), False)
+            ])
+            return RelTable(out_fs, [
+                series_ints("row_count", [self._total_rows]),
+                series_ints("sum_int", [self._sum_int]),
+                series_floats("sum_float", [self._sum_float])
+            ], 1)
+
+        sc_opt: FrameSchema | None = self._schema
+        fb_opt: FrameSchema | None = fallback_schema
+        use_fs: FrameSchema = FrameSchema([])
+        if sc_opt != None:
+            use_fs = sc_opt
+        else:
+            if fb_opt != None:
+                use_fs = fb_opt
+
+        if self.kind == "discard" or len(self._chunks) == 0:
+            empty_cols: list[Series] = []
+            i: int = 0
+            while i < use_fs.width():
+                f: FrameField = use_fs.field_at(i)
+                empty_cols.append(df_series.series_all_null(f.name(), f.dtype(), 0))
+                i = i + 1
+            return RelTable(use_fs, empty_cols, 0)
+
+        if len(self._chunks) == 1:
+            return self._chunks[0]
+        return rel_concat(self._chunks, "vertical")
+
+    def abort(self: BatchSink, ctx: QueryContext) -> None:
+        if self._aborted:
+            return
+        self._aborted = True
+        self._chunks = []
+        if self._held_bytes > 0:
+            ctx.release_bytes(self._held_bytes)
+            self._held_bytes = 0
+
+# --- 5. Streaming Eligibility Checker & Pull Pipeline Executor ---
+
+def _expr_has_agg(e: ColExpr) -> bool:
+    if e.kind == "agg":
+        return True
+    i: int = 0
+    while i < len(e.args):
+        if _expr_has_agg(e.args[i]):
+            return True
+        i = i + 1
+    return False
+
+def check_plan_streaming_eligibility(plan: LogicalPlan) -> str:
+    """Returns '' if entire reachable DAG is pull-streaming eligible, else descriptive reason."""
+    seen: dict[int, bool] = {}
+    stack: list[int] = [plan.root_id]
+    while len(stack) > 0:
+        nid: int = stack.pop()
+        if nid in seen:
+            continue
+        seen[nid] = True
+        nd: PlanNode = plan.node_by_id(nid)
+        k: str = nd.kind
+        if k == "Sort" or k == "Aggregate" or k == "Join" or k == "Distinct" or k == "Window" or k == "Explode" or k == "Materialize" or k == "UdfBarrier":
+            return "blocking node #" + str(nid) + " (" + k + ")"
+        if k == "Union" and nd.union_how != "vertical":
+            return "non-vertical Union #" + str(nid)
+        if k == "Projection" or k == "WithColumns":
+            ei: int = 0
+            while ei < len(nd.exprs):
+                if _expr_has_agg(nd.exprs[ei]):
+                    return "aggregating expression inside #" + str(nid) + " (" + k + ")"
+                ei = ei + 1
+        if k == "Scan":
+            ss_opt: ScanSourceSpec | None = nd.scan_spec
+            if ss_opt == None or ss_opt.in_memory_rel == None:
+                return "Scan #" + str(nid) + " lacks in-memory batch source (file batch scanners arrive in E2.8)"
+        ci: int = 0
+        while ci < len(nd.inputs):
+            stack.append(nd.inputs[ci])
+            ci = ci + 1
+    return ""
+
+class _StreamPipelineParts:
+    sources: list[BatchSource]
+    ops: list[PlanNode]
+
+    def __init__(self: _StreamPipelineParts, sources: list[BatchSource], ops: list[PlanNode]) -> None:
+        self.sources = sources
+        self.ops = ops
+
+def _collect_linear_streaming_sources_and_ops(plan: LogicalPlan) -> _StreamPipelineParts:
+    """Extracts source(s) + linear transform nodes from leaf upward to root for streaming DAGs."""
+    # Iterative post-order over reachable nodes supporting Scan/DataFrameSource + optional vertical Union + linear unary transforms
+    sources: list[BatchSource] = []
+    ops: list[PlanNode] = []
+    cur_id: int = plan.root_id
+    # Collect chain from root down to first Union or leaf source
+    rev_ops: list[PlanNode] = []
+    while True:
+        nd: PlanNode = plan.node_by_id(cur_id)
+        if nd.kind == "Scan":
+            ss_opt: ScanSourceSpec | None = nd.scan_spec
+            if ss_opt == None:
+                raise PlanError("Scan #" + str(nd.node_id) + " lacks backing source")
+            sp: ScanSourceSpec = ss_opt
+            in_mem_opt: RelTable | None = sp.in_memory_rel
+            if in_mem_opt == None:
+                raise PlanError("Scan #" + str(nd.node_id) + " lacks backing source")
+            rt_s: RelTable = in_mem_opt
+            sources.append(BatchSource(rt_s, sp.pushed_columns, sp.pushed_predicate, sp.pushed_limit))
+            break
+        elif nd.kind == "DataFrameSource":
+            rt_opt: RelTable | None = nd.rel_source
+            if rt_opt == None:
+                raise PlanError("DataFrameSource #" + str(nd.node_id) + " missing RelTable")
+            sources.append(BatchSource(rt_opt, nd.pushed_source_cols, None, nd.pushed_source_limit))
+            break
+        elif nd.kind == "Union":
+            # Flatten leaf sources below vertical union
+            ui: int = 0
+            while ui < len(nd.inputs):
+                sub_p: LogicalPlan = LogicalPlan(plan.nodes, nd.inputs[ui])
+                sub_parts: _StreamPipelineParts = _collect_linear_streaming_sources_and_ops(sub_p)
+                if len(sub_parts.ops) > 0:
+                    # Fallback to in-memory if complex branching exists inside Union inputs
+                    raise PlanError("nested operators under Union streaming")
+                si: int = 0
+                while si < len(sub_parts.sources):
+                    sources.append(sub_parts.sources[si])
+                    si = si + 1
+                ui = ui + 1
+            break
+        else:
+            rev_ops.append(nd)
+            cur_id = nd.inputs[0]
+
+    oi: int = len(rev_ops) - 1
+    while oi >= 0:
+        ops.append(rev_ops[oi])
+        oi = oi - 1
+    return _StreamPipelineParts(sources, ops)
+
+def _apply_streaming_batch_op(ctx: QueryContext, rb: RecordBatch, op: PlanNode) -> RecordBatch:
+    in_b: int = rb.logical_bytes()
+    rt: RelTable = rb.to_rel()
+    k: str = op.kind
+    out_rt: RelTable = rt
+
+    if k == "Filter":
+        p_opt: ColExpr | None = op.pred
+        if p_opt != None:
+            mask: Series = eval_expr_columns(p_opt, rt.schema, rt.cols, rt.row_count, False)
+            keep: list[int] = mask_to_selection_indices(mask)
+            cols_f: list[Series] = []
+            i: int = 0
+            while i < len(rt.cols):
+                cols_f.append(rt.cols[i].take(keep))
+                i = i + 1
+            out_rt = RelTable(rt.schema, cols_f, len(keep))
+    elif k == "Projection":
+        fields_p: list[FrameField] = []
+        cols_p: list[Series] = []
+        ei: int = 0
+        while ei < len(op.exprs):
+            s_out: Series = eval_expr_columns(op.exprs[ei], rt.schema, rt.cols, rt.row_count, False)
+            fields_p.append(FrameField(s_out.name(), s_out.dtype(), True))
+            cols_p.append(s_out)
+            ei = ei + 1
+        out_rt = RelTable(FrameSchema(fields_p), cols_p, rt.row_count)
+    elif k == "WithColumns":
+        col_idx: dict[str, int] = {}
+        col_vals: list[Series] = []
+        ord_w: list[str] = rt.schema.names()
+        wi: int = 0
+        while wi < len(op.exprs):
+            sw: Series = eval_expr_columns(op.exprs[wi], rt.schema, rt.cols, rt.row_count, False)
+            col_idx[sw.name()] = len(col_vals)
+            col_vals.append(sw)
+            if not rt.schema.has_field(sw.name()):
+                # Check uniqueness in ord_w
+                found: bool = False
+                oi: int = 0
+                while oi < len(ord_w):
+                    if ord_w[oi] == sw.name():
+                        found = True
+                        break
+                    oi = oi + 1
+                if not found:
+                    ord_w.append(sw.name())
+            wi = wi + 1
+        fields_w: list[FrameField] = []
+        cols_w: list[Series] = []
+        ci: int = 0
+        while ci < len(ord_w):
+            nm: str = ord_w[ci]
+            sc: Series = col_vals[col_idx[nm]] if (nm in col_idx) else rt.cols[rt.schema.index_of(nm)]
+            fields_w.append(FrameField(sc.name(), sc.dtype(), True))
+            cols_w.append(sc)
+            ci = ci + 1
+        out_rt = RelTable(FrameSchema(fields_w), cols_w, rt.row_count)
+
+    out_rb: RecordBatch = RecordBatch(out_rt.schema, out_rt.cols, out_rt.row_count, rb.batch_id)
+    out_b: int = out_rb.logical_bytes()
+    # Replace old batch reservation with new batch reservation safely
+    ctx.release_bytes(in_b)
+    ctx.reserve_bytes(out_b, "streaming_" + k)
+    return out_rb
+
+def execute_plan_streaming(
+    plan: LogicalPlan,
+    ctx: QueryContext,
+    sink: BatchSink,
+    now_ns: int = 0
+) -> PlanExecResult:
+    elig_err: str = check_plan_streaming_eligibility(plan)
+    if elig_err != "":
+        raise PlanError("streaming pipeline unsupported: " + elig_err)
+
+    pipe_parts: _StreamPipelineParts = _collect_linear_streaming_sources_and_ops(plan)
+    sources: list[BatchSource] = pipe_parts.sources
+    ops: list[PlanNode] = pipe_parts.ops
+    sink.open(ctx)
+    # Track per-Limit/Slice offsets across batches
+    op_seen: list[int] = [0] * len(ops)
+    batches_done: int = 0
+    status_str: str = "completed"
+    trace_copy: list[str] = plan.opt_trace[:]
+    trace_copy.append("exec_engine=streaming(batch_rows=" + str(ctx.options.batch_rows) + ", batch_bytes=" + str(ctx.options.batch_bytes) + ")")
+
+    si: int = 0
+    try:
+        while si < len(sources):
+            src: BatchSource = sources[si]
+            src.open(ctx)
+            done_early: bool = False
+            while not done_early:
+                ctx.check_alive(now_ns)
+                pull: BatchPullResult = src.next_batch(ctx, now_ns)
+                if pull.is_eos():
+                    break
+                if pull.is_empty():
+                    continue
+                cur_b: RecordBatch = pull.unwrap()
+                cur_b_bytes: int = cur_b.logical_bytes()
+                batches_done = batches_done + 1
+
+                drop_batch: bool = False
+                oi: int = 0
+                while oi < len(ops):
+                    op_nd: PlanNode = ops[oi]
+                    if op_nd.kind == "Limit":
+                        lim_n: int = op_nd.limit_n
+                        already: int = op_seen[oi]
+                        if already >= lim_n:
+                            ctx.release_bytes(cur_b_bytes)
+                            drop_batch = True
+                            done_early = True
+                            break
+                        rem_l: int = lim_n - already
+                        if cur_b.row_count > rem_l:
+                            sl_rt: RelTable = _slice_rel(cur_b.to_rel(), 0, rem_l)
+                            ctx.release_bytes(cur_b_bytes)
+                            cur_b = RecordBatch(sl_rt.schema, sl_rt.cols, sl_rt.row_count, cur_b.batch_id)
+                            cur_b_bytes = cur_b.logical_bytes()
+                            ctx.reserve_bytes(cur_b_bytes, "streaming_Limit")
+                            done_early = True
+                        op_seen[oi] = op_seen[oi] + cur_b.row_count
+                    elif op_nd.kind == "Slice":
+                        s_off: int = op_nd.slice_offset
+                        s_len: int = op_nd.slice_length
+                        already2: int = op_seen[oi]
+                        op_seen[oi] = already2 + cur_b.row_count
+                        end_slice: int = s_off + s_len
+                        if already2 + cur_b.row_count <= s_off or already2 >= end_slice:
+                            ctx.release_bytes(cur_b_bytes)
+                            drop_batch = True
+                            if already2 >= end_slice:
+                                done_early = True
+                            break
+                        local_start: int = (s_off - already2) if s_off > already2 else 0
+                        local_end: int = (end_slice - already2) if end_slice < (already2 + cur_b.row_count) else cur_b.row_count
+                        if local_start > 0 or local_end < cur_b.row_count:
+                            sl2: RelTable = _slice_rel(cur_b.to_rel(), local_start, local_end - local_start)
+                            ctx.release_bytes(cur_b_bytes)
+                            cur_b = RecordBatch(sl2.schema, sl2.cols, sl2.row_count, cur_b.batch_id)
+                            cur_b_bytes = cur_b.logical_bytes()
+                            ctx.reserve_bytes(cur_b_bytes, "streaming_Slice")
+                    elif op_nd.kind == "Sink" or op_nd.kind == "Materialize":
+                        pass
+                    else:
+                        cur_b = _apply_streaming_batch_op(ctx, cur_b, op_nd)
+                        cur_b_bytes = cur_b.logical_bytes()
+                        if cur_b.row_count == 0:
+                            ctx.release_bytes(cur_b_bytes)
+                            drop_batch = True
+                            break
+                    oi = oi + 1
+
+                if not drop_batch:
+                    sink.write_batch(ctx, cur_b, now_ns)
+            src.close(ctx)
+            si = si + 1
+    except CancelledQueryError as ce:
+        if not ctx.options.allow_partial_on_cancel:
+            sink.abort(ctx)
+            raise ce
+        status_str = "partial"
+    except Exception as e:
+        sink.abort(ctx)
+        raise e
+    finally:
+        ci_s: int = 0
+        while ci_s < len(sources):
+            sources[ci_s].close(ctx)
+            ci_s = ci_s + 1
+        ctx.close()
+
+    res_rt: RelTable = sink.finish(ctx, plan.collect_schema())
+    peak_b: int = ctx.metrics.peak_memory_bytes
+    prof: ExecutionProfile = ExecutionProfile(
+        plan.optimized, plan.passes_executed, plan.physical_mode,
+        trace_copy, 0, ctx.metrics.decoded_columns, ctx.metrics.rows_in, 0, [],
+        "streaming", "serial", 1, peak_b, 0, 0, batches_done, status_str
+    )
+    return PlanExecResult(res_rt, prof)
+
+# --- 6. Budget-Enforced In-Memory Executor & Unified Context Dispatcher ---
+
+def _eval_node_with_ctx(
+    plan: LogicalPlan,
+    nid: int,
+    ctx: QueryContext,
+    memo_idx: dict[int, int],
+    memo_vals: list[RelTable],
+    ops: list[OperatorProfile],
+    now_ns: int
+) -> RelTable:
+    ctx.check_alive(now_ns)
+    nd: PlanNode = plan.node_by_id(nid)
+    if (nid in memo_idx) and (not nd.side_effects) and nd.kind != "UdfBarrier":
+        cached: RelTable = memo_vals[memo_idx[nid]]
+        ops.append(OperatorProfile(nid, nd.kind, nd.est_rows, cached.row_count, 0, 0, 0, 0, 1))
+        return cached
+
+    k: str = nd.kind
+    out: RelTable = RelTable(nd.output_schema, [], 0)
+    if k == "DataFrameSource":
+        rt_opt: RelTable | None = nd.rel_source
+        if rt_opt == None:
+            raise PlanError("DataFrameSource missing RelTable")
+        out = _select_rel_cols(rt_opt, nd.pushed_source_cols)
+        ctx.metrics.decoded_columns = ctx.metrics.decoded_columns + len(out.cols)
+        ctx.metrics.rows_in = ctx.metrics.rows_in + out.row_count
+    elif k == "Scan":
+        ss_opt: ScanSourceSpec | None = nd.scan_spec
+        if ss_opt == None:
+            raise UnsupportedFeatureError("offline lazy Scan execution without backing source belongs to E2.8")
+        sp: ScanSourceSpec = ss_opt
+        sp_rel_opt: RelTable | None = sp.in_memory_rel
+        if sp_rel_opt == None:
+            raise UnsupportedFeatureError("offline lazy Scan execution without backing source belongs to E2.8")
+        out = _select_rel_cols(sp_rel_opt, sp.pushed_columns)
+        ctx.metrics.decoded_columns = ctx.metrics.decoded_columns + len(out.cols)
+        ctx.metrics.rows_in = ctx.metrics.rows_in + out.row_count
+        sp_p: ColExpr | None = sp.pushed_predicate
+        if sp_p != None:
+            mask_s: Series = eval_expr_columns(sp_p, out.schema, out.cols, out.row_count, False)
+            k_s: list[int] = mask_to_selection_indices(mask_s)
+            cs: list[Series] = []
+            si: int = 0
+            while si < len(out.cols):
+                cs.append(out.cols[si].take(k_s))
+                si = si + 1
+            out = RelTable(out.schema, cs, len(k_s))
+        if sp.pushed_limit >= 0 and out.row_count > sp.pushed_limit:
+            out = _slice_rel(out, 0, sp.pushed_limit)
+    elif k == "Filter":
+        in_f: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        p_opt: ColExpr | None = nd.pred
+        if p_opt == None:
+            out = in_f
+        else:
+            mf: Series = eval_expr_columns(p_opt, in_f.schema, in_f.cols, in_f.row_count, False)
+            kf: list[int] = mask_to_selection_indices(mf)
+            cf: list[Series] = []
+            fi: int = 0
+            while fi < len(in_f.cols):
+                cf.append(in_f.cols[fi].take(kf))
+                fi = fi + 1
+            out = RelTable(in_f.schema, cf, len(kf))
+    elif k == "Projection":
+        in_p: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        fp: list[FrameField] = []
+        cp: list[Series] = []
+        r_p: int = -1
+        ei: int = 0
+        while ei < len(nd.exprs):
+            sp_out: Series = eval_expr_columns(nd.exprs[ei], in_p.schema, in_p.cols, in_p.row_count, True)
+            if r_p < 0:
+                r_p = sp_out.len()
+            fp.append(FrameField(sp_out.name(), sp_out.dtype(), True))
+            cp.append(sp_out)
+            ei = ei + 1
+        out = RelTable(FrameSchema(fp), cp, r_p if r_p >= 0 else 0)
+    elif k == "WithColumns":
+        in_w: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        c_idx: dict[str, int] = {}
+        c_vals: list[Series] = []
+        ord_w: list[str] = in_w.schema.names()
+        wi: int = 0
+        while wi < len(nd.exprs):
+            sw: Series = eval_expr_columns(nd.exprs[wi], in_w.schema, in_w.cols, in_w.row_count, True)
+            c_idx[sw.name()] = len(c_vals)
+            c_vals.append(sw)
+            if not in_w.schema.has_field(sw.name()):
+                seen_n: bool = False
+                oi_n: int = 0
+                while oi_n < len(ord_w):
+                    if ord_w[oi_n] == sw.name():
+                        seen_n = True
+                        break
+                    oi_n = oi_n + 1
+                if not seen_n:
+                    ord_w.append(sw.name())
+            wi = wi + 1
+        fw: list[FrameField] = []
+        cw: list[Series] = []
+        ci: int = 0
+        while ci < len(ord_w):
+            nm: str = ord_w[ci]
+            sc: Series = c_vals[c_idx[nm]] if (nm in c_idx) else in_w.cols[in_w.schema.index_of(nm)]
+            fw.append(FrameField(sc.name(), sc.dtype(), True))
+            cw.append(sc)
+            ci = ci + 1
+        out = RelTable(FrameSchema(fw), cw, in_w.row_count)
+    elif k == "Aggregate":
+        in_a: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        out = rel_group_by_specs(
+            in_a.schema, in_a.cols, in_a.row_count,
+            nd.agg_keys, nd.agg_specs, nd.drop_nulls, nd.maintain_order, nd.max_groups
+        )
+    elif k == "Join":
+        in_l: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        in_r: RelTable = _eval_node_with_ctx(plan, nd.inputs[1], ctx, memo_idx, memo_vals, ops, now_ns)
+        out = rel_join(
+            in_l, in_r, nd.join_left_on, nd.join_right_on,
+            nd.join_how, nd.join_suffix, nd.join_nulls_equal,
+            nd.join_validate, nd.join_max_rows, nd.join_coerce
+        )
+    elif k == "Sort":
+        in_s: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        skeys: list[Series] = []
+        ski: int = 0
+        while ski < len(nd.sort_by):
+            skeys.append(in_s.cols[in_s.schema.index_of(nd.sort_by[ski])])
+            ski = ski + 1
+        ord_i: list[int] = stable_sort_indices_multi(skeys, nd.sort_asc, nd.sort_nulls_first)
+        cs_ord: list[Series] = []
+        si2: int = 0
+        while si2 < len(in_s.cols):
+            cs_ord.append(in_s.cols[si2].take(ord_i))
+            si2 = si2 + 1
+        out = RelTable(in_s.schema, cs_ord, in_s.row_count)
+    elif k == "Limit":
+        child_nd: PlanNode = plan.node_by_id(nd.inputs[0])
+        if nd.top_k_fused and child_nd.kind == "Sort":
+            in_tk: RelTable = _eval_node_with_ctx(plan, child_nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+            out = rel_top_k(in_tk, nd.limit_n, child_nd.sort_by, child_nd.sort_asc, child_nd.sort_nulls_first)
+        else:
+            in_lm: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+            take_l: int = nd.limit_n if nd.limit_n < in_lm.row_count else in_lm.row_count
+            out = _slice_rel(in_lm, 0, take_l)
+    elif k == "Slice":
+        in_sl: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        s_off: int = nd.slice_offset if nd.slice_offset < in_sl.row_count else in_sl.row_count
+        s_len: int = nd.slice_length if (s_off + nd.slice_length <= in_sl.row_count) else (in_sl.row_count - s_off)
+        out = _slice_rel(in_sl, s_off, s_len)
+    elif k == "Distinct":
+        in_d: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        out = rel_unique(in_d, nd.distinct_subset, nd.distinct_keep, nd.maintain_order)
+    elif k == "Union":
+        u_ins: list[RelTable] = []
+        ui: int = 0
+        while ui < len(nd.inputs):
+            u_ins.append(_eval_node_with_ctx(plan, nd.inputs[ui], ctx, memo_idx, memo_vals, ops, now_ns))
+            ui = ui + 1
+        out = rel_concat(u_ins, nd.union_how)
+    elif k == "Window":
+        in_wn: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        out = rel_window_apply(in_wn, nd.win_part, nd.win_order, nd.win_asc, nd.win_ops)
+    elif k == "Explode":
+        in_ex: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        lc_opt: df_relational.ListColumn | None = nd.list_col
+        if lc_opt == None:
+            raise PlanError("Explode missing ListColumn")
+        out = rel_explode_list(in_ex, lc_opt)
+    elif k == "Materialize" or k == "Sink":
+        out = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+    elif k == "UdfBarrier":
+        in_u: RelTable = _eval_node_with_ctx(plan, nd.inputs[0], ctx, memo_idx, memo_vals, ops, now_ns)
+        us_opt: df_expr.UdfSpec | None = nd.udf_spec
+        if us_opt == None:
+            raise PlanError("UdfBarrier missing UdfSpec")
+        us: df_expr.UdfSpec = us_opt
+        u_args: list[Series] = []
+        ui2: int = 0
+        while ui2 < len(nd.input_refs):
+            u_args.append(in_u.cols[in_u.schema.index_of(nd.input_refs[ui2])])
+            ui2 = ui2 + 1
+        u_res: Series = us.fn(u_args)
+        if u_res.len() != in_u.row_count:
+            raise ShapeError("UdfBarrier callback returned length mismatch")
+        if not u_res.dtype().equals(us.output_dtype):
+            raise DTypeError("UdfBarrier callback returned dtype mismatch")
+        uf: list[FrameField] = []
+        fi2: int = 0
+        while fi2 < in_u.schema.width():
+            uf.append(in_u.schema.field_at(fi2))
+            fi2 = fi2 + 1
+        uf.append(FrameField(us.name, us.output_dtype, True))
+        out = RelTable(FrameSchema(uf), in_u.cols[:] + [u_res.rename(us.name)], in_u.row_count)
+    else:
+        raise PlanError("unknown plan node kind: '" + k + "'")
+
+    out_b: int = 0
+    bi: int = 0
+    while bi < len(out.cols):
+        out_b = checked_add_nonneg(out_b, out.cols[bi].logical_bytes(), "node_out_bytes")
+        bi = bi + 1
+    ctx.reserve_bytes(out_b, "node_" + k)
+    ops.append(OperatorProfile(nid, k, nd.est_rows, out.row_count, out_b, 0, 0, out_b, 0))
+    if (not nd.side_effects) and k != "UdfBarrier":
+        memo_idx[nid] = len(memo_vals)
+        memo_vals.append(out)
+    return out
+
+def execute_plan_with_context(plan: LogicalPlan, ctx: QueryContext, now_ns: int = 0) -> PlanExecResult:
+    ctx.check_alive(now_ns)
+    eng: str = ctx.options.engine
+    if eng == "streaming_required":
+        sink_s: BatchSink = BatchSink("memory_collect")
+        return execute_plan_streaming(plan, ctx, sink_s, now_ns)
+
+    if eng == "auto":
+        elig: str = check_plan_streaming_eligibility(plan)
+        if elig == "":
+            # Verify no nested operators inside Union before selecting streaming
+            try:
+                _parts: _StreamPipelineParts = _collect_linear_streaming_sources_and_ops(plan)
+                if len(_parts.sources) >= 0:
+                    sink_a: BatchSink = BatchSink("memory_collect")
+                    return execute_plan_streaming(plan, ctx, sink_a, now_ns)
+            except PlanError:
+                pass
+        trace_fb: list[str] = plan.opt_trace[:]
+        trace_fb.append("engine=auto fallback_to_in_memory: " + (elig if elig != "" else "multi-branch DAG"))
+        fb_plan: LogicalPlan = LogicalPlan(
+            plan.nodes, plan.root_id, trace_fb, plan.passes_executed, plan.optimized,
+            plan.physical_mode, plan.physical_batch_rows, plan.physical_workers, plan.cse_reused_nodes
+        )
+        return _execute_in_memory_budgeted(fb_plan, ctx, now_ns)
+
+    return _execute_in_memory_budgeted(plan, ctx, now_ns)
+
+def _execute_in_memory_budgeted(plan: LogicalPlan, ctx: QueryContext, now_ns: int) -> PlanExecResult:
+    memo_idx: dict[int, int] = {}
+    memo_vals: list[RelTable] = []
+    ops: list[OperatorProfile] = []
+    cache_hits: int = 0
+    status_str: str = "completed"
+    out: RelTable = RelTable(plan.collect_schema(), [], 0)
+    try:
+        out = _eval_node_with_ctx(plan, plan.root_id, ctx, memo_idx, memo_vals, ops, now_ns)
+        out_b: int = 0
+        i: int = 0
+        while i < len(out.cols):
+            out_b = checked_add_nonneg(out_b, out.cols[i].logical_bytes(), "in_mem_final")
+            i = i + 1
+        ctx.charge_output(out.row_count, out.schema.width(), out_b, "collect")
+    except CancelledQueryError as ce:
+        if not ctx.options.allow_partial_on_cancel:
+            ctx.close()
+            raise ce
+        status_str = "partial"
+    finally:
+        ctx.close()
+
+    oi: int = 0
+    while oi < len(ops):
+        cache_hits = cache_hits + ops[oi].cache_hits
+        oi = oi + 1
+    prof: ExecutionProfile = ExecutionProfile(
+        plan.optimized, plan.passes_executed, plan.physical_mode,
+        plan.opt_trace[:], 0, ctx.metrics.decoded_columns, ctx.metrics.rows_in, cache_hits, ops,
+        "in_memory", "serial", 1, ctx.metrics.peak_memory_bytes, 0, 0, 0, status_str
+    )
+    return PlanExecResult(out, prof)

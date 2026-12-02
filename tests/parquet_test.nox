@@ -1,0 +1,210 @@
+# tests/parquet_test.nox — Expansion II E2.10 Apache Parquet + Pushdown Tests.
+# Covers pure-Nox Snappy codec & bomb guards, Thrift/magic/footer fuzz bounds, all flat DTypes
+# across Uncompressed/Snappy/GZIP/ZSTD, PyArrow + DuckDB + DataPage V2 corpus reads,
+# conservative NaN-safe row-group pruning + projection pushdown, Hive Parquet dataset scan,
+# negative unsupported fixtures, and hosted atomic I/O safety.
+
+import nox.test
+import nox.fs
+import nox.tempfile
+import nox.decimal
+from nox.decimal import Decimal, parse as dec_parse
+import values
+from values import float_nan, float_inf, float_neg_inf, is_nan, is_inf
+import atlas
+from atlas import (
+    DType, dtype_int8, dtype_int16, dtype_int32, dtype_int64,
+    dtype_uint8, dtype_uint16, dtype_uint32, dtype_uint64,
+    dtype_float64, dtype_bool, dtype_utf8, dtype_binary,
+    dtype_date, dtype_datetime, dtype_decimal,
+    FrameField, FrameSchema, Series, RelTable,
+    col, lit_int, lit_float, lit_str, expr_gt, expr_lt, expr_eq, expr_and,
+    series_ints, series_u64s, series_floats, series_bools, series_strs,
+    series_bytes, series_decimals,
+    series_opt_ints, series_opt_floats, series_opt_bools, series_opt_strs,
+    ParquetLimits, ParquetWriteOptions, ParquetScanOptions,
+    ParquetFileMeta, ParquetReadResult, ParquetScanStats,
+    parquet_supported_features,
+    snappy_compress, snappy_decompress,
+    encode_parquet_bytes, decode_parquet_metadata, decode_parquet_bytes,
+    write_parquet, read_parquet, read_parquet_with_stats, read_parquet_metadata,
+    DatasetScanOptions, DatasetReadResult, read_dataset_frame_with_stats, dataset_pushdown_capabilities,
+    FormatError, UnsupportedFeatureError, ResourceLimitError, CsvImportError
+)
+
+def _make_rt(cols: list[Series]) -> RelTable:
+    fields: list[FrameField] = []
+    nrows: int = cols[0].len() if len(cols) > 0 else 0
+    i: int = 0
+    while i < len(cols):
+        fields.append(FrameField(cols[i].name(), cols[i].dtype(), True))
+        i = i + 1
+    return RelTable(FrameSchema(fields), cols, nrows)
+
+def _col(rt: RelTable, name: str) -> Series:
+    return rt.cols[rt.schema.index_of(name)]
+
+def test_snappy_codec_and_bomb_guard() -> None:
+    raw: list[u8] = []
+    i: int = 0
+    while i < 200:
+        raw.append(u8(65 + (i % 4)))
+        i = i + 1
+    comp: list[u8] = snappy_compress(raw)
+    nox.test.assert_true(len(comp) < len(raw), "Snappy compressed repetitive payload")
+    back: list[u8] = snappy_decompress(comp, 1024, 100.0)
+    nox.test.assert_eq_int(len(raw), len(back), "Snappy roundtrip len == 200")
+    nox.test.assert_eq_int(int(raw[0]), int(back[0]), "Snappy byte 0")
+    nox.test.assert_eq_int(int(raw[199]), int(back[199]), "Snappy byte 199")
+
+    # Bomb guard: max_out smaller than ulen -> ResourceLimitError
+    got_lim: bool = False
+    try:
+        _b: list[u8] = snappy_decompress(comp, 50, 100.0)
+    except ResourceLimitError:
+        got_lim = True
+    nox.test.assert_true(got_lim, "Snappy bomb max_out triggers ResourceLimitError")
+
+def test_supported_features_and_flat_codecs_roundtrip() -> None:
+    feats: dict[str, str] = parquet_supported_features()
+    nox.test.assert_true("Float64" in feats, "Float64 in features")
+    nox.test.assert_true("Pushdown" in feats, "Pushdown in features")
+
+    s_i8: Series = series_opt_ints("i8", [-128, 0, 127], [True, False, True], dtype_int8())
+    s_i32: Series = series_opt_ints("i32", [0, -123456, 2147483647], [False, True, True], dtype_int32())
+    s_i64: Series = series_opt_ints("i64", [-9007199254740993, 0, 9007199254740993], [True, False, True], dtype_int64())
+    s_u64: Series = series_u64s("u64", [u64(0), u64(42), u64(9223372036854775807) + u64(8)])
+    s_f64: Series = series_floats("f64", [-0.0, float_nan(), float_inf()])
+    s_b: Series = series_opt_bools("b", [True, False, False], [True, True, False])
+    s_s: Series = series_opt_strs("s", ["alpha", "", "Şişli"], [True, False, True])
+    s_bin: Series = series_bytes("bin", [[u8(0), u8(1), u8(255)], [u8(65)], [u8(111), u8(107)]])
+    s_d32: Series = series_opt_ints("d32", [19723, 0, -1], [True, False, True], dtype_date())
+    s_ts: Series = series_opt_ints("ts", [1700000000000, 0, -86400000], [True, False, True], dtype_datetime("ms", "UTC"))
+    s_dec: Series = series_decimals("dec", [dec_parse("12345678901234.56"), dec_parse("0.00"), dec_parse("-0.05")], 18, 2)
+
+    rt: RelTable = _make_rt([s_i8, s_i32, s_i64, s_u64, s_f64, s_b, s_s, s_bin, s_d32, s_ts, s_dec])
+
+    for codec in ["uncompressed", "snappy"]:
+        enc: list[u8] = encode_parquet_bytes(rt, ParquetWriteOptions(2, 16, codec, True, True))
+        res: ParquetReadResult = decode_parquet_bytes(enc)
+        nox.test.assert_eq_int(3, res.table.row_count, codec + " rows == 3")
+        nox.test.assert_eq_int(2, res.meta.row_groups[0].num_rows, codec + " RG0 == 2")
+        nox.test.assert_eq_int(-9007199254740993, _col(res.table, "i64").get_int(0), codec + " >2^53 i64")
+        nox.test.assert_true(_col(res.table, "i64").is_null(1), codec + " i64 null")
+        nox.test.assert_true(_col(res.table, "u64").get_u64(2) == (u64(9223372036854775807) + u64(8)), codec + " u64")
+        nox.test.assert_eq_str("Şişli", _col(res.table, "s").get_str(2), codec + " utf8")
+        nox.test.assert_eq_int(-1, _col(res.table, "d32").get_int(2), codec + " Date32")
+        nox.test.assert_eq_str("12345678901234.56", str(_col(res.table, "dec").get_decimal(0)), codec + " Decimal128")
+        nox.test.assert_true(is_nan(_col(res.table, "f64").get_float(1)), codec + " NaN")
+
+def test_pyarrow_duckdb_pruning_and_negative_corpus() -> None:
+    fix_dir: str = "tests/expansion_ii/fixtures/parquet"
+    for fname in ["pyarrow_all_types_snappy.parquet", "pyarrow_gzip.parquet", "pyarrow_zstd.parquet", "pyarrow_v2_datapage.parquet"]:
+        rt_pa: RelTable = read_parquet(fix_dir + "/" + fname)
+        nox.test.assert_eq_int(3, rt_pa.row_count, fname + " rows == 3")
+        nox.test.assert_eq_int(15, rt_pa.schema.width(), fname + " cols == 15")
+        nox.test.assert_eq_int(-9007199254740993, _col(rt_pa, "i64").get_int(0), fname + " >2^53 i64")
+        nox.test.assert_eq_str("Şişli", _col(rt_pa, "s").get_str(2), fname + " UTF-8")
+        nox.test.assert_true(is_nan(_col(rt_pa, "f64").get_float(1)), fname + " NaN")
+
+    # Producer 2: DuckDB
+    rt_dk: RelTable = read_parquet(fix_dir + "/duckdb_producer.parquet")
+    nox.test.assert_eq_int(3, rt_dk.row_count, "DuckDB rows == 3")
+    nox.test.assert_eq_int(9007199254740993, _col(rt_dk, "id").get_int(1), "DuckDB >2^53")
+    nox.test.assert_eq_str("Şişli", _col(rt_dk, "city").get_str(1), "DuckDB UTF-8")
+
+    # Multi-RG pruning + projection pushdown (RG with id >= 60 + NaN RG must remain; early RGs pruned!)
+    pr_res: ParquetReadResult = read_parquet_with_stats(
+        fix_dir + "/pyarrow_multi_rg_pruning.parquet",
+        ParquetScanOptions(["id", "tag"], expr_gt(col("id"), lit_int(65)), True)
+    )
+    nox.test.assert_true(pr_res.stats.row_groups_pruned >= 6, "at least 6 of 9 RGs pruned")
+    nox.test.assert_eq_int(2, pr_res.stats.columns_decoded, "only 2 columns decoded (projection pushdown)")
+    nox.test.assert_eq_int(2, pr_res.table.schema.width(), "projected width == 2")
+    nox.test.assert_true(pr_res.table.row_count >= 14, "matched rows preserved")
+
+    # NaN-safe pruning: score < 5.0 must NOT prune the RG containing NaN!
+    nan_res: ParquetReadResult = read_parquet_with_stats(
+        fix_dir + "/pyarrow_multi_rg_pruning.parquet",
+        ParquetScanOptions(["id", "score"], expr_lt(col("score"), lit_float(5.0)), True)
+    )
+    nox.test.assert_eq_int(6, nan_res.table.row_count, "5 rows from RG0 + 1 row (1.5) from NaN RG")
+    nox.test.assert_true(nan_res.stats.row_groups_pruned >= 7, "RGs 1..7 pruned, RG0 + NaN RG kept")
+
+    # Negative unsupported fixtures -> UnsupportedFeatureError
+    for nf in ["unsupported_f32.parquet", "unsupported_nested_list.parquet", "unsupported_brotli.parquet"]:
+        got_unsup: bool = False
+        try:
+            _u: RelTable = read_parquet(fix_dir + "/" + nf)
+        except UnsupportedFeatureError:
+            got_unsup = True
+        nox.test.assert_true(got_unsup, "UnsupportedFeatureError on " + nf)
+
+def test_corrupt_metadata_and_hosted_hive_dataset() -> None:
+    # Bad magic -> FormatError
+    got_bad: bool = False
+    try:
+        _m: ParquetFileMeta = decode_parquet_metadata([u8(66), u8(65), u8(68), u8(49), u8(0), u8(0), u8(0), u8(0), u8(80), u8(65), u8(82), u8(49)])
+    except FormatError:
+        got_bad = True
+    nox.test.assert_true(got_bad, "bad magic raises FormatError")
+
+    # Encrypted PARE -> UnsupportedFeatureError
+    got_pare: bool = False
+    try:
+        _m2: ParquetFileMeta = decode_parquet_metadata([u8(80), u8(65), u8(82), u8(69), u8(0), u8(0), u8(0), u8(0), u8(80), u8(65), u8(82), u8(69)])
+    except UnsupportedFeatureError:
+        got_pare = True
+    nox.test.assert_true(got_pare, "PARE raises UnsupportedFeatureError")
+
+    # Tiny max_footer_bytes -> ResourceLimitError
+    rt: RelTable = _make_rt([series_ints("x", [1, 2, 3])])
+    valid_pq: list[u8] = encode_parquet_bytes(rt)
+    tiny_lim: ParquetLimits = ParquetLimits(8, 1000, 16, 16, 1024, 10.0, 8)
+    got_lim: bool = False
+    try:
+        _m3: ParquetFileMeta = decode_parquet_metadata(valid_pq, tiny_lim)
+    except ResourceLimitError:
+        got_lim = True
+    nox.test.assert_true(got_lim, "footer > max_footer_bytes raises ResourceLimitError")
+
+    # Hosted atomic I/O + Hive dataset scan
+    tmp: str = nox.tempfile.mkdtemp("atlas_pq_test_")
+    try:
+        nox.fs.create_dir_all(tmp + "/ds/region=TR")
+        nox.fs.create_dir_all(tmp + "/ds/region=EU")
+        rt_tr: RelTable = _make_rt([series_ints("id", [1, 2]), series_floats("amt", [50.0, 150.0])])
+        rt_eu: RelTable = _make_rt([series_ints("id", [3]), series_floats("amt", [300.0])])
+        _w1: int = write_parquet(rt_tr, "ds/region=TR/part0.parquet", ParquetWriteOptions(65536, 16384, "gzip", True, True, False, tmp))
+        _w2: int = write_parquet(rt_eu, "ds/region=EU/part0.parquet", ParquetWriteOptions(65536, 16384, "zstd", True, True, False, tmp))
+
+        # overwrite=False must fail
+        got_ow: bool = False
+        try:
+            _w3: int = write_parquet(rt_tr, "ds/region=TR/part0.parquet", ParquetWriteOptions(65536, 16384, "snappy", True, True, False, tmp))
+        except CsvImportError:
+            got_ow = True
+        nox.test.assert_true(got_ow, "overwrite=False refuses overwrite")
+
+        caps: dict[str, bool] = dataset_pushdown_capabilities("parquet")
+        nox.test.assert_true(caps["columnar_rowgroup_skip"], "parquet dataset supports rowgroup skip")
+
+        ds_res: DatasetReadResult = read_dataset_frame_with_stats(
+            DatasetScanOptions(
+                tmp + "/ds", "*.parquet", "parquet", True, 100, True,
+                None, {"region": "TR"}, ["id", "amt", "region"],
+                expr_gt(col("amt"), lit_float(100.0))
+            )
+        )
+        nox.test.assert_eq_int(1, ds_res.stats.files_pruned, "EU partition pruned")
+        nox.test.assert_eq_int(1, ds_res.table.row_count, "TR filtered rows == 1")
+        nox.test.assert_eq_int(2, _col(ds_res.table, "id").get_int(0), "TR filtered id == 2")
+        nox.test.assert_eq_str("TR", _col(ds_res.table, "region").get_str(0), "Hive region == TR")
+    finally:
+        nox.fs.remove_dir_all(tmp)
+
+test_snappy_codec_and_bomb_guard()
+test_supported_features_and_flat_codecs_roundtrip()
+test_pyarrow_duckdb_pruning_and_negative_corpus()
+test_corrupt_metadata_and_hosted_hive_dataset()
+print("parquet_test passed")

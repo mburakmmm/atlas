@@ -1,0 +1,77 @@
+# examples/streaming_parallel_workflow.nox — Atlas Expansion II E2.5 Streaming + Parallel Execution Workflow.
+# Demonstrates bounded-memory streaming sink execution alongside shared-nothing TaskGroup parallel aggregation.
+
+import nox.thread
+import atlas
+from atlas import (
+    DataFrame, RelTable, GroupAggSpec,
+    series_ints, series_floats, series_strs, dataframe_from_series,
+    col, lit_int, expr_mul, expr_gt, expr_sum, expr_mean, expr_count,
+    LazyFrame, lazy_frame, optimize_plan, LogicalPlan, ExecutionProfile,
+    ExecutionOptions, QueryContext, BatchSink, ParallelPlanResult,
+    collect_parallel_async
+)
+
+def _build_orders(n: int) -> DataFrame:
+    regions: list[str] = [""] * n
+    amts: list[int] = [0] * n
+    scores: list[float] = [0.0] * n
+    i: int = 0
+    while i < n:
+        regions[i] = "R" + str(i % 8)
+        amts[i] = ((i * 29) % 500) + 10
+        scores[i] = float((i * 13) % 100) + 0.5
+        i = i + 1
+    return dataframe_from_series([
+        series_strs("region", regions),
+        series_ints("amt", amts),
+        series_floats("score", scores)
+    ])
+
+df: DataFrame = _build_orders(60000)
+
+# 1. Bounded-RAM Pull Streaming Sink (256 KiB cap, 2048-row batches)
+opts_stream: ExecutionOptions = ExecutionOptions(
+    262144, 0, 0, 0, 0, 1, 2048, 8388608, 0, True, False, "", True, "streaming_required"
+)
+lf_stream: LazyFrame = (
+    lazy_frame(df)
+    .filter(expr_gt(col("amt"), lit_int(250)))
+    .with_columns([expr_mul(col("amt"), lit_int(2)).alias("scaled_amt")])
+    .select([col("region"), col("scaled_amt")])
+)
+sink_agg: BatchSink = BatchSink("count_sum_agg", "scaled_amt")
+prof_stream: ExecutionProfile = lf_stream.sink_streaming(sink_agg, opts_stream)
+res_stream: RelTable = sink_agg.finish(QueryContext(opts_stream))
+
+print("=== E2.5 Streaming Sink Profile ===")
+print("engine_used=" + prof_stream.engine_used + " batches=" + str(prof_stream.batches_processed))
+print("peak_tracked_bytes=" + str(prof_stream.peak_tracked_bytes) + " status=" + prof_stream.status)
+print("filtered_rows=" + str(res_stream.cols[0].get_int(0)) + " scaled_sum=" + str(res_stream.cols[1].get_int(0)))
+
+# 2. Shared-Nothing Parallel GroupBy (4 workers, min_parallel_rows=5000)
+async def _run_parallel_summary() -> None:
+    df_local: DataFrame = _build_orders(60000)
+    plan_gb: LogicalPlan = optimize_plan(
+        lazy_frame(df_local)
+        .filter(expr_gt(col("amt"), lit_int(100)))
+        .group_by(["region"])
+        .agg([
+            expr_sum(col("amt")).alias("sum_amt"),
+            expr_mean(col("score")).alias("mean_score"),
+            expr_count(col("amt")).alias("cnt")
+        ])
+        .logical_plan()
+    )
+    opts_par: ExecutionOptions = ExecutionOptions(
+        134217728, 0, 0, 0, 0, 4, 8192, 8388608, 0, True, False, "", True, "auto", 5000
+    )
+    ctx_par: QueryContext = QueryContext(opts_par, 1)
+    par_res: ParallelPlanResult = await (spawn collect_parallel_async(plan_gb, ctx_par, "auto"))
+    print("=== E2.5 Parallel GroupBy Profile ===")
+    print("backend=" + par_res.profile.backend_reported + " workers=" + str(par_res.profile.actual_workers))
+    print("clone_bytes=" + str(par_res.profile.isolation_clone_bytes) + " clone_ns=" + str(par_res.profile.isolation_clone_ns))
+    print("groups=" + str(par_res.table.row_count) + " r0_cnt=" + str(par_res.table.cols[3].get_int(0)))
+
+nox.thread.pool_run(4, _run_parallel_summary)
+print("streaming_parallel_workflow completed")

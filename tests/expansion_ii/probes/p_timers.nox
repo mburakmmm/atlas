@@ -1,0 +1,33 @@
+# P-TIMERS probe: monotonic_ns, Instant, cooperative Task.cancel + checkpoint
+import nox.time
+import nox.tasks
+
+async def cancellable_loop() -> int:
+    i: int = 0
+    while i < 1000000:
+        nox.tasks.checkpoint()
+        nox.time.sleep_ms(1)
+        i = i + 1
+    return i
+
+async def run_probe() -> None:
+    t0: int = nox.time.monotonic_ns()
+    inst: nox.time.Instant = nox.time.instant_now()
+    nox.time.sleep_ms(5)
+    t1: int = nox.time.monotonic_ns()
+    elapsed: int = inst.elapsed_ms()
+    assert t1 >= t0, "monotonic_ns went backwards"
+    assert elapsed >= 1, "Instant elapsed_ms too small: " + str(elapsed)
+
+    tsk: Task[int] = spawn cancellable_loop()
+    nox.time.sleep_ms(3)
+    tsk.cancel()
+    cancelled: bool = False
+    try:
+        _r: int = await tsk
+    except CancelledError:
+        cancelled = True
+    assert cancelled, "Task cooperative cancel failed"
+    print("P-TIMERS OK")
+
+await spawn run_probe()

@@ -1,0 +1,79 @@
+{
+  "benchmark": "e2_7_temporal_window_stats",
+  "timestamp_utc": "2026-11-23T06:13:27.468764+00:00",
+  "noxc_version": "",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "results": [
+    {
+      "mode": "roll_mean_w64",
+      "rows": 100000,
+      "min_ms": 262.149,
+      "median_ms": 262.927,
+      "p95_ms": 264.747,
+      "max_ms": 264.747,
+      "os_peak_rss_bytes": 8241152,
+      "checksum": 247313437
+    },
+    {
+      "mode": "roll_min_w1024",
+      "rows": 100000,
+      "min_ms": 14.44,
+      "median_ms": 14.75,
+      "p95_ms": 15.352,
+      "max_ms": 15.352,
+      "os_peak_rss_bytes": 8159232,
+      "checksum": 0
+    },
+    {
+      "mode": "ewm_mean",
+      "rows": 100000,
+      "min_ms": 5.295,
+      "median_ms": 5.405,
+      "p95_ms": 5.514,
+      "max_ms": 5.514,
+      "os_peak_rss_bytes": 8175616,
+      "checksum": 902882869
+    },
+    {
+      "mode": "resample_10s",
+      "rows": 100000,
+      "min_ms": 11.179,
+      "median_ms": 11.559,
+      "p95_ms": 11.85,
+      "max_ms": 11.85,
+      "os_peak_rss_bytes": 21921792,
+      "checksum": 130291883
+    },
+    {
+      "mode": "asof_ex",
+      "rows": 50000,
+      "min_ms": 42.918,
+      "median_ms": 43.15,
+      "p95_ms": 44.29,
+      "max_ms": 44.29,
+      "os_peak_rss_bytes": 15728640,
+      "checksum": 518955297
+    },
+    {
+      "mode": "corr_pearson",
+      "rows": 50000,
+      "min_ms": 97.339,
+      "median_ms": 97.639,
+      "p95_ms": 99.274,
+      "max_ms": 99.274,
+      "os_peak_rss_bytes": 11812864,
+      "checksum": 212084442
+    },
+    {
+      "mode": "corr_spearman",
+      "rows": 50000,
+      "min_ms": 158.902,
+      "median_ms": 159.487,
+      "p95_ms": 159.893,
+      "max_ms": 159.893,
+      "os_peak_rss_bytes": 12173312,
+      "checksum": 212084442
+    }
+  ]
+}

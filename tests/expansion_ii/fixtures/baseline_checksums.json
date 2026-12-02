@@ -1,0 +1,13 @@
+{
+  "version": "1.2.0",
+  "git_head": "bf5336f5ad2d0c3c43b90f930dec2c5c8a2db1be",
+  "noxc_version": "noxc 2.2.38",
+  "checksums_llvm_qbe_verified": {
+    "numeric_1k": 655890,
+    "groupby_1k": 499510,
+    "window_1k": 24744750,
+    "parallel_1k": 468135,
+    "csv_500": 8739,
+    "json_500": 24221
+  }
+}

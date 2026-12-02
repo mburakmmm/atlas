@@ -1,0 +1,1126 @@
+# df_window_ext.nox — Expansion II E2.7 Freestanding Row & Time Rolling Windows, EWM,
+# Shift / Diff / PctChange, Limited Partition FFill/BFill & Bounded Quadratic Guards.
+# Pure Nox, 100% --profile freestanding & wasm32-wasi portable (does not alter legacy WindowContext).
+
+__all__: list[str] = [
+    "series_rolling", "series_rolling_time",
+    "series_shift", "series_diff", "series_pct_change",
+    "series_ewm_mean", "series_ffill", "series_bfill",
+    "rel_partition_fill", "rel_partition_rolling"
+]
+
+import nox.mathx
+import nox.decimal
+from nox.decimal import Decimal
+import errors
+from errors import DTypeError, ColumnNotFoundError, ShapeError, SortError, ResourceLimitError
+import values
+from values import is_nan, float_nan, checked_add_int64, checked_sub_int64
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema,
+    checked_mul_nonneg,
+    dtype_int64, dtype_float64, dtype_utf8, dtype_decimal
+)
+import df_array
+from df_array import (
+    ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, FloatColumnBuilder, BoolColumnBuilder, Utf8ColumnBuilder, DecimalColumnBuilder
+)
+import df_series
+from df_series import Series, series_from_chunked, series_all_null
+import df_kernels
+from df_kernels import stable_sort_indices_multi
+import df_hash
+from df_hash import canonical_composite_key
+import df_groupby
+from df_groupby import RelTable
+
+def _abs_f_w(x: float) -> float:
+    return -x if x < 0.0 else x
+
+def _val_f_w(s: Series, row: int) -> float:
+    if s.dtype().id_code() == 11:
+        return s.get_float(row)
+    return float(s.get_int(row))
+
+def _sort_floats_asc(vals: list[float]) -> list[float]:
+    arr: list[float] = vals[:]
+    n: int = len(arr)
+    # Insertion sort for small windows; bottom-up merge sort if larger
+    if n <= 32:
+        i: int = 1
+        while i < n:
+            cur: float = arr[i]
+            j: int = i - 1
+            while j >= 0 and arr[j] > cur:
+                arr[j + 1] = arr[j]
+                j = j - 1
+            arr[j + 1] = cur
+            i = i + 1
+        return arr
+    tmp: list[float] = [0.0] * n
+    width: int = 1
+    while width < n:
+        left: int = 0
+        while left < n:
+            mid: int = left + width
+            if mid > n:
+                mid = n
+            right: int = left + width * 2
+            if right > n:
+                right = n
+            l_i: int = left
+            r_i: int = mid
+            k_i: int = left
+            while l_i < mid and r_i < right:
+                if arr[l_i] <= arr[r_i]:
+                    tmp[k_i] = arr[l_i]
+                    l_i = l_i + 1
+                else:
+                    tmp[k_i] = arr[r_i]
+                    r_i = r_i + 1
+                k_i = k_i + 1
+            while l_i < mid:
+                tmp[k_i] = arr[l_i]
+                l_i = l_i + 1
+                k_i = k_i + 1
+            while r_i < right:
+                tmp[k_i] = arr[r_i]
+                r_i = r_i + 1
+                k_i = k_i + 1
+            c_i: int = left
+            while c_i < right:
+                arr[c_i] = tmp[c_i]
+                c_i = c_i + 1
+            left = left + width * 2
+        width = width * 2
+    return arr
+
+def _compute_window_float(s: Series, lo: int, hi: int, op: str, min_periods: int, ddof: int, q: float, out_has: list[bool], idx_out: int) -> float:
+    """Computes Neumaier sum, Welford var/std, exact linear quantile over s[lo..hi]."""
+    valid_cnt: int = 0
+    sum_f: float = 0.0
+    comp_f: float = 0.0
+    mean_w: float = 0.0
+    m2_w: float = 0.0
+    has_nan_v: bool = False
+    vals_q: list[float] = []
+
+    j: int = lo
+    while j <= hi:
+        if s.is_valid(j):
+            x: float = _val_f_w(s, j)
+            valid_cnt = valid_cnt + 1
+            if is_nan(x):
+                has_nan_v = True
+            else:
+                if op == "quantile":
+                    vals_q.append(x)
+                # Neumaier summation
+                t: float = sum_f + x
+                if _abs_f_w(sum_f) >= _abs_f_w(x):
+                    comp_f = comp_f + ((sum_f - t) + x)
+                else:
+                    comp_f = comp_f + ((x - t) + sum_f)
+                sum_f = t
+                # Welford online variance
+                delta: float = x - mean_w
+                mean_w = mean_w + (delta / float(valid_cnt))
+                m2_w = m2_w + delta * (x - mean_w)
+        j = j + 1
+
+    if valid_cnt < min_periods:
+        out_has[idx_out] = False
+        return 0.0
+    out_has[idx_out] = True
+    if op == "count":
+        return float(valid_cnt)
+    if has_nan_v or valid_cnt == 0:
+        if valid_cnt == 0:
+            out_has[idx_out] = False
+            return 0.0
+        return float_nan()
+    tot: float = sum_f + comp_f
+    if op == "sum":
+        return tot
+    if op == "mean":
+        return tot / float(valid_cnt)
+    if op == "variance":
+        if valid_cnt <= ddof:
+            out_has[idx_out] = False
+            return 0.0
+        v_r: float = m2_w / float(valid_cnt - ddof)
+        return 0.0 if v_r < 0.0 else v_r
+    if op == "std":
+        if valid_cnt <= ddof:
+            out_has[idx_out] = False
+            return 0.0
+        v_s: float = m2_w / float(valid_cnt - ddof)
+        return 0.0 if v_s < 0.0 else nox.mathx.sqrt(v_s)
+    # quantile (linear interpolation)
+    sv: list[float] = _sort_floats_asc(vals_q)
+    nv: int = len(sv)
+    if nv == 1:
+        return sv[0]
+    pos: float = q * float(nv - 1)
+    lo_q: int = int(pos)
+    hi_q: int = lo_q + 1
+    if hi_q >= nv:
+        return sv[nv - 1]
+    frac: float = pos - float(lo_q)
+    return sv[lo_q] + (sv[hi_q] - sv[lo_q]) * frac
+
+def _rolling_extrema_row_linear(s: Series, window_size: int, op: str, min_periods: int, center: bool) -> Series:
+    """O(n) monotonic deque rolling min/max (trailing or centered)."""
+    n: int = s.len()
+    want_min: bool = (op == "min")
+    if not center:
+        is_int: bool = s.dtype().is_signed_int() or (s.dtype().is_unsigned_int() and s.dtype().id_code() != 9)
+        fb: FloatColumnBuilder = FloatColumnBuilder(0 if is_int else n)
+        ib: IntColumnBuilder = IntColumnBuilder(s.dtype() if is_int else dtype_int64(), n if is_int else 0)
+        dq: list[int] = []
+        dq_head: int = 0
+        nan_dq: list[int] = []
+        nan_head: int = 0
+        valid_in_win: int = 0
+        i: int = 0
+        while i < n:
+            old_idx: int = i - window_size
+            if old_idx >= 0 and s.is_valid(old_idx):
+                valid_in_win = valid_in_win - 1
+            while dq_head < len(dq) and dq[dq_head] <= old_idx:
+                dq_head = dq_head + 1
+            while nan_head < len(nan_dq) and nan_dq[nan_head] <= old_idx:
+                nan_head = nan_head + 1
+            if s.is_valid(i):
+                valid_in_win = valid_in_win + 1
+                if is_int:
+                    vi: int = s.get_int(i)
+                    while dq_head < len(dq):
+                        back: int = s.get_int(dq[len(dq) - 1])
+                        if (want_min and back >= vi) or ((not want_min) and back <= vi):
+                            _pop_d: int = dq.pop()
+                        else:
+                            break
+                    dq.append(i)
+                else:
+                    vf: float = _val_f_w(s, i)
+                    if is_nan(vf):
+                        nan_dq.append(i)
+                    else:
+                        while dq_head < len(dq):
+                            back_f: float = _val_f_w(s, dq[len(dq) - 1])
+                            if (want_min and back_f >= vf) or ((not want_min) and back_f <= vf):
+                                _pop_df: int = dq.pop()
+                            else:
+                                break
+                        dq.append(i)
+            # Periodically compact dq_head to keep O(n) space
+            if dq_head > 1024 and dq_head * 2 >= len(dq):
+                dq = dq[dq_head:len(dq)]
+                dq_head = 0
+            if valid_in_win < min_periods:
+                if is_int:
+                    ib.append_null()
+                else:
+                    fb.append_null()
+            elif nan_head < len(nan_dq):
+                fb.append_float(float_nan())
+            else:
+                win_idx: int = dq[dq_head]
+                if is_int:
+                    ib.append_int(s.get_int(win_idx))
+                else:
+                    fb.append_float(_val_f_w(s, win_idx))
+            i = i + 1
+        if is_int:
+            return series_from_chunked(s.name(), ChunkedArray(s.dtype(), [ib.finish()]).rechunk(default_chunk_rows()))
+        return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+    # Centered window shifts trailing index by right_pad = window_size // 2
+    left_pad: int = (window_size - 1) // 2
+    right_pad: int = window_size // 2
+    is_int_c: bool = s.dtype().is_signed_int() or (s.dtype().is_unsigned_int() and s.dtype().id_code() != 9)
+    ib_c: IntColumnBuilder = IntColumnBuilder(s.dtype() if is_int_c else dtype_int64(), n if is_int_c else 0)
+    fb_c: FloatColumnBuilder = FloatColumnBuilder(0 if is_int_c else n)
+    i2: int = 0
+    # Use O(n) sliding window over [max(0, i-left_pad), min(n-1, i+right_pad)]
+    dq2: list[int] = []
+    h2: int = 0
+    nan2: list[int] = []
+    nh2: int = 0
+    vc2: int = 0
+    lo_cur: int = 0
+    hi_cur: int = -1
+    while i2 < n:
+        t_lo: int = i2 - left_pad
+        if t_lo < 0:
+            t_lo = 0
+        t_hi: int = i2 + right_pad
+        if t_hi >= n:
+            t_hi = n - 1
+        while hi_cur < t_hi:
+            hi_cur = hi_cur + 1
+            if s.is_valid(hi_cur):
+                vc2 = vc2 + 1
+                if is_int_c:
+                    vi2: int = s.get_int(hi_cur)
+                    while h2 < len(dq2):
+                        bk2: int = s.get_int(dq2[len(dq2) - 1])
+                        if (want_min and bk2 >= vi2) or ((not want_min) and bk2 <= vi2):
+                            _p2: int = dq2.pop()
+                        else:
+                            break
+                    dq2.append(hi_cur)
+                else:
+                    vf2: float = _val_f_w(s, hi_cur)
+                    if is_nan(vf2):
+                        nan2.append(hi_cur)
+                    else:
+                        while h2 < len(dq2):
+                            bkf2: float = _val_f_w(s, dq2[len(dq2) - 1])
+                            if (want_min and bkf2 >= vf2) or ((not want_min) and bkf2 <= vf2):
+                                _pf2: int = dq2.pop()
+                            else:
+                                break
+                        dq2.append(hi_cur)
+        while lo_cur < t_lo:
+            if s.is_valid(lo_cur):
+                vc2 = vc2 - 1
+            lo_cur = lo_cur + 1
+        while h2 < len(dq2) and dq2[h2] < t_lo:
+            h2 = h2 + 1
+        while nh2 < len(nan2) and nan2[nh2] < t_lo:
+            nh2 = nh2 + 1
+        if vc2 < min_periods:
+            if is_int_c:
+                ib_c.append_null()
+            else:
+                fb_c.append_null()
+        elif nh2 < len(nan2):
+            fb_c.append_float(float_nan())
+        else:
+            w2: int = dq2[h2]
+            if is_int_c:
+                ib_c.append_int(s.get_int(w2))
+            else:
+                fb_c.append_float(_val_f_w(s, w2))
+        i2 = i2 + 1
+    if is_int_c:
+        return series_from_chunked(s.name(), ChunkedArray(s.dtype(), [ib_c.finish()]).rechunk(default_chunk_rows()))
+    return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb_c.finish()]).rechunk(default_chunk_rows()))
+
+def _rolling_count_linear(s: Series, window_size: int, min_periods: int, center: bool) -> Series:
+    n: int = s.len()
+    ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+    left_pad: int = (window_size - 1) if not center else ((window_size - 1) // 2)
+    right_pad: int = 0 if not center else (window_size // 2)
+    lo_cur: int = 0
+    hi_cur: int = -1
+    vc: int = 0
+    i: int = 0
+    while i < n:
+        t_lo: int = i - left_pad
+        if t_lo < 0:
+            t_lo = 0
+        t_hi: int = i + right_pad
+        if t_hi >= n:
+            t_hi = n - 1
+        while hi_cur < t_hi:
+            hi_cur = hi_cur + 1
+            if s.is_valid(hi_cur):
+                vc = vc + 1
+        while lo_cur < t_lo:
+            if s.is_valid(lo_cur):
+                vc = vc - 1
+            lo_cur = lo_cur + 1
+        if vc < min_periods:
+            ib.append_null()
+        else:
+            ib.append_int(vc)
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+
+def _rolling_decimal_sum_extrema(s: Series, window_size: int, op: str, min_periods: int, center: bool, max_quadratic_ops: int) -> Series:
+    n: int = s.len()
+    work: int = checked_mul_nonneg(n, window_size, "series_rolling.decimal_work")
+    if max_quadratic_ops > 0 and work > max_quadratic_ops:
+        raise ResourceLimitError("decimal rolling work " + str(work) + " exceeds max_quadratic_ops=" + str(max_quadratic_ops))
+    dt: DType = s.dtype()
+    db: DecimalColumnBuilder = DecimalColumnBuilder(dt, n)
+    left_pad: int = (window_size - 1) if not center else ((window_size - 1) // 2)
+    right_pad: int = 0 if not center else (window_size // 2)
+    i: int = 0
+    while i < n:
+        lo: int = i - left_pad
+        if lo < 0:
+            lo = 0
+        hi: int = i + right_pad
+        if hi >= n:
+            hi = n - 1
+        vc: int = 0
+        acc: Decimal = nox.decimal.from_int(0)
+        ext: Decimal = nox.decimal.from_int(0)
+        has_ext: bool = False
+        j: int = lo
+        while j <= hi:
+            if s.is_valid(j):
+                dv: Decimal = s.get_decimal(j)
+                vc = vc + 1
+                if op == "sum":
+                    acc = acc + dv
+                elif not has_ext:
+                    ext = dv
+                    has_ext = True
+                elif (op == "min" and dv < ext) or (op == "max" and dv > ext):
+                    ext = dv
+            j = j + 1
+        if vc < min_periods or vc == 0:
+            db.append_null()
+        elif op == "sum":
+            db.append_decimal(acc)
+        else:
+            db.append_decimal(ext)
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+
+def series_rolling(
+    s: Series,
+    window_size: int,
+    op: str,
+    min_periods: int = 1,
+    center: bool = False,
+    ddof: int = 1,
+    q: float = 0.5,
+    max_quadratic_ops: int = 20000000
+) -> Series:
+    """Row-count rolling aggregation supporting count/sum/mean/min/max/variance/std/quantile."""
+    if window_size <= 0:
+        raise ShapeError("series_rolling window_size must be >= 1, got: " + str(window_size))
+    if min_periods < 0:
+        raise ShapeError("series_rolling min_periods cannot be negative")
+    if ddof < 0:
+        raise DTypeError("series_rolling ddof cannot be negative")
+    if q < 0.0 or q > 1.0 or is_nan(q):
+        raise DTypeError("series_rolling quantile q must be in [0.0, 1.0]")
+    if (
+        op != "count" and op != "sum" and op != "mean"
+        and op != "min" and op != "max"
+        and op != "variance" and op != "std" and op != "quantile"
+    ):
+        raise DTypeError("unsupported rolling op: '" + op + "'")
+
+    dt: DType = s.dtype()
+    if not dt.is_numeric():
+        if op == "count":
+            pass
+        else:
+            raise DTypeError("series_rolling op '" + op + "' requires numeric series, got: " + dt.name())
+    if op == "count":
+        return _rolling_count_linear(s, window_size, min_periods, center)
+
+    if dt.id_code() == 16:
+        if op == "sum" or op == "min" or op == "max":
+            return _rolling_decimal_sum_extrema(s, window_size, op, min_periods, center, max_quadratic_ops)
+        raise DTypeError("Decimal rolling supports count/sum/min/max (explicit conversion required for float mean/std)")
+
+    if op == "min" or op == "max":
+        return _rolling_extrema_row_linear(s, window_size, op, min_periods, center)
+
+    n: int = s.len()
+    work_est: int = checked_mul_nonneg(n, window_size, "series_rolling.work_est")
+    if max_quadratic_ops > 0 and work_est > max_quadratic_ops:
+        raise ResourceLimitError(
+            "rolling op '" + op + "' window cost " + str(work_est) + " exceeds max_quadratic_ops=" + str(max_quadratic_ops)
+        )
+
+    left_pad: int = (window_size - 1) if not center else ((window_size - 1) // 2)
+    right_pad: int = 0 if not center else (window_size // 2)
+    is_int_sum: bool = (op == "sum") and (dt.is_signed_int() or (dt.is_unsigned_int() and dt.id_code() != 9))
+    if is_int_sum:
+        ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+        i_s: int = 0
+        while i_s < n:
+            lo_s: int = i_s - left_pad
+            if lo_s < 0:
+                lo_s = 0
+            hi_s: int = i_s + right_pad
+            if hi_s >= n:
+                hi_s = n - 1
+            vc_s: int = 0
+            acc_i: int = 0
+            js: int = lo_s
+            while js <= hi_s:
+                if s.is_valid(js):
+                    vc_s = vc_s + 1
+                    acc_i = checked_add_int64(acc_i, s.get_int(js), "series_rolling.int_sum")
+                js = js + 1
+            if vc_s < min_periods or vc_s == 0:
+                ib.append_null()
+            else:
+                ib.append_int(acc_i)
+            i_s = i_s + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+
+    out_has: list[bool] = [False] * n
+    fb: FloatColumnBuilder = FloatColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        lo: int = i - left_pad
+        if lo < 0:
+            lo = 0
+        hi: int = i + right_pad
+        if hi >= n:
+            hi = n - 1
+        fv: float = _compute_window_float(s, lo, hi, op, min_periods, ddof, q, out_has, i)
+        if out_has[i]:
+            fb.append_float(fv)
+        else:
+            fb.append_null()
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+def series_rolling_time(
+    time_s: Series,
+    val_s: Series,
+    window_duration: int,
+    op: str,
+    min_periods: int = 1,
+    closed: str = "both",
+    ddof: int = 1,
+    q: float = 0.5,
+    max_quadratic_ops: int = 20000000
+) -> Series:
+    """Time-based rolling window on sorted ascending temporal/integer `time_s` with explicit boundary closure."""
+    if time_s.len() != val_s.len():
+        raise ShapeError("series_rolling_time length mismatch: " + str(time_s.len()) + " vs " + str(val_s.len()))
+    if window_duration < 0:
+        raise ShapeError("series_rolling_time window_duration cannot be negative")
+    if closed != "both" and closed != "left" and closed != "right" and closed != "neither":
+        raise DTypeError("series_rolling_time closed must be both/left/right/neither, got: '" + closed + "'")
+    tdt: DType = time_s.dtype()
+    if not (tdt.is_temporal() or tdt.is_signed_int()):
+        raise DTypeError("series_rolling_time requires Date/DateTime/Duration/Int64 time series")
+    vdt: DType = val_s.dtype()
+    if not vdt.is_numeric() and op != "count":
+        raise DTypeError("series_rolling_time op '" + op + "' requires numeric val_s")
+    if (
+        op != "count" and op != "sum" and op != "mean"
+        and op != "min" and op != "max"
+        and op != "variance" and op != "std" and op != "quantile"
+    ):
+        raise DTypeError("unsupported rolling op: '" + op + "'")
+
+    n: int = time_s.len()
+    i_chk: int = 0
+    while i_chk < n:
+        if time_s.is_null(i_chk):
+            raise DTypeError("series_rolling_time time_s cannot contain nulls")
+        if i_chk > 0 and time_s.get_int(i_chk) < time_s.get_int(i_chk - 1):
+            raise SortError("series_rolling_time requires ascending sorted time_s")
+        i_chk = i_chk + 1
+
+    # Two-pointer range [lo, hi] per i
+    inc_left: bool = (closed == "both" or closed == "left")
+    inc_right: bool = (closed == "both" or closed == "right")
+
+    if op == "count":
+        ib_c: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+        lo_c: int = 0
+        hi_c: int = -1
+        vc_c: int = 0
+        i_c: int = 0
+        while i_c < n:
+            tc: int = time_s.get_int(i_c)
+            lb_c: int = tc - window_duration
+            while hi_c + 1 < n:
+                tn: int = time_s.get_int(hi_c + 1)
+                if (tn < tc) or (inc_right and tn == tc):
+                    hi_c = hi_c + 1
+                    if val_s.is_valid(hi_c):
+                        vc_c = vc_c + 1
+                else:
+                    break
+            while lo_c <= hi_c:
+                tl: int = time_s.get_int(lo_c)
+                if tl < lb_c or ((not inc_left) and tl == lb_c):
+                    if val_s.is_valid(lo_c):
+                        vc_c = vc_c - 1
+                    lo_c = lo_c + 1
+                else:
+                    break
+            if vc_c < min_periods:
+                ib_c.append_null()
+            else:
+                ib_c.append_int(vc_c)
+            i_c = i_c + 1
+        return series_from_chunked(val_s.name(), ChunkedArray(dtype_int64(), [ib_c.finish()]).rechunk(default_chunk_rows()))
+
+    is_int_sum: bool = (op == "sum" or op == "min" or op == "max") and (vdt.is_signed_int() or (vdt.is_unsigned_int() and vdt.id_code() != 9))
+    ib_o: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+    fb_o: FloatColumnBuilder = FloatColumnBuilder(n)
+    out_has: list[bool] = [False] * n
+
+    lo_p: int = 0
+    hi_p: int = -1
+    work_acc: int = 0
+    i: int = 0
+    while i < n:
+        t_cur: int = time_s.get_int(i)
+        low_bound: int = t_cur - window_duration
+        while hi_p + 1 < n:
+            tn2: int = time_s.get_int(hi_p + 1)
+            if (tn2 < t_cur) or (inc_right and tn2 == t_cur):
+                hi_p = hi_p + 1
+            else:
+                break
+        while lo_p <= hi_p:
+            tl2: int = time_s.get_int(lo_p)
+            if tl2 < low_bound or ((not inc_left) and tl2 == low_bound):
+                lo_p = lo_p + 1
+            else:
+                break
+        wlen: int = (hi_p - lo_p + 1) if hi_p >= lo_p else 0
+        work_acc = work_acc + wlen
+        if max_quadratic_ops > 0 and work_acc > max_quadratic_ops:
+            raise ResourceLimitError("time rolling work " + str(work_acc) + " exceeds max_quadratic_ops=" + str(max_quadratic_ops))
+
+        if is_int_sum and op != "min" and op != "max":
+            vc_i: int = 0
+            acc_i: int = 0
+            ji: int = lo_p
+            while ji <= hi_p:
+                if val_s.is_valid(ji):
+                    vc_i = vc_i + 1
+                    acc_i = checked_add_int64(acc_i, val_s.get_int(ji), "rolling_time.int_sum")
+                ji = ji + 1
+            if vc_i < min_periods or vc_i == 0:
+                ib_o.append_null()
+            else:
+                ib_o.append_int(acc_i)
+        elif op == "min" or op == "max":
+            vc_e: int = 0
+            has_nan_e: bool = False
+            has_e: bool = False
+            best_i: int = 0
+            best_f: float = 0.0
+            je: int = lo_p
+            while je <= hi_p:
+                if val_s.is_valid(je):
+                    vc_e = vc_e + 1
+                    if is_int_sum:
+                        xi: int = val_s.get_int(je)
+                        if (not has_e) or (op == "min" and xi < best_i) or (op == "max" and xi > best_i):
+                            best_i = xi
+                            has_e = True
+                    else:
+                        xf: float = _val_f_w(val_s, je)
+                        if is_nan(xf):
+                            has_nan_e = True
+                        elif (not has_e) or (op == "min" and xf < best_f) or (op == "max" and xf > best_f):
+                            best_f = xf
+                            has_e = True
+                je = je + 1
+            if vc_e < min_periods or vc_e == 0:
+                if is_int_sum:
+                    ib_o.append_null()
+                else:
+                    fb_o.append_null()
+            elif has_nan_e:
+                fb_o.append_float(float_nan())
+            elif is_int_sum:
+                ib_o.append_int(best_i)
+            else:
+                fb_o.append_float(best_f)
+        else:
+            fv: float = _compute_window_float(val_s, lo_p, hi_p, op, min_periods, ddof, q, out_has, i)
+            if out_has[i]:
+                fb_o.append_float(fv)
+            else:
+                fb_o.append_null()
+        i = i + 1
+
+    if is_int_sum:
+        return series_from_chunked(val_s.name(), ChunkedArray(dtype_int64(), [ib_o.finish()]).rechunk(default_chunk_rows()))
+    return series_from_chunked(val_s.name(), ChunkedArray(dtype_float64(), [fb_o.finish()]).rechunk(default_chunk_rows()))
+
+# --- 2. Shift, Diff, PctChange, EWM Mean, Limited Fill & Partition Helpers ---
+
+def _append_from_series(
+    ib: IntColumnBuilder,
+    fb: FloatColumnBuilder,
+    bb: BoolColumnBuilder,
+    ub: Utf8ColumnBuilder,
+    db: DecimalColumnBuilder,
+    pk: str,
+    s: Series,
+    idx: int
+) -> None:
+    valid: bool = (idx >= 0 and idx < s.len()) and s.is_valid(idx)
+    if pk == "int64":
+        if valid:
+            ib.append_int(s.get_int(idx))
+        else:
+            ib.append_null()
+    elif pk == "float64":
+        if valid:
+            fb.append_float(s.get_float(idx))
+        else:
+            fb.append_null()
+    elif pk == "bitpack":
+        if valid:
+            bb.append_bool(s.get_bool(idx))
+        else:
+            bb.append_null()
+    elif pk == "utf8_offsets":
+        if valid:
+            ub.append_str(s.get_str(idx))
+        else:
+            ub.append_null()
+    elif pk == "decimal":
+        if valid:
+            db.append_decimal(s.get_decimal(idx))
+        else:
+            db.append_null()
+
+def series_shift(s: Series, periods: int = 1) -> Series:
+    dt: DType = s.dtype()
+    n: int = s.len()
+    if periods == 0 or n == 0:
+        return s
+    pk: str = dt.physical_kind()
+    if pk != "int64" and pk != "float64" and pk != "bitpack" and pk != "utf8_offsets" and pk != "decimal":
+        raise DTypeError("series_shift unsupported on dtype: " + dt.name())
+    ib: IntColumnBuilder = IntColumnBuilder(dt if pk == "int64" else dtype_int64(), n if pk == "int64" else 0)
+    fb: FloatColumnBuilder = FloatColumnBuilder(n if pk == "float64" else 0)
+    bb: BoolColumnBuilder = BoolColumnBuilder(n if pk == "bitpack" else 0)
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n if pk == "utf8_offsets" else 0, False)
+    db: DecimalColumnBuilder = DecimalColumnBuilder(dt if pk == "decimal" else dtype_decimal(18, 0), n if pk == "decimal" else 0)
+    i: int = 0
+    while i < n:
+        _append_from_series(ib, fb, bb, ub, db, pk, s, i - periods)
+        i = i + 1
+    if pk == "int64":
+        return series_from_chunked(s.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+    if pk == "float64":
+        return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    if pk == "bitpack":
+        return series_from_chunked(s.name(), ChunkedArray(dt, [bb.finish()]).rechunk(default_chunk_rows()))
+    if pk == "utf8_offsets":
+        return series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+    return series_from_chunked(s.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+
+def series_diff(s: Series, periods: int = 1) -> Series:
+    if periods <= 0:
+        raise ShapeError("series_diff periods must be >= 1")
+    dt: DType = s.dtype()
+    if not dt.is_numeric():
+        raise DTypeError("series_diff requires numeric series, got: " + dt.name())
+    n: int = s.len()
+    c: int = dt.id_code()
+    if c == 16:
+        db: DecimalColumnBuilder = DecimalColumnBuilder(dt, n)
+        i_d: int = 0
+        while i_d < n:
+            if i_d < periods or s.is_null(i_d) or s.is_null(i_d - periods):
+                db.append_null()
+            else:
+                db.append_decimal(s.get_decimal(i_d) - s.get_decimal(i_d - periods))
+            i_d = i_d + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+    if dt.is_signed_int() or (dt.is_unsigned_int() and c != 9):
+        ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+        i_i: int = 0
+        while i_i < n:
+            if i_i < periods or s.is_null(i_i) or s.is_null(i_i - periods):
+                ib.append_null()
+            else:
+                ib.append_int(checked_sub_int64(s.get_int(i_i), s.get_int(i_i - periods), "series_diff"))
+            i_i = i_i + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+    fb: FloatColumnBuilder = FloatColumnBuilder(n)
+    i_f: int = 0
+    while i_f < n:
+        if i_f < periods or s.is_null(i_f) or s.is_null(i_f - periods):
+            fb.append_null()
+        else:
+            fb.append_float(s.get_float(i_f) - s.get_float(i_f - periods))
+        i_f = i_f + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+def series_pct_change(s: Series, periods: int = 1) -> Series:
+    if periods <= 0:
+        raise ShapeError("series_pct_change periods must be >= 1")
+    dt: DType = s.dtype()
+    if dt.id_code() == 16 or (not dt.is_numeric()):
+        raise DTypeError("series_pct_change requires integer/Float64 series, got: " + dt.name())
+    n: int = s.len()
+    fb: FloatColumnBuilder = FloatColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if i < periods or s.is_null(i) or s.is_null(i - periods):
+            fb.append_null()
+        else:
+            prev_v: float = _val_f_w(s, i - periods)
+            cur_v: float = _val_f_w(s, i)
+            if prev_v == 0.0:
+                fb.append_null()
+            else:
+                fb.append_float((cur_v - prev_v) / prev_v)
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+def series_ewm_mean(
+    s: Series,
+    alpha: float,
+    adjust: bool = True,
+    ignore_nulls: bool = False,
+    min_periods: int = 1
+) -> Series:
+    """Exponentially weighted moving average supporting adjust=True/False and ignore_nulls=True/False."""
+    if is_nan(alpha) or alpha <= 0.0 or alpha > 1.0:
+        raise DTypeError("series_ewm_mean alpha must be in (0.0, 1.0]")
+    if min_periods < 1:
+        raise ShapeError("series_ewm_mean min_periods must be >= 1")
+    dt: DType = s.dtype()
+    if dt.id_code() == 16 or (not dt.is_numeric()):
+        raise DTypeError("series_ewm_mean requires integer/Float64 series, got: " + dt.name())
+    n: int = s.len()
+    fb: FloatColumnBuilder = FloatColumnBuilder(n)
+    one_m_a: float = 1.0 - alpha
+    num: float = 0.0
+    den: float = 0.0
+    ewm_val: float = 0.0
+    valid_cnt: int = 0
+    has_state: bool = False
+    gap_steps: int = 0
+
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            if has_state and (not ignore_nulls):
+                gap_steps = gap_steps + 1
+                num = num * one_m_a
+                den = den * one_m_a
+            if valid_cnt >= min_periods and has_state:
+                fb.append_float(ewm_val)
+            else:
+                fb.append_null()
+        else:
+            x: float = _val_f_w(s, i)
+            if is_nan(x):
+                fb.append_float(float_nan())
+            else:
+                valid_cnt = valid_cnt + 1
+                if not has_state:
+                    num = x
+                    den = 1.0
+                    ewm_val = x
+                    has_state = True
+                elif adjust:
+                    num = one_m_a * num + x
+                    den = one_m_a * den + 1.0
+                    ewm_val = num / den
+                else:
+                    eff_decay: float = one_m_a
+                    if (not ignore_nulls) and gap_steps > 0:
+                        g: int = 0
+                        while g < gap_steps:
+                            eff_decay = eff_decay * one_m_a
+                            g = g + 1
+                    ewm_val = (1.0 - eff_decay) * x + eff_decay * ewm_val
+                gap_steps = 0
+                if valid_cnt >= min_periods:
+                    fb.append_float(ewm_val)
+                else:
+                    fb.append_null()
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+def _fill_direction_impl(s: Series, forward: bool, limit: int) -> Series:
+    if limit < 0:
+        raise ShapeError("fill limit cannot be negative")
+    dt: DType = s.dtype()
+    n: int = s.len()
+    if n == 0:
+        return s
+    pk: str = dt.physical_kind()
+    if pk != "int64" and pk != "float64" and pk != "bitpack" and pk != "utf8_offsets" and pk != "decimal":
+        raise DTypeError("ffill/bfill unsupported on dtype: " + dt.name())
+    src_idx: list[int] = [-1] * n
+    has_last: bool = False
+    last_pos: int = -1
+    run_null: int = 0
+    i: int = 0 if forward else (n - 1)
+    while (i < n) if forward else (i >= 0):
+        if s.is_valid(i):
+            last_pos = i
+            has_last = True
+            run_null = 0
+            src_idx[i] = i
+        elif has_last:
+            run_null = run_null + 1
+            if limit == 0 or run_null <= limit:
+                src_idx[i] = last_pos
+        i = i + (1 if forward else -1)
+
+    ib: IntColumnBuilder = IntColumnBuilder(dt if pk == "int64" else dtype_int64(), n if pk == "int64" else 0)
+    fb: FloatColumnBuilder = FloatColumnBuilder(n if pk == "float64" else 0)
+    bb: BoolColumnBuilder = BoolColumnBuilder(n if pk == "bitpack" else 0)
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n if pk == "utf8_offsets" else 0, False)
+    db: DecimalColumnBuilder = DecimalColumnBuilder(dt if pk == "decimal" else dtype_decimal(18, 0), n if pk == "decimal" else 0)
+    r: int = 0
+    while r < n:
+        _append_from_series(ib, fb, bb, ub, db, pk, s, src_idx[r])
+        r = r + 1
+    if pk == "int64":
+        return series_from_chunked(s.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+    if pk == "float64":
+        return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    if pk == "bitpack":
+        return series_from_chunked(s.name(), ChunkedArray(dt, [bb.finish()]).rechunk(default_chunk_rows()))
+    if pk == "utf8_offsets":
+        return series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+    return series_from_chunked(s.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+
+def series_ffill(s: Series, limit: int = 0) -> Series:
+    return _fill_direction_impl(s, True, limit)
+
+def series_bfill(s: Series, limit: int = 0) -> Series:
+    return _fill_direction_impl(s, False, limit)
+
+def rel_partition_fill(
+    rt: RelTable,
+    col_name: str,
+    partition_by: list[str] | None = None,
+    direction: str = "forward",
+    limit: int = 0
+) -> RelTable:
+    """Applies ffill/bfill strictly inside each partition without crossing partition boundaries."""
+    if direction != "forward" and direction != "backward":
+        raise DTypeError("rel_partition_fill direction must be 'forward' or 'backward'")
+    if limit < 0:
+        raise ShapeError("rel_partition_fill limit cannot be negative")
+    t_idx: int = rt.schema.index_of(col_name)
+    if t_idx < 0:
+        raise ColumnNotFoundError("fill target column not found: '" + col_name + "'")
+    s: Series = rt.cols[t_idx]
+    forward: bool = (direction == "forward")
+    if partition_by is None or len(partition_by) == 0:
+        new_cols0: list[Series] = rt.cols[0:len(rt.cols)]
+        new_cols0[t_idx] = _fill_direction_impl(s, forward, limit)
+        return RelTable(rt.schema, new_cols0, rt.row_count)
+
+    part_cols: list[Series] = []
+    pi: int = 0
+    while pi < len(partition_by):
+        pidx: int = rt.schema.index_of(partition_by[pi])
+        if pidx < 0:
+            raise ColumnNotFoundError("partition column not found: '" + partition_by[pi] + "'")
+        part_cols.append(rt.cols[pidx])
+        pi = pi + 1
+
+    n: int = rt.row_count
+    buckets: dict[str, int] = {}
+    groups: list[list[int]] = []
+    r: int = 0
+    while r < n:
+        hk: str = canonical_composite_key(part_cols, r, False)
+        if hk in buckets:
+            gid: int = buckets[hk]
+            grp: list[int] = groups[gid]
+            grp.append(r)
+            groups[gid] = grp
+        else:
+            gid2: int = len(groups)
+            buckets[hk] = gid2
+            groups.append([r])
+        r = r + 1
+
+    src_map: list[int] = [-1] * n
+    gi: int = 0
+    while gi < len(groups):
+        grp: list[int] = groups[gi]
+        glen: int = len(grp)
+        has_last: bool = False
+        last_pos: int = -1
+        run_null: int = 0
+        k: int = 0 if forward else (glen - 1)
+        while (k < glen) if forward else (k >= 0):
+            orig_r: int = grp[k]
+            if s.is_valid(orig_r):
+                last_pos = orig_r
+                has_last = True
+                run_null = 0
+                src_map[orig_r] = orig_r
+            elif has_last:
+                run_null = run_null + 1
+                if limit == 0 or run_null <= limit:
+                    src_map[orig_r] = last_pos
+            k = k + (1 if forward else -1)
+        gi = gi + 1
+
+    dt: DType = s.dtype()
+    pk: str = dt.physical_kind()
+    ib: IntColumnBuilder = IntColumnBuilder(dt if pk == "int64" else dtype_int64(), n if pk == "int64" else 0)
+    fb: FloatColumnBuilder = FloatColumnBuilder(n if pk == "float64" else 0)
+    bb: BoolColumnBuilder = BoolColumnBuilder(n if pk == "bitpack" else 0)
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n if pk == "utf8_offsets" else 0, False)
+    db: DecimalColumnBuilder = DecimalColumnBuilder(dt if pk == "decimal" else dtype_decimal(18, 0), n if pk == "decimal" else 0)
+    ri: int = 0
+    while ri < n:
+        _append_from_series(ib, fb, bb, ub, db, pk, s, src_map[ri])
+        ri = ri + 1
+    out_s: Series = s
+    if pk == "int64":
+        out_s = series_from_chunked(s.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+    elif pk == "float64":
+        out_s = series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    elif pk == "bitpack":
+        out_s = series_from_chunked(s.name(), ChunkedArray(dt, [bb.finish()]).rechunk(default_chunk_rows()))
+    elif pk == "utf8_offsets":
+        out_s = series_from_chunked(s.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+    else:
+        out_s = series_from_chunked(s.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+    out_cols: list[Series] = rt.cols[0:len(rt.cols)]
+    out_cols[t_idx] = out_s
+    return RelTable(rt.schema, out_cols, n)
+
+def rel_partition_rolling(
+    rt: RelTable,
+    col_name: str,
+    partition_by: list[str] | None,
+    order_by: list[str] | None,
+    window_size: int,
+    op: str,
+    min_periods: int = 1,
+    center: bool = False,
+    out_col: str = ""
+) -> RelTable:
+    """Computes rolling aggregation independently within each partition and optional sort order, preserving input row order."""
+    t_idx: int = rt.schema.index_of(col_name)
+    if t_idx < 0:
+        raise ColumnNotFoundError("rolling target column not found: '" + col_name + "'")
+    target_nm: str = out_col if out_col != "" else (col_name + "_roll_" + op)
+    if rt.schema.index_of(target_nm) >= 0:
+        raise SchemaError("output rolling column already exists: '" + target_nm + "'")
+
+    part_cols: list[Series] = []
+    if partition_by is not None:
+        pi: int = 0
+        while pi < len(partition_by):
+            pidx: int = rt.schema.index_of(partition_by[pi])
+            if pidx < 0:
+                raise ColumnNotFoundError("partition column not found: '" + partition_by[pi] + "'")
+            part_cols.append(rt.cols[pidx])
+            pi = pi + 1
+
+    ord_cols: list[Series] = []
+    if order_by is not None:
+        oi: int = 0
+        while oi < len(order_by):
+            oidx: int = rt.schema.index_of(order_by[oi])
+            if oidx < 0:
+                raise ColumnNotFoundError("order column not found: '" + order_by[oi] + "'")
+            ord_cols.append(rt.cols[oidx])
+            oi = oi + 1
+
+    n: int = rt.row_count
+    s: Series = rt.cols[t_idx]
+    groups: list[list[int]] = []
+    if len(part_cols) == 0:
+        all_r: list[int] = [0] * n
+        ai: int = 0
+        while ai < n:
+            all_r[ai] = ai
+            ai = ai + 1
+        if n > 0:
+            groups.append(all_r)
+    else:
+        buckets: dict[str, int] = {}
+        r: int = 0
+        while r < n:
+            hk: str = canonical_composite_key(part_cols, r, False)
+            if hk in buckets:
+                gid_r: int = buckets[hk]
+                grp_r: list[int] = groups[gid_r]
+                grp_r.append(r)
+                groups[gid_r] = grp_r
+            else:
+                gid_r2: int = len(groups)
+                buckets[hk] = gid_r2
+                groups.append([r])
+            r = r + 1
+
+    # Compute rolling on each ordered partition and scatter results back to original row indices
+    probe_s: Series = series_rolling(s.take([]), window_size, op, min_periods, center)
+    out_dt: DType = probe_s.dtype()
+    out_vals_i: list[int] = [0] * n
+    out_vals_f: list[float] = [0.0] * n
+    out_valids: list[bool] = [False] * n
+    is_int_out: bool = out_dt.is_signed_int() or (out_dt.is_unsigned_int() and out_dt.id_code() != 9)
+
+    gi: int = 0
+    while gi < len(groups):
+        grp: list[int] = groups[gi]
+        if len(ord_cols) > 0:
+            sub_ord: list[Series] = []
+            si: int = 0
+            while si < len(ord_cols):
+                sub_ord.append(ord_cols[si].take(grp))
+                si = si + 1
+            perm: list[int] = stable_sort_indices_multi(sub_ord, [True] * len(sub_ord), False)
+            sorted_grp: list[int] = [0] * len(grp)
+            ki: int = 0
+            while ki < len(grp):
+                sorted_grp[ki] = grp[perm[ki]]
+                ki = ki + 1
+            grp = sorted_grp
+
+        part_s: Series = s.take(grp)
+        res_p: Series = series_rolling(part_s, window_size, op, min_periods, center)
+        rj: int = 0
+        while rj < len(grp):
+            dest_r: int = grp[rj]
+            if res_p.is_valid(rj):
+                out_valids[dest_r] = True
+                if is_int_out:
+                    out_vals_i[dest_r] = res_p.get_int(rj)
+                else:
+                    out_vals_f[dest_r] = res_p.get_float(rj)
+            rj = rj + 1
+        gi = gi + 1
+
+    new_s: Series = series_all_null(target_nm, out_dt, n)
+    if is_int_out:
+        ib: IntColumnBuilder = IntColumnBuilder(out_dt, n)
+        k2: int = 0
+        while k2 < n:
+            if out_valids[k2]:
+                ib.append_int(out_vals_i[k2])
+            else:
+                ib.append_null()
+            k2 = k2 + 1
+        new_s = series_from_chunked(target_nm, ChunkedArray(out_dt, [ib.finish()]).rechunk(default_chunk_rows()))
+    else:
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        k3: int = 0
+        while k3 < n:
+            if out_valids[k3]:
+                fb.append_float(out_vals_f[k3])
+            else:
+                fb.append_null()
+            k3 = k3 + 1
+        new_s = series_from_chunked(target_nm, ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+    new_fields: list[FrameField] = []
+    new_cols: list[Series] = []
+    fi: int = 0
+    while fi < rt.schema.width():
+        new_fields.append(rt.schema.field_at(fi))
+        new_cols.append(rt.cols[fi])
+        fi = fi + 1
+    new_fields.append(FrameField(target_nm, out_dt, True))
+    new_cols.append(new_s)
+    return RelTable(FrameSchema(new_fields), new_cols, n)

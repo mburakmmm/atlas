@@ -4,14 +4,16 @@
 
 Atlas is a lightweight, zero-dependency, statically typed tabular processing library crafted natively for the **[Nox programming language](https://noxlang.com)**. Inspired by the ergonomics of Pandas and Polars, Atlas delivers $C$-like analytical performance, rigorous 64-bit checked arithmetic, memory-bounded streaming pipelines, and guaranteed numerical stability across macOS, Linux, and Windows.
 
+> **Expansion II (`2.0.0-rc.1` Release Candidate Ready):** Atlas now includes a 23-module `--profile freestanding` & `wasm32-wasi` pure-Nox columnar engine (`atlas_core.nox`), `LazyFrame` + 6-pass optimizer, pull-based streaming & parallel `TaskGroup`, out-of-core disk spill, temporal/window/statistics toolkit, Arrow IPC & Parquet codecs, read-only `atlas_sql_v1` SQL frontend, and opt-in `Index`/`Feature`/`OLS` analytics (`62/62` tests passing, `"nox:native": "false"`). See [E2.13 Release Readiness](docs/expansion-ii/E2.13-release-readiness-2.0-rc.md) and the [E2.12 Ergonomics Cookbook](docs/expansion-ii/E2.12-ergonomics-cookbook.md).
+
 ---
 
 [![CI Matrix](https://github.com/mburakmmm/atlas/actions/workflows/ci.yml/badge.svg)](https://github.com/mburakmmm/atlas/actions/workflows/ci.yml)
 [![Release Gate](https://github.com/mburakmmm/atlas/actions/workflows/release.yml/badge.svg)](https://github.com/mburakmmm/atlas/actions/workflows/release.yml)
-[![Version](https://img.shields.io/badge/version-v1.2.0-orange.svg)](nox.json)
+[![Version](https://img.shields.io/badge/version-v2.0.0--rc.1-orange.svg)](nox.json)
 [![Platform Support](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-blue.svg)](#-cross-platform--compatibility-matrix)
-[![Tests](https://img.shields.io/badge/tests-48%20passed%20%28100%25%29-brightgreen.svg)](tests/)
-[![Compiler](https://img.shields.io/badge/noxc-2.2.38-purple.svg)](https://github.com/mburakmmm/nox-lang)
+[![Tests](https://img.shields.io/badge/tests-62%20passed%20%28100%25%29-brightgreen.svg)](tests/)
+[![Compiler](https://img.shields.io/badge/noxc-2.2.156-purple.svg)](https://github.com/mburakmmm/nox-lang)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 ---

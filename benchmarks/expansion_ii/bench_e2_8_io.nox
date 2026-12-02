@@ -1,0 +1,155 @@
+# benchmarks/expansion_ii/bench_e2_8_io.nox — E2.8 Batch Streaming CSV/NDJSON Scan & Sink Calibration vs Legacy read_csv_file.
+
+import nox.os
+import nox.time
+import nox.fs
+import nox.tempfile
+import nox.strings
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8,
+    FrameField, FrameSchema, Series, RelTable, Table,
+    read_csv_file,
+    CsvScanOptions, CsvReadResult, read_csv_frame, read_csv_frame_with_stats,
+    NdjsonScanOptions, read_ndjson_frame,
+    CsvSinkOptions, SinkReport, write_csv_frame
+)
+
+def _chk_i64(s: Series) -> int:
+    h: int = 0
+    step: int = s.len() // 64
+    if step < 1:
+        step = 1
+    i: int = 0
+    while i < s.len():
+        if s.is_valid(i):
+            h = (h * 131 + s.get_int(i)) % 1000000007
+        i = i + step
+    return h
+
+def _build_fixtures(dir_p: str, nrows: int) -> None:
+    csv_lines: list[str] = ["id,group,val,label\n"]
+    nd_lines: list[str] = []
+    i: int = 0
+    while i < nrows:
+        g: str = "G" + str(i % 16)
+        v: str = str(float((i * 17) % 1000) * 0.5)
+        lbl: str = "item_" + str(i % 128)
+        csv_lines.append(str(i) + "," + g + "," + v + "," + lbl + "\n")
+        nd_lines.append("{\"id\":" + str(i) + ",\"group\":\"" + g + "\",\"val\":" + v + ",\"label\":\"" + lbl + "\"}\n")
+        i = i + 1
+    nox.fs.write_string(dir_p + "/data.csv", nox.strings.join(csv_lines, ""))
+    nox.fs.write_string(dir_p + "/data.ndjson", nox.strings.join(nd_lines, ""))
+
+def _run_csv_legacy(csv_p: str, n: int) -> None:
+    r: int = 0
+    while r < 6:
+        t0: int = nox.time.monotonic_ns()
+        t: Table = read_csv_file(csv_p, True, None, True)
+        t1: int = nox.time.monotonic_ns()
+        chk: int = (t.row_count() * 1009 + t.cell(0, 0).as_int() + t.cell(n - 1, 0).as_int()) % 1000000007
+        if r >= 1:
+            print("SAMPLE|csv_legacy|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk))
+        r = r + 1
+
+def _run_csv_batch(csv_p: str, n: int) -> None:
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("group", dtype_utf8(), False),
+        FrameField("val", dtype_float64(), False),
+        FrameField("label", dtype_utf8(), False)
+    ])
+    opts: CsvScanOptions = CsvScanOptions(",", True, sch, None, None, 8192, 65536)
+    r: int = 0
+    while r < 6:
+        t0: int = nox.time.monotonic_ns()
+        res: CsvReadResult = read_csv_frame_with_stats(csv_p, opts)
+        t1: int = nox.time.monotonic_ns()
+        chk: int = (res.table.row_count * 1009 + _chk_i64(res.table.cols[0])) % 1000000007
+        if r >= 1:
+            print("SAMPLE|csv_batch|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk) + "|" + str(res.stats.bytes_read))
+        r = r + 1
+
+def _run_csv_proj2(csv_p: str, n: int) -> None:
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("group", dtype_utf8(), False),
+        FrameField("val", dtype_float64(), False),
+        FrameField("label", dtype_utf8(), False)
+    ])
+    opts: CsvScanOptions = CsvScanOptions(",", True, sch, ["id", "val"], None, 8192, 65536)
+    r: int = 0
+    while r < 6:
+        t0: int = nox.time.monotonic_ns()
+        res: CsvReadResult = read_csv_frame_with_stats(csv_p, opts)
+        t1: int = nox.time.monotonic_ns()
+        chk: int = (res.table.row_count * 1009 + _chk_i64(res.table.cols[0])) % 1000000007
+        if r >= 1:
+            print("SAMPLE|csv_proj2|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk) + "|" + str(res.stats.bytes_read))
+        r = r + 1
+
+def _run_ndjson_batch(nd_p: str, n: int) -> None:
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("group", dtype_utf8(), False),
+        FrameField("val", dtype_float64(), False),
+        FrameField("label", dtype_utf8(), False)
+    ])
+    opts: NdjsonScanOptions = NdjsonScanOptions(sch, None, None, 8192, 65536)
+    fbytes: int = nox.fs.metadata(nd_p).size
+    r: int = 0
+    while r < 6:
+        t0: int = nox.time.monotonic_ns()
+        rt: RelTable = read_ndjson_frame(nd_p, opts)
+        t1: int = nox.time.monotonic_ns()
+        chk: int = (rt.row_count * 1009 + _chk_i64(rt.cols[0])) % 1000000007
+        if r >= 1:
+            print("SAMPLE|ndjson_batch|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk) + "|" + str(fbytes))
+        r = r + 1
+
+def _run_csv_sink(csv_p: str, out_p: str, n: int) -> None:
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("group", dtype_utf8(), False),
+        FrameField("val", dtype_float64(), False),
+        FrameField("label", dtype_utf8(), False)
+    ])
+    rt: RelTable = read_csv_frame(csv_p, CsvScanOptions(",", True, sch, None, None, 8192, 65536))
+    r: int = 0
+    while r < 6:
+        t0: int = nox.time.monotonic_ns()
+        rep: SinkReport = write_csv_frame(rt, out_p, CsvSinkOptions(",", True, "", False, True))
+        t1: int = nox.time.monotonic_ns()
+        chk: int = (rep.rows_written * 1009 + _chk_i64(rt.cols[0])) % 1000000007
+        if r >= 1:
+            print("SAMPLE|csv_sink|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk) + "|" + str(rep.bytes_written))
+        r = r + 1
+
+def _parse_arg8(idx: int, def_v: int) -> int:
+    if nox.os.arg_count() > idx:
+        return int(nox.os.arg(idx))
+    return def_v
+
+def run_b8() -> None:
+    mode: str = "csv_batch"
+    if nox.os.arg_count() >= 2:
+        mode = nox.os.arg(1)
+    n: int = _parse_arg8(2, 100000)
+    tmp: str = nox.tempfile.mkdtemp("atlas_e28_b_")
+    try:
+        _build_fixtures(tmp, n)
+        if mode == "csv_legacy":
+            _run_csv_legacy(tmp + "/data.csv", n)
+        elif mode == "csv_batch":
+            _run_csv_batch(tmp + "/data.csv", n)
+        elif mode == "csv_proj2":
+            _run_csv_proj2(tmp + "/data.csv", n)
+        elif mode == "ndjson_batch":
+            _run_ndjson_batch(tmp + "/data.ndjson", n)
+        elif mode == "csv_sink":
+            _run_csv_sink(tmp + "/data.csv", tmp + "/out_sink.csv", n)
+    finally:
+        if nox.fs.exists(tmp):
+            nox.fs.remove_dir_all(tmp)
+
+run_b8()

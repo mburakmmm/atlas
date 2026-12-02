@@ -1,0 +1,96 @@
+# benchmarks/expansion_ii/bench_e2_10_parquet.nox — E2.10 Parquet Write, Full Read & Pushdown Calibration.
+
+import nox.os
+import nox.time
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_bool, dtype_utf8,
+    FrameField, FrameSchema, Series, RelTable,
+    series_ints, series_floats, series_bools, series_strs,
+    col, lit_int, expr_gt,
+    ParquetWriteOptions, ParquetScanOptions, ParquetReadResult,
+    encode_parquet_bytes, decode_parquet_bytes
+)
+
+def _build_table(n: int) -> RelTable:
+    ids: list[int] = [0] * n
+    vals: list[float] = [0.0] * n
+    flags: list[bool] = [False] * n
+    labels: list[str] = [""] * n
+    i: int = 0
+    while i < n:
+        ids[i] = i
+        vals[i] = float((i * 17) % 1000) * 0.5
+        flags[i] = (i % 2) == 0
+        labels[i] = "item_" + str(i % 128)
+        i = i + 1
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("val", dtype_float64(), False),
+        FrameField("active", dtype_bool(), False),
+        FrameField("label", dtype_utf8(), False)
+    ])
+    return RelTable(sch, [
+        series_ints("id", ids),
+        series_floats("val", vals),
+        series_bools("active", flags),
+        series_strs("label", labels)
+    ], n)
+
+def _chk_rt(rt: RelTable) -> int:
+    n: int = rt.row_count
+    if n == 0:
+        return 0
+    return (n * 1009 + rt.cols[0].get_int(0) + rt.cols[0].get_int(n - 1)) % 1000000007
+
+def _chk_bytes(b: list[u8]) -> int:
+    nb: int = len(b)
+    if nb == 0:
+        return 0
+    return (nb * 31 + int(b[0]) + int(b[nb // 2]) + int(b[nb - 1])) % 1000000007
+
+def run_bench() -> None:
+    mode: str = nox.os.arg(1)
+    n: int = int(nox.os.arg(2))
+    rt: RelTable = _build_table(n)
+    rg_rows: int = n // 10
+    if rg_rows < 1:
+        rg_rows = 1
+
+    if mode == "parquet_write_snappy":
+        r: int = 0
+        while r < 6:
+            t0: int = nox.time.monotonic_ns()
+            b: list[u8] = encode_parquet_bytes(rt, ParquetWriteOptions(rg_rows, 16384, "snappy", True, True))
+            t1: int = nox.time.monotonic_ns()
+            if r >= 1:
+                print("SAMPLE|parquet_write_snappy|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(_chk_bytes(b)) + "|" + str(len(b)))
+            r = r + 1
+    elif mode == "parquet_read_full":
+        enc: list[u8] = encode_parquet_bytes(rt, ParquetWriteOptions(rg_rows, 16384, "snappy", True, True))
+        nb: int = len(enc)
+        r2: int = 0
+        while r2 < 6:
+            t0: int = nox.time.monotonic_ns()
+            res: ParquetReadResult = decode_parquet_bytes(enc)
+            t1: int = nox.time.monotonic_ns()
+            if r2 >= 1:
+                print("SAMPLE|parquet_read_full|" + str(n) + "|" + str(r2) + "|" + str(t1 - t0) + "|" + str(_chk_rt(res.table)) + "|" + str(nb))
+            r2 = r2 + 1
+    elif mode == "parquet_read_proj_prune":
+        enc2: list[u8] = encode_parquet_bytes(rt, ParquetWriteOptions(rg_rows, 16384, "snappy", True, True))
+        nb2: int = len(enc2)
+        thresh: int = n - (n // 10)
+        opts: ParquetScanOptions = ParquetScanOptions(["id", "label"], expr_gt(col("id"), lit_int(thresh)), True)
+        r3: int = 0
+        while r3 < 6:
+            t0: int = nox.time.monotonic_ns()
+            res2: ParquetReadResult = decode_parquet_bytes(enc2, opts)
+            t1: int = nox.time.monotonic_ns()
+            if r3 >= 1:
+                print("SAMPLE|parquet_read_proj_prune|" + str(n) + "|" + str(r3) + "|" + str(t1 - t0) + "|" + str(_chk_rt(res2.table)) + "|" + str(nb2))
+            r3 = r3 + 1
+    else:
+        raise ValueError("unknown benchmark mode: " + mode)
+
+run_bench()

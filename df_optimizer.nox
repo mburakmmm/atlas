@@ -1,0 +1,1461 @@
+# df_optimizer.nox — Expansion II E2.4 Bounded Fixpoint Rule Optimizer, Forbidden Rewrite Guards, Cost/Physical Planner, Executor & Profiler.
+# Pure Nox; zero eval(), zero global mutable query state.
+
+__all__: list[str] = [
+    "OptimizerConfig", "OperatorProfile", "ExecutionProfile", "PlanExecResult",
+    "optimize_plan", "execute_plan"
+]
+
+import nox.strings
+import errors
+from errors import (
+    PlanError, SchemaError, ColumnNotFoundError, DTypeError,
+    ShapeError, ResourceLimitError, UnsupportedFeatureError, AggregationError
+)
+import values
+from values import INT64_MAX, INT64_MIN, is_nan, is_inf
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, checked_add_nonneg, checked_mul_nonneg,
+    dtype_bool, dtype_int64, dtype_float64
+)
+import df_series
+from df_series import Series
+import df_kernels
+from df_kernels import mask_to_selection_indices, stable_sort_indices_multi
+import df_expr
+from df_expr import (
+    ColExpr, BoundExpr, EvalResult, UdfSpec, bind_expr, eval_expr_columns,
+    lit_int, lit_bool, col
+)
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec, rel_group_by_specs
+import df_relational
+from df_relational import (
+    ListColumn, WindowOpSpec, rel_join, rel_top_k, rel_unique,
+    rel_concat, rel_explode_list, rel_window_apply
+)
+import df_plan
+from df_plan import (
+    ScanSourceSpec, PlanNode, LogicalPlan,
+    expr_fingerprint, expr_references_col, expr_collect_deps,
+    expr_is_error_safe, expr_contains_udf_or_nondet
+)
+
+# --- 1. Optimizer Config & Profile Telemetry ---
+
+class OptimizerConfig:
+    enabled: bool
+    max_passes: int
+    constant_folding: bool
+    projection_pushdown: bool
+    predicate_pushdown: bool
+    limit_pushdown: bool
+    redundant_elim: bool
+    duplicate_scan_dedup: bool
+    join_strategy_opt: bool
+    memory_budget_hint: int
+
+    def __init__(
+        self: OptimizerConfig,
+        enabled: bool = True,
+        max_passes: int = 8,
+        constant_folding: bool = True,
+        projection_pushdown: bool = True,
+        predicate_pushdown: bool = True,
+        limit_pushdown: bool = True,
+        redundant_elim: bool = True,
+        duplicate_scan_dedup: bool = True,
+        join_strategy_opt: bool = True,
+        memory_budget_hint: int = 268435456
+    ) -> None:
+        if max_passes < 0 or max_passes > 64:
+            raise PlanError("OptimizerConfig.max_passes must be in [0..64]")
+        if memory_budget_hint <= 0:
+            raise PlanError("OptimizerConfig.memory_budget_hint must be > 0")
+        self.enabled = enabled
+        self.max_passes = max_passes
+        self.constant_folding = constant_folding
+        self.projection_pushdown = projection_pushdown
+        self.predicate_pushdown = predicate_pushdown
+        self.limit_pushdown = limit_pushdown
+        self.redundant_elim = redundant_elim
+        self.duplicate_scan_dedup = duplicate_scan_dedup
+        self.join_strategy_opt = join_strategy_opt
+        self.memory_budget_hint = memory_budget_hint
+
+class OperatorProfile:
+    node_id: int
+    kind: str
+    est_rows: int
+    actual_rows: int
+    actual_bytes: int
+    elapsed_ns: int
+    spill_bytes: int
+    alloc_estimate_bytes: int
+    cache_hits: int
+
+    def __init__(
+        self: OperatorProfile,
+        node_id: int,
+        kind: str,
+        est_rows: int,
+        actual_rows: int,
+        actual_bytes: int,
+        elapsed_ns: int,
+        spill_bytes: int,
+        alloc_estimate_bytes: int,
+        cache_hits: int
+    ) -> None:
+        self.node_id = node_id
+        self.kind = kind
+        self.est_rows = est_rows
+        self.actual_rows = actual_rows
+        self.actual_bytes = actual_bytes
+        self.elapsed_ns = elapsed_ns
+        self.spill_bytes = spill_bytes
+        self.alloc_estimate_bytes = alloc_estimate_bytes
+        self.cache_hits = cache_hits
+
+class ExecutionProfile:
+    optimized: bool
+    passes_executed: int
+    physical_mode: str
+    rule_trace: list[str]
+    total_elapsed_ns: int
+    decoded_columns_count: int
+    scanned_rows_count: int
+    cache_hits: int
+    operators: list[OperatorProfile]
+    engine_used: str
+    backend_reported: str
+    actual_workers: int
+    peak_tracked_bytes: int
+    isolation_clone_ns: int
+    isolation_clone_bytes: int
+    batches_processed: int
+    status: str
+    spill_bytes: int
+    spill_files: int
+
+    def __init__(
+        self: ExecutionProfile,
+        optimized: bool,
+        passes_executed: int,
+        physical_mode: str,
+        rule_trace: list[str],
+        total_elapsed_ns: int,
+        decoded_columns_count: int,
+        scanned_rows_count: int,
+        cache_hits: int,
+        operators: list[OperatorProfile],
+        engine_used: str = "in_memory",
+        backend_reported: str = "serial",
+        actual_workers: int = 1,
+        peak_tracked_bytes: int = 0,
+        isolation_clone_ns: int = 0,
+        isolation_clone_bytes: int = 0,
+        batches_processed: int = 0,
+        status: str = "completed",
+        spill_bytes: int = 0,
+        spill_files: int = 0
+    ) -> None:
+        self.optimized = optimized
+        self.passes_executed = passes_executed
+        self.physical_mode = physical_mode
+        self.rule_trace = rule_trace
+        self.total_elapsed_ns = total_elapsed_ns
+        self.decoded_columns_count = decoded_columns_count
+        self.scanned_rows_count = scanned_rows_count
+        self.cache_hits = cache_hits
+        self.operators = operators
+        self.engine_used = engine_used
+        self.backend_reported = backend_reported
+        self.actual_workers = actual_workers
+        self.peak_tracked_bytes = peak_tracked_bytes
+        self.isolation_clone_ns = isolation_clone_ns
+        self.isolation_clone_bytes = isolation_clone_bytes
+        self.batches_processed = batches_processed
+        self.status = status
+        self.spill_bytes = spill_bytes
+        self.spill_files = spill_files
+
+    def to_text(self: ExecutionProfile) -> str:
+        lines: list[str] = []
+        lines.append(
+            "ExecutionProfile(optimized=" + str(self.optimized) +
+            ", mode=" + self.physical_mode +
+            ", engine=" + self.engine_used +
+            ", backend=" + self.backend_reported +
+            ", workers=" + str(self.actual_workers) +
+            ", status=" + self.status +
+            ", passes=" + str(self.passes_executed) +
+            ", decoded_cols=" + str(self.decoded_columns_count) +
+            ", scanned_rows=" + str(self.scanned_rows_count) +
+            ", batches=" + str(self.batches_processed) +
+            ", peak_tracked_bytes=" + str(self.peak_tracked_bytes) +
+            ", spill_bytes=" + str(self.spill_bytes) +
+            ", spill_files=" + str(self.spill_files) +
+            ", clone_ns=" + str(self.isolation_clone_ns) +
+            ", clone_bytes=" + str(self.isolation_clone_bytes) +
+            ", cache_hits=" + str(self.cache_hits) +
+            ", total_ns=" + str(self.total_elapsed_ns) + ")"
+        )
+        i: int = 0
+        while i < len(self.operators):
+            op: OperatorProfile = self.operators[i]
+            lines.append(
+                "  #" + str(op.node_id) + " " + op.kind +
+                " rows=" + str(op.actual_rows) + " (est=" + str(op.est_rows) + ")" +
+                " bytes=" + str(op.actual_bytes) +
+                " elapsed_ns=" + str(op.elapsed_ns) +
+                " spill=" + str(op.spill_bytes) +
+                " cache_hits=" + str(op.cache_hits)
+            )
+            i = i + 1
+        return nox.strings.join(lines, "\n")
+
+# --- 2. Helpers: Schema Cloning, Node Lookup, Dependency Utilities ---
+
+def _clone_nodes(nodes: list[PlanNode]) -> list[PlanNode]:
+    out: list[PlanNode] = []
+    i: int = 0
+    while i < len(nodes):
+        out.append(nodes[i].clone())
+        i = i + 1
+    return out
+
+def _find_idx(nodes: list[PlanNode], nid: int) -> int:
+    if nid >= 0 and nid < len(nodes) and nodes[nid].node_id == nid:
+        return nid
+    i: int = 0
+    while i < len(nodes):
+        if nodes[i].node_id == nid:
+            return i
+        i = i + 1
+    raise PlanError("Plan node_id missing: " + str(nid))
+
+def _next_nid(nodes: list[PlanNode]) -> int:
+    mx: int = -1
+    i: int = 0
+    while i < len(nodes):
+        if nodes[i].node_id > mx:
+            mx = nodes[i].node_id
+        i = i + 1
+    return mx + 1
+
+def _replace_input(nodes: list[PlanNode], old_child: int, new_child: int, skip_nid: int = -1) -> None:
+    i: int = 0
+    while i < len(nodes):
+        nd: PlanNode = nodes[i]
+        if nd.node_id != skip_nid:
+            j: int = 0
+            while j < len(nd.inputs):
+                if nd.inputs[j] == old_child:
+                    nd.inputs[j] = new_child
+                j = j + 1
+        i = i + 1
+
+def _split_and_conjuncts(e: ColExpr) -> list[ColExpr]:
+    if e.kind == "and" and len(e.args) == 2:
+        return _split_and_conjuncts(e.args[0]) + _split_and_conjuncts(e.args[1])
+    return [e]
+
+def _join_conjuncts(xs: list[ColExpr]) -> ColExpr:
+    cur: ColExpr = xs[0]
+    i: int = 1
+    while i < len(xs):
+        cur = cur.and_(xs[i])
+        i = i + 1
+    return cur
+
+def _merge_str_lists(a: list[str], b: list[str]) -> list[str]:
+    seen: dict[str, bool] = {}
+    out: list[str] = []
+    i: int = 0
+    while i < len(a):
+        if not (a[i] in seen):
+            seen[a[i]] = True
+            out.append(a[i])
+        i = i + 1
+    j: int = 0
+    while j < len(b):
+        if not (b[j] in seen):
+            seen[b[j]] = True
+            out.append(b[j])
+        j = j + 1
+    return out
+
+def _all_in_schema(cols: list[str], fs: FrameSchema) -> bool:
+    i: int = 0
+    while i < len(cols):
+        if not fs.has_field(cols[i]):
+            return False
+        i = i + 1
+    return True
+
+# --- 3. Pass 1: Bind & Schema Validation ---
+
+def _pass_bind_validate(nodes: list[PlanNode], nid: int, seen: dict[int, bool]) -> None:
+    if nid in seen:
+        return
+    seen[nid] = True
+    idx: int = _find_idx(nodes, nid)
+    nd: PlanNode = nodes[idx]
+    i: int = 0
+    while i < len(nd.inputs):
+        _pass_bind_validate(nodes, nd.inputs[i], seen)
+        i = i + 1
+
+    k: str = nd.kind
+    if k == "Scan" or k == "DataFrameSource" or k == "Limit" or k == "Slice" or k == "Materialize" or k == "Sink":
+        return
+    in_fs: FrameSchema = nodes[_find_idx(nodes, nd.inputs[0])].output_schema
+    if k == "Filter":
+        if nd.pred is not None:
+            b: BoundExpr = bind_expr(nd.pred, in_fs, False)
+            if b.output_dtype.id_code() != 1 and b.output_dtype.id_code() != 0:
+                raise DTypeError("Filter predicate must evaluate to Bool, got: " + b.output_dtype.name())
+    elif k == "Projection" or k == "WithColumns":
+        ei: int = 0
+        while ei < len(nd.exprs):
+            _be: BoundExpr = bind_expr(nd.exprs[ei], in_fs, True)
+            ei = ei + 1
+    elif k == "Sort":
+        si: int = 0
+        while si < len(nd.sort_by):
+            _f: FrameField = in_fs.field(nd.sort_by[si])
+            si = si + 1
+
+# --- 4. Pass 2: Safe Constant Folding + Literal Canonicalization + 3VL-Respectful Boolean Simplification ---
+
+class _FoldRes:
+    expr: ColExpr
+    changed: bool
+    def __init__(self: _FoldRes, e: ColExpr, ch: bool) -> None:
+        self.expr = e
+        self.changed = ch
+
+def _fold_expr_safe(e: ColExpr) -> _FoldRes:
+    changed: bool = False
+    new_args: list[ColExpr] = []
+    i: int = 0
+    while i < len(e.args):
+        fr: _FoldRes = _fold_expr_safe(e.args[i])
+        if fr.changed:
+            changed = True
+        new_args.append(fr.expr)
+        i = i + 1
+
+    # Reconstruct shallow copy with folded children if any child changed
+    cur: ColExpr = e
+    if changed:
+        cur = ColExpr(
+            e.kind, e.op, e.col_name, e.alias_name,
+            e.lit_i, e.lit_f, e.lit_b, e.lit_s, e.lit_d, e.target_dtype,
+            e.arg_i1, e.arg_i2, e.arg_f1, e.arg_f2, e.arg_s1, e.arg_s2,
+            new_args, e.udf
+        )
+
+    # Constant folding strictly for safe non-trapping integer/boolean subtrees
+    if cur.kind == "bin_arith" and len(cur.args) == 2:
+        a0: ColExpr = cur.args[0]
+        a1: ColExpr = cur.args[1]
+        if a0.kind == "lit_int" and a1.kind == "lit_int":
+            x: int = a0.lit_i
+            y: int = a1.lit_i
+            if cur.op == "add":
+                if not ((y > 0 and x > INT64_MAX - y) or (y < 0 and x < INT64_MIN - y)):
+                    res_add: ColExpr = lit_int(x + y)
+                    if cur.alias_name != "":
+                        res_add = res_add.alias(cur.alias_name)
+                    return _FoldRes(res_add, True)
+            elif cur.op == "sub":
+                if not ((y < 0 and x > INT64_MAX + y) or (y > 0 and x < INT64_MIN + y)):
+                    res_sub: ColExpr = lit_int(x - y)
+                    if cur.alias_name != "":
+                        res_sub = res_sub.alias(cur.alias_name)
+                    return _FoldRes(res_sub, True)
+            elif cur.op == "mul":
+                if x == 0 or y == 0:
+                    res_m0: ColExpr = lit_int(0)
+                    if cur.alias_name != "":
+                        res_m0 = res_m0.alias(cur.alias_name)
+                    return _FoldRes(res_m0, True)
+                if x == 1:
+                    res_m1: ColExpr = lit_int(y)
+                    if cur.alias_name != "":
+                        res_m1 = res_m1.alias(cur.alias_name)
+                    return _FoldRes(res_m1, True)
+                if y == 1:
+                    res_m2: ColExpr = lit_int(x)
+                    if cur.alias_name != "":
+                        res_m2 = res_m2.alias(cur.alias_name)
+                    return _FoldRes(res_m2, True)
+
+    if cur.kind == "cmp" and len(cur.args) == 2:
+        c0: ColExpr = cur.args[0]
+        c1: ColExpr = cur.args[1]
+        if c0.kind == "lit_int" and c1.kind == "lit_int":
+            l_v: int = c0.lit_i
+            r_v: int = c1.lit_i
+            bv: bool = False
+            ok_c: bool = True
+            if cur.op == "eq":
+                bv = (l_v == r_v)
+            elif cur.op == "neq":
+                bv = (l_v != r_v)
+            elif cur.op == "lt":
+                bv = (l_v < r_v)
+            elif cur.op == "lte":
+                bv = (l_v <= r_v)
+            elif cur.op == "gt":
+                bv = (l_v > r_v)
+            elif cur.op == "gte":
+                bv = (l_v >= r_v)
+            else:
+                ok_c = False
+            if ok_c:
+                res_c: ColExpr = lit_bool(bv)
+                if cur.alias_name != "":
+                    res_c = res_c.alias(cur.alias_name)
+                return _FoldRes(res_c, True)
+
+    # 3VL-respectful boolean identities:
+    if cur.kind == "not" and len(cur.args) == 1:
+        sub: ColExpr = cur.args[0]
+        if sub.kind == "lit_bool":
+            rn: ColExpr = lit_bool(not sub.lit_b)
+            if cur.alias_name != "":
+                rn = rn.alias(cur.alias_name)
+            return _FoldRes(rn, True)
+        if sub.kind == "not" and len(sub.args) == 1:
+            return _FoldRes(sub.args[0], True)
+
+    if cur.kind == "and" and len(cur.args) == 2:
+        b0: ColExpr = cur.args[0]
+        b1: ColExpr = cur.args[1]
+        if b0.kind == "lit_bool":
+            if b0.lit_b:
+                return _FoldRes(b1, True)
+            elif expr_is_error_safe(b1) and (not expr_contains_udf_or_nondet(b1)):
+                return _FoldRes(lit_bool(False), True)
+        if b1.kind == "lit_bool":
+            if b1.lit_b:
+                return _FoldRes(b0, True)
+            elif expr_is_error_safe(b0) and (not expr_contains_udf_or_nondet(b0)):
+                return _FoldRes(lit_bool(False), True)
+    elif cur.kind == "or" and len(cur.args) == 2:
+        b0_o: ColExpr = cur.args[0]
+        b1_o: ColExpr = cur.args[1]
+        if b0_o.kind == "lit_bool":
+            if not b0_o.lit_b:
+                return _FoldRes(b1_o, True)
+            elif expr_is_error_safe(b1_o) and (not expr_contains_udf_or_nondet(b1_o)):
+                return _FoldRes(lit_bool(True), True)
+        if b1_o.kind == "lit_bool":
+            if not b1_o.lit_b:
+                return _FoldRes(b0_o, True)
+            elif expr_is_error_safe(b0_o) and (not expr_contains_udf_or_nondet(b0_o)):
+                return _FoldRes(lit_bool(True), True)
+
+    return _FoldRes(cur, changed)
+
+def _reachable_set(nodes: list[PlanNode], root_id: int) -> dict[int, bool]:
+    order: list[int] = []
+    _topo_collect(nodes, root_id, order, {})
+    mp: dict[int, bool] = {}
+    i: int = 0
+    while i < len(order):
+        mp[order[i]] = True
+        i = i + 1
+    return mp
+
+def _pass_constant_fold(nodes: list[PlanNode], root_id: int, trace: list[str]) -> bool:
+    any_chg: bool = False
+    reach: dict[int, bool] = _reachable_set(nodes, root_id)
+    i: int = 0
+    while i < len(nodes):
+        nd: PlanNode = nodes[i]
+        if not (nd.node_id in reach):
+            i = i + 1
+            continue
+        nd_p_opt: ColExpr | None = nd.pred
+        if nd.kind == "Filter" and nd_p_opt != None:
+            fr_p: _FoldRes = _fold_expr_safe(nd_p_opt)
+            if fr_p.changed:
+                nd.pred = fr_p.expr
+                any_chg = True
+                trace.append("const_fold: Filter #" + str(nd.node_id))
+        elif nd.kind == "Projection" or nd.kind == "WithColumns":
+            j: int = 0
+            while j < len(nd.exprs):
+                fr_e: _FoldRes = _fold_expr_safe(nd.exprs[j])
+                if fr_e.changed:
+                    nd.exprs[j] = fr_e.expr
+                    any_chg = True
+                    trace.append("const_fold: " + nd.kind + " #" + str(nd.node_id))
+                j = j + 1
+        i = i + 1
+    return any_chg
+
+# --- 5. Pass 3: Fusion + Redundant Identity Projection Elimination ---
+
+def _is_identity_projection(nd: PlanNode, child: PlanNode) -> bool:
+    if len(nd.exprs) != child.output_schema.width():
+        return False
+    i: int = 0
+    while i < len(nd.exprs):
+        ex: ColExpr = nd.exprs[i]
+        if ex.kind != "col":
+            return False
+        if ex.alias_name != "" and ex.alias_name != ex.col_name:
+            return False
+        if ex.col_name != child.output_schema.field_at(i).name():
+            return False
+        i = i + 1
+    return True
+
+def _pass_redundant_and_fusion(nodes: list[PlanNode], root_id_ref: list[int], trace: list[str]) -> bool:
+    changed: bool = False
+    root_id: int = root_id_ref[0]
+    reach: dict[int, bool] = _reachable_set(nodes, root_id)
+    retired: dict[int, bool] = {}
+    i: int = 0
+    while i < len(nodes):
+        nd: PlanNode = nodes[i]
+        if (not (nd.node_id in reach)) or (nd.node_id in retired):
+            i = i + 1
+            continue
+        if len(nd.inputs) == 1:
+            cid: int = nd.inputs[0]
+            child: PlanNode = nodes[_find_idx(nodes, cid)]
+            # Redundant identity Projection elimination
+            if nd.kind == "Projection" and _is_identity_projection(nd, child):
+                if nd.node_id == root_id:
+                    root_id_ref[0] = cid
+                    root_id = cid
+                _replace_input(nodes, nd.node_id, cid, nd.node_id)
+                nd.inputs = []
+                retired[nd.node_id] = True
+                trace.append("elim_identity_proj: #" + str(nd.node_id) + " -> #" + str(cid))
+                changed = True
+            # Adjacent Filter fusion (ONLY if both pure & error-safe so error visibility cannot swap)
+            elif nd.kind == "Filter" and child.kind == "Filter":
+                p_top_opt: ColExpr | None = nd.pred
+                p_bot_opt: ColExpr | None = child.pred
+                if p_top_opt != None and p_bot_opt != None:
+                    p_top: ColExpr = p_top_opt
+                    p_bot: ColExpr = p_bot_opt
+                    if expr_is_error_safe(p_top) and expr_is_error_safe(p_bot) and (not expr_contains_udf_or_nondet(p_top)) and (not expr_contains_udf_or_nondet(p_bot)):
+                        nd.pred = p_bot.and_(p_top)
+                        nd.inputs = child.inputs[:]
+                        nd.input_refs = _merge_str_lists(child.input_refs, nd.input_refs)
+                        child.inputs = []
+                        retired[child.node_id] = True
+                        trace.append("fuse_filter: #" + str(nd.node_id) + " + #" + str(child.node_id))
+                        changed = True
+            # Adjacent Limit fusion
+            elif nd.kind == "Limit" and child.kind == "Limit":
+                nd.limit_n = nd.limit_n if nd.limit_n < child.limit_n else child.limit_n
+                nd.est_rows = nd.limit_n if nd.limit_n < nd.est_rows else nd.est_rows
+                nd.inputs = child.inputs[:]
+                child.inputs = []
+                retired[child.node_id] = True
+                trace.append("fuse_limit: #" + str(nd.node_id) + " + #" + str(child.node_id))
+                changed = True
+        i = i + 1
+    return changed
+
+# --- 6. Predicate Pushdown (With Forbidden Rewrite Guards) ---
+
+def _can_push_past_with_columns(p_deps: list[str], wc_nd: PlanNode) -> bool:
+    if wc_nd.side_effects:
+        return False
+    # Predicate can ONLY push past WithColumns if NONE of predicate's columns were computed/overwritten by WithColumns
+    wc_targets: dict[str, bool] = {}
+    i: int = 0
+    while i < len(wc_nd.exprs):
+        ex: ColExpr = wc_nd.exprs[i]
+        # Forbidden rewrite check: if WithColumns computes an unsafe expression, pushing filter before it would hide errors!
+        if not expr_is_error_safe(ex) or expr_contains_udf_or_nondet(ex):
+            return False
+        wc_targets[ex.output_name()] = True
+        i = i + 1
+    j: int = 0
+    while j < len(p_deps):
+        if p_deps[j] in wc_targets:
+            return False
+        j = j + 1
+    return True
+
+def _can_push_past_projection(p_deps: list[str], pr_nd: PlanNode) -> bool:
+    # Check that every dependency of p is a straight identity `col(x)` in Projection AND Projection has no erroring exprs!
+    col_pass: dict[str, bool] = {}
+    i: int = 0
+    while i < len(pr_nd.exprs):
+        ex: ColExpr = pr_nd.exprs[i]
+        if not expr_is_error_safe(ex) or expr_contains_udf_or_nondet(ex) or ex.kind == "agg":
+            return False
+        if ex.kind == "col" and (ex.alias_name == "" or ex.alias_name == ex.col_name):
+            col_pass[ex.col_name] = True
+        i = i + 1
+    j: int = 0
+    while j < len(p_deps):
+        if not (p_deps[j] in col_pass):
+            return False
+        j = j + 1
+    return True
+
+def _pass_predicate_pushdown(nodes: list[PlanNode], root_id_ref: list[int], trace: list[str]) -> bool:
+    changed: bool = False
+    reach: dict[int, bool] = _reachable_set(nodes, root_id_ref[0])
+    retired: dict[int, bool] = {}
+    i: int = 0
+    n_orig: int = len(nodes)
+    while i < n_orig:
+        nd: PlanNode = nodes[i]
+        p_opt: ColExpr | None = nd.pred
+        if (not (nd.node_id in reach)) or (nd.node_id in retired) or nd.kind != "Filter" or p_opt == None or len(nd.inputs) != 1:
+            i = i + 1
+            continue
+        cid: int = nd.inputs[0]
+        child: PlanNode = nodes[_find_idx(nodes, cid)]
+        p: ColExpr = p_opt
+        p_deps: list[str] = []
+        expr_collect_deps(p, p_deps, {})
+
+        # Forbidden barrier checks: never cross UdfBarrier, Sink, Limit, Slice, Distinct, Window, Aggregate, Materialize
+        if child.kind == "UdfBarrier" or child.kind == "Sink" or child.kind == "Limit" or child.kind == "Slice" or child.kind == "Window" or child.kind == "Materialize" or child.kind == "Distinct" or child.kind == "Aggregate" or child.kind == "Explode":
+            i = i + 1
+            continue
+
+        # Must be pure error-safe & deterministic to move past projection/sort/join/scan
+        if not expr_is_error_safe(p) or expr_contains_udf_or_nondet(p):
+            i = i + 1
+            continue
+
+        # 1) Filter over Scan (when supports_predicate_pushdown and no pushed_limit yet!)
+        if child.kind == "Scan" and child.scan_spec is not None:
+            sp: ScanSourceSpec = child.scan_spec
+            if sp.supports_predicate_pushdown and sp.pushed_limit < 0:
+                sp_p_opt: ColExpr | None = sp.pushed_predicate
+                new_pred: ColExpr = p if sp_p_opt == None else sp_p_opt.and_(p)
+                new_sp: ScanSourceSpec = sp.with_pushed(sp.pushed_columns, new_pred, sp.pushed_limit)
+                child.scan_spec = new_sp
+                child.est_rows = nd.est_rows
+                child.est_bytes = nd.est_bytes
+                if nd.node_id == root_id_ref[0]:
+                    root_id_ref[0] = cid
+                _replace_input(nodes, nd.node_id, cid, nd.node_id)
+                nd.inputs = []
+                retired[nd.node_id] = True
+                trace.append("push_pred_into_scan: Filter #" + str(nd.node_id) + " -> Scan #" + str(cid))
+                changed = True
+                i = i + 1
+                continue
+
+        # 2) Filter over WithColumns / Projection / Sort -> swap Filter down below child
+        if (child.kind == "WithColumns" and _can_push_past_with_columns(p_deps, child)) or (child.kind == "Projection" and _can_push_past_projection(p_deps, child)) or (child.kind == "Sort"):
+            grand_id: int = child.inputs[0]
+            grand_nd: PlanNode = nodes[_find_idx(nodes, grand_id)]
+            new_f_id: int = _next_nid(nodes)
+            new_f: PlanNode = PlanNode(
+                new_f_id, "Filter", [grand_id], grand_nd.output_schema, p_deps,
+                nd.est_rows if nd.est_rows < grand_nd.est_rows else grand_nd.est_rows,
+                nd.est_bytes, grand_nd.ordering, grand_nd.ordering_asc,
+                grand_nd.partitioning, True, False, False, "low"
+            )
+            new_f.pred = p
+            nodes.append(new_f)
+            child.inputs[0] = new_f_id
+            if nd.node_id == root_id_ref[0]:
+                root_id_ref[0] = cid
+            _replace_input(nodes, nd.node_id, cid, nd.node_id)
+            nd.inputs = []
+            retired[nd.node_id] = True
+            trace.append("push_pred_below_" + child.kind + ": #" + str(nd.node_id) + " -> #" + str(new_f_id))
+            changed = True
+            i = i + 1
+            continue
+
+        # 3) Filter over Join (Split AND conjuncts; strictly enforce Left/Right/Full outer-join guards!)
+        if child.kind == "Join" and (child.join_how == "inner" or child.join_how == "left"):
+            l_id: int = child.inputs[0]
+            r_id: int = child.inputs[1]
+            l_fs: FrameSchema = nodes[_find_idx(nodes, l_id)].output_schema
+            r_fs: FrameSchema = nodes[_find_idx(nodes, r_id)].output_schema
+            conjs: list[ColExpr] = _split_and_conjuncts(p)
+            push_l: list[ColExpr] = []
+            push_r: list[ColExpr] = []
+            stay: list[ColExpr] = []
+            # Build omitted/suffixed map for right side disambiguation
+            r_key_omit: dict[str, bool] = {}
+            oi: int = 0
+            while oi < len(child.join_right_on):
+                r_key_omit[child.join_right_on[oi]] = True
+                oi = oi + 1
+            ci_j: int = 0
+            while ci_j < len(conjs):
+                cj: ColExpr = conjs[ci_j]
+                c_deps: list[str] = []
+                expr_collect_deps(cj, c_deps, {})
+                in_l: bool = _all_in_schema(c_deps, l_fs)
+                # Right columns not shadowed by left schema nor suffixed
+                in_r_strict: bool = (not in_l) and _all_in_schema(c_deps, r_fs)
+                no_overlap_l: bool = True
+                kd: int = 0
+                while kd < len(c_deps):
+                    if l_fs.has_field(c_deps[kd]) or (c_deps[kd] in r_key_omit):
+                        no_overlap_l = False
+                    kd = kd + 1
+                if in_l and (not _all_in_schema(c_deps, r_fs)):
+                    # Safe for both inner and left join (only left branch)
+                    push_l.append(cj)
+                elif child.join_how == "inner" and in_r_strict and no_overlap_l:
+                    # ONLY Inner join may push onto right branch; Left join NEVER pushes to null-padded right branch!
+                    push_r.append(cj)
+                else:
+                    stay.append(cj)
+                ci_j = ci_j + 1
+
+            if len(push_l) > 0 or len(push_r) > 0:
+                if len(push_l) > 0:
+                    fl_id: int = _next_nid(nodes)
+                    fl_pred: ColExpr = _join_conjuncts(push_l)
+                    fl_deps: list[str] = []
+                    expr_collect_deps(fl_pred, fl_deps, {})
+                    fl_est: int = nodes[_find_idx(nodes, l_id)].est_rows // 2
+                    fl_nd: PlanNode = PlanNode(
+                        fl_id, "Filter", [l_id], l_fs, fl_deps, fl_est,
+                        l_fs.width() * 8 * fl_est, [], [], "single", True, False, False, "low"
+                    )
+                    fl_nd.pred = fl_pred
+                    nodes.append(fl_nd)
+                    child.inputs[0] = fl_id
+                    trace.append("push_pred_join_left: #" + str(fl_id) + " below Join #" + str(cid))
+                if len(push_r) > 0:
+                    fr_id: int = _next_nid(nodes)
+                    fr_pred: ColExpr = _join_conjuncts(push_r)
+                    fr_deps: list[str] = []
+                    expr_collect_deps(fr_pred, fr_deps, {})
+                    fr_est: int = nodes[_find_idx(nodes, r_id)].est_rows // 2
+                    fr_nd: PlanNode = PlanNode(
+                        fr_id, "Filter", [r_id], r_fs, fr_deps, fr_est,
+                        r_fs.width() * 8 * fr_est, [], [], "single", True, False, False, "low"
+                    )
+                    fr_nd.pred = fr_pred
+                    nodes.append(fr_nd)
+                    child.inputs[1] = fr_id
+                    trace.append("push_pred_join_right: #" + str(fr_id) + " below InnerJoin #" + str(cid))
+                if len(stay) == 0:
+                    if nd.node_id == root_id_ref[0]:
+                        root_id_ref[0] = cid
+                    _replace_input(nodes, nd.node_id, cid, nd.node_id)
+                    nd.inputs = []
+                    retired[nd.node_id] = True
+                else:
+                    nd.pred = _join_conjuncts(stay)
+                changed = True
+        i = i + 1
+    return changed
+
+# --- 7. Projection Pushdown (Column Pruning; Never Drops Required/Unsafe-Error Cols) ---
+
+class _LiveMap:
+    idx: dict[int, int]
+    cols: list[list[str]]
+    def __init__(self: _LiveMap) -> None:
+        self.idx = {}
+        self.cols = []
+    def merge(self: _LiveMap, nid: int, xs: list[str]) -> None:
+        if nid in self.idx:
+            pos: int = self.idx[nid]
+            self.cols[pos] = _merge_str_lists(self.cols[pos], xs)
+        else:
+            pos2: int = len(self.cols)
+            self.cols.append(xs[:])
+            self.idx[nid] = pos2
+    def get_cols(self: _LiveMap, nid: int, fallback: list[str]) -> list[str]:
+        if nid in self.idx:
+            return self.cols[self.idx[nid]]
+        return fallback
+
+def _pass_projection_pushdown(nodes: list[PlanNode], root_id: int, trace: list[str]) -> bool:
+    live_map: _LiveMap = _LiveMap()
+    r_nd: PlanNode = nodes[_find_idx(nodes, root_id)]
+    live_map.merge(root_id, r_nd.output_schema.names())
+
+    # Traverse reverse-topologically (high IDs downward, using fixpoint loop over reachability edges)
+    order: list[int] = []
+    _topo_collect(nodes, root_id, order, {})
+
+    any_chg: bool = False
+    oi: int = len(order) - 1
+    while oi >= 0:
+        nid: int = order[oi]
+        nd: PlanNode = nodes[_find_idx(nodes, nid)]
+        out_live: list[str] = live_map.get_cols(nid, nd.output_schema.names())
+        k: str = nd.kind
+
+        if k == "Scan":
+            if nd.scan_spec is not None:
+                sp: ScanSourceSpec = nd.scan_spec
+                if sp.supports_projection_pushdown and len(out_live) > 0 and len(out_live) < sp.base_schema.width():
+                    need: list[str] = out_live[:]
+                    if sp.pushed_predicate is not None:
+                        p_deps: list[str] = []
+                        expr_collect_deps(sp.pushed_predicate, p_deps, {})
+                        need = _merge_str_lists(need, p_deps)
+                    # Canonicalize order to base_schema order
+                    ordered_need: list[str] = _order_to_schema(need, sp.base_schema)
+                    if len(ordered_need) < sp.base_schema.width() and (nox.strings.join(ordered_need, ",") != nox.strings.join(sp.pushed_columns, ",")):
+                        new_sp2: ScanSourceSpec = sp.with_pushed(ordered_need, sp.pushed_predicate, sp.pushed_limit)
+                        nd.scan_spec = new_sp2
+                        nd.output_schema = new_sp2.effective_schema()
+                        trace.append("proj_pushdown_scan: #" + str(nid) + " cols=" + str(len(ordered_need)) + "/" + str(sp.base_schema.width()))
+                        any_chg = True
+        elif k == "DataFrameSource":
+            if nd.rel_source is not None:
+                rt: RelTable = nd.rel_source
+                if len(out_live) > 0 and len(out_live) < rt.schema.width():
+                    ord_df: list[str] = _order_to_schema(out_live, rt.schema)
+                    if nox.strings.join(ord_df, ",") != nox.strings.join(nd.pushed_source_cols, ","):
+                        nd.pushed_source_cols = ord_df
+                        f_kept: list[FrameField] = []
+                        fi: int = 0
+                        while fi < len(ord_df):
+                            f_kept.append(rt.schema.field(ord_df[fi]))
+                            fi = fi + 1
+                        nd.output_schema = FrameSchema(f_kept)
+                        trace.append("proj_pushdown_source: #" + str(nid) + " cols=" + str(len(ord_df)) + "/" + str(rt.schema.width()))
+                        any_chg = True
+        elif k == "Projection":
+            need_p: list[str] = []
+            ei: int = 0
+            while ei < len(nd.exprs):
+                ex: ColExpr = nd.exprs[ei]
+                # Keep all expressions in explicit Projection because Projection ALREADY selected output cols,
+                # plus keep unsafe erroring expressions' deps!
+                deps: list[str] = []
+                expr_collect_deps(ex, deps, {})
+                need_p = _merge_str_lists(need_p, deps)
+                ei = ei + 1
+            if len(nd.inputs) == 1:
+                live_map.merge(nd.inputs[0], need_p)
+        elif k == "WithColumns":
+            # Propagate needed downstream cols not produced by WithColumns + deps of live OR unsafe WithColumns exprs
+            need_w: list[str] = []
+            wc_out_names: dict[str, bool] = {}
+            wi: int = 0
+            while wi < len(nd.exprs):
+                exw: ColExpr = nd.exprs[wi]
+                onm: str = exw.output_name()
+                wc_out_names[onm] = True
+                # Is this output needed downstream OR could it trap at runtime?
+                used_down: bool = _str_in_list(onm, out_live) or (not expr_is_error_safe(exw)) or expr_contains_udf_or_nondet(exw)
+                if used_down:
+                    wdeps: list[str] = []
+                    expr_collect_deps(exw, wdeps, {})
+                    need_w = _merge_str_lists(need_w, wdeps)
+                wi = wi + 1
+            li: int = 0
+            while li < len(out_live):
+                if not (out_live[li] in wc_out_names):
+                    need_w = _merge_str_lists(need_w, [out_live[li]])
+                li = li + 1
+            if len(nd.inputs) == 1:
+                live_map.merge(nd.inputs[0], need_w)
+        elif k == "Filter":
+            need_f: list[str] = out_live[:]
+            if nd.pred is not None:
+                fdeps: list[str] = []
+                expr_collect_deps(nd.pred, fdeps, {})
+                need_f = _merge_str_lists(need_f, fdeps)
+            if len(nd.inputs) == 1:
+                live_map.merge(nd.inputs[0], need_f)
+        elif k == "Aggregate":
+            need_a: list[str] = nd.agg_keys[:]
+            ai: int = 0
+            while ai < len(nd.agg_specs):
+                tc: str = nd.agg_specs[ai].target_col
+                if tc != "":
+                    need_a = _merge_str_lists(need_a, [tc])
+                ai = ai + 1
+            if len(nd.inputs) == 1:
+                live_map.merge(nd.inputs[0], need_a)
+        elif k == "Join":
+            l_id: int = nd.inputs[0]
+            r_id: int = nd.inputs[1]
+            l_fs: FrameSchema = nodes[_find_idx(nodes, l_id)].output_schema
+            r_fs: FrameSchema = nodes[_find_idx(nodes, r_id)].output_schema
+            l_need: list[str] = nd.join_left_on[:]
+            r_need: list[str] = nd.join_right_on[:]
+            ji: int = 0
+            while ji < len(out_live):
+                nm: str = out_live[ji]
+                if l_fs.has_field(nm):
+                    l_need = _merge_str_lists(l_need, [nm])
+                if r_fs.has_field(nm):
+                    r_need = _merge_str_lists(r_need, [nm])
+                elif nd.join_suffix != "" and nm.endswith(nd.join_suffix):
+                    base_nm: str = nm[0:len(nm) - len(nd.join_suffix)]
+                    if r_fs.has_field(base_nm):
+                        r_need = _merge_str_lists(r_need, [base_nm])
+                ji = ji + 1
+            live_map.merge(l_id, l_need)
+            live_map.merge(r_id, r_need)
+        elif k == "Sort":
+            need_s: list[str] = _merge_str_lists(out_live, nd.sort_by)
+            live_map.merge(nd.inputs[0], need_s)
+        elif k == "Distinct":
+            need_d: list[str] = out_live[:]
+            if nd.distinct_subset is not None:
+                i_d: int = 0
+                while i_d < len(nd.distinct_subset):
+                    need_d = _merge_str_lists(need_d, [nd.distinct_subset[i_d]])
+                    i_d = i_d + 1
+            else:
+                need_d = nodes[_find_idx(nodes, nd.inputs[0])].output_schema.names()
+            live_map.merge(nd.inputs[0], need_d)
+        elif k == "Window":
+            need_wn: list[str] = out_live[:]
+            if nd.win_part is not None:
+                pi_w: int = 0
+                while pi_w < len(nd.win_part):
+                    need_wn = _merge_str_lists(need_wn, [nd.win_part[pi_w]])
+                    pi_w = pi_w + 1
+            if nd.win_order is not None:
+                oi_w: int = 0
+                while oi_w < len(nd.win_order):
+                    need_wn = _merge_str_lists(need_wn, [nd.win_order[oi_w]])
+                    oi_w = oi_w + 1
+            wi_o: int = 0
+            while wi_o < len(nd.win_ops):
+                if nd.win_ops[wi_o].target_col != "":
+                    need_wn = _merge_str_lists(need_wn, [nd.win_ops[wi_o].target_col])
+                wi_o = wi_o + 1
+            live_map.merge(nd.inputs[0], need_wn)
+        elif k == "Limit" or k == "Slice" or k == "Explode":
+            live_map.merge(nd.inputs[0], out_live)
+        elif k == "Union":
+            ui: int = 0
+            while ui < len(nd.inputs):
+                ch_fs: FrameSchema = nodes[_find_idx(nodes, nd.inputs[ui])].output_schema
+                sub_live: list[str] = []
+                si_u: int = 0
+                while si_u < len(out_live):
+                    if ch_fs.has_field(out_live[si_u]):
+                        sub_live.append(out_live[si_u])
+                    si_u = si_u + 1
+                live_map.merge(nd.inputs[ui], sub_live)
+                ui = ui + 1
+        elif k == "UdfBarrier" or k == "Sink" or k == "Materialize":
+            # Barriers demand full upstream schema cleanly
+            ui_b: int = 0
+            while ui_b < len(nd.inputs):
+                b_in: PlanNode = nodes[_find_idx(nodes, nd.inputs[ui_b])]
+                live_map.merge(nd.inputs[ui_b], b_in.output_schema.names())
+                ui_b = ui_b + 1
+        oi = oi - 1
+    return any_chg
+
+def _str_in_list(s: str, xs: list[str]) -> bool:
+    i: int = 0
+    while i < len(xs):
+        if xs[i] == s:
+            return True
+        i = i + 1
+    return False
+
+def _order_to_schema(cols: list[str], fs: FrameSchema) -> list[str]:
+    want: dict[str, bool] = {}
+    i: int = 0
+    while i < len(cols):
+        want[cols[i]] = True
+        i = i + 1
+    out: list[str] = []
+    j: int = 0
+    while j < fs.width():
+        nm: str = fs.field_at(j).name()
+        if nm in want:
+            out.append(nm)
+        j = j + 1
+    return out
+
+def _topo_collect(nodes: list[PlanNode], nid: int, out: list[int], seen: dict[int, bool]) -> None:
+    if nid in seen:
+        return
+    seen[nid] = True
+    nd: PlanNode = nodes[_find_idx(nodes, nid)]
+    i: int = 0
+    while i < len(nd.inputs):
+        _topo_collect(nodes, nd.inputs[i], out, seen)
+        i = i + 1
+    out.append(nid)
+
+# --- 8. Limit Pushdown (Strictly Forbidden Below Sort/Join/Aggregate/Filter/Distinct/Window/UDF) ---
+
+def _pass_limit_pushdown(nodes: list[PlanNode], root_id_ref: list[int], trace: list[str]) -> bool:
+    changed: bool = False
+    reach: dict[int, bool] = _reachable_set(nodes, root_id_ref[0])
+    retired: dict[int, bool] = {}
+    i: int = 0
+    while i < len(nodes):
+        nd: PlanNode = nodes[i]
+        if (not (nd.node_id in reach)) or (nd.node_id in retired):
+            i = i + 1
+            continue
+        if nd.kind == "Limit" and len(nd.inputs) == 1:
+            cid: int = nd.inputs[0]
+            child: PlanNode = nodes[_find_idx(nodes, cid)]
+            # Strictly push ONLY into Scan (supports_limit_pushdown, no predicate conflict) or swap below non-agg pure Projection!
+            if child.kind == "Scan" and child.scan_spec is not None:
+                sp: ScanSourceSpec = child.scan_spec
+                if sp.supports_limit_pushdown and (sp.pushed_limit < 0 or nd.limit_n < sp.pushed_limit):
+                    child.scan_spec = sp.with_pushed(sp.pushed_columns, sp.pushed_predicate, nd.limit_n)
+                    child.est_rows = nd.limit_n if nd.limit_n < child.est_rows else child.est_rows
+                    if nd.node_id == root_id_ref[0]:
+                        root_id_ref[0] = cid
+                    _replace_input(nodes, nd.node_id, cid, nd.node_id)
+                    nd.inputs = []
+                    retired[nd.node_id] = True
+                    trace.append("push_limit_scan: #" + str(nd.node_id) + " -> Scan #" + str(cid) + " (n=" + str(nd.limit_n) + ")")
+                    changed = True
+            elif child.kind == "Projection":
+                # Pure non-agg, error-safe projection preserves row count 1-to-1
+                safe_p: bool = True
+                ej: int = 0
+                while ej < len(child.exprs):
+                    ex: ColExpr = child.exprs[ej]
+                    if ex.kind == "agg" or (not expr_is_error_safe(ex)) or expr_contains_udf_or_nondet(ex):
+                        safe_p = False
+                        break
+                    ej = ej + 1
+                if safe_p:
+                    grand_id: int = child.inputs[0]
+                    grand_nd: PlanNode = nodes[_find_idx(nodes, grand_id)]
+                    new_l_id: int = _next_nid(nodes)
+                    new_l: PlanNode = PlanNode(
+                        new_l_id, "Limit", [grand_id], grand_nd.output_schema, [],
+                        nd.limit_n if nd.limit_n < grand_nd.est_rows else grand_nd.est_rows,
+                        nd.est_bytes, grand_nd.ordering, grand_nd.ordering_asc,
+                        grand_nd.partitioning, True, False, False, "low"
+                    )
+                    new_l.limit_n = nd.limit_n
+                    nodes.append(new_l)
+                    child.inputs[0] = new_l_id
+                    if nd.node_id == root_id_ref[0]:
+                        root_id_ref[0] = cid
+                    _replace_input(nodes, nd.node_id, cid, nd.node_id)
+                    nd.inputs = []
+                    retired[nd.node_id] = True
+                    trace.append("push_limit_below_proj: #" + str(nd.node_id) + " -> #" + str(new_l_id))
+                    changed = True
+        i = i + 1
+    return changed
+
+# --- 9. Duplicate Pure Source Deduplication + Join Strategy + Top-K Fusion + Physical Selection ---
+
+def _pass_dedup_pure_sources(nodes: list[PlanNode], root_id: int, trace: list[str]) -> int:
+    reach: dict[int, bool] = _reachable_set(nodes, root_id)
+    reused: int = 0
+    first_by_sig: dict[str, int] = {}
+    i: int = 0
+    while i < len(nodes):
+        nd: PlanNode = nodes[i]
+        if (nd.node_id in reach) and (nd.kind == "Scan" or nd.kind == "DataFrameSource") and (not nd.side_effects):
+            sig: str = nd.structural_key()
+            if sig in first_by_sig:
+                canon_id: int = first_by_sig[sig]
+                if canon_id != nd.node_id:
+                    _replace_input(nodes, nd.node_id, canon_id, -1)
+                    reused = reused + 1
+                    trace.append("dedup_pure_source: #" + str(nd.node_id) + " -> #" + str(canon_id))
+            else:
+                first_by_sig[sig] = nd.node_id
+        i = i + 1
+    return reused
+
+def _pass_join_and_topk(nodes: list[PlanNode], root_id: int, trace: list[str]) -> None:
+    reach: dict[int, bool] = _reachable_set(nodes, root_id)
+    i: int = 0
+    while i < len(nodes):
+        nd: PlanNode = nodes[i]
+        if not (nd.node_id in reach):
+            i = i + 1
+            continue
+        if nd.kind == "Join" and len(nd.inputs) == 2:
+            l_nd: PlanNode = nodes[_find_idx(nodes, nd.inputs[0])]
+            r_nd: PlanNode = nodes[_find_idx(nodes, nd.inputs[1])]
+            want_build: str = "right" if r_nd.est_rows <= l_nd.est_rows else "left"
+            if nd.join_build_side != want_build:
+                nd.join_build_side = want_build
+                trace.append("join_build_side: #" + str(nd.node_id) + " -> " + want_build)
+        elif nd.kind == "Limit" and len(nd.inputs) == 1:
+            child: PlanNode = nodes[_find_idx(nodes, nd.inputs[0])]
+            if child.kind == "Sort" and (not child.top_k_fused):
+                child.top_k_fused = True
+                nd.top_k_fused = True
+                trace.append("topk_fuse: Sort #" + str(child.node_id) + " + Limit #" + str(nd.node_id) + " (k=" + str(nd.limit_n) + ")")
+        i = i + 1
+
+def _select_physical_mode(nodes: list[PlanNode], budget_hint: int) -> str:
+    mx: int = 0
+    i: int = 0
+    while i < len(nodes):
+        if nodes[i].est_bytes > mx:
+            mx = nodes[i].est_bytes
+        i = i + 1
+    return "streaming_spill" if mx > budget_hint else "memory"
+
+def _plan_fp(nodes: list[PlanNode], root_id: int) -> str:
+    order: list[int] = []
+    _topo_collect(nodes, root_id, order, {})
+    parts: list[str] = []
+    i: int = 0
+    while i < len(order):
+        nd: PlanNode = nodes[_find_idx(nodes, order[i])]
+        parts.append(str(nd.node_id) + ":" + nd.structural_key())
+        i = i + 1
+    return nox.strings.join(parts, "#")
+
+def optimize_plan(plan: LogicalPlan, cfg: OptimizerConfig | None = None) -> LogicalPlan:
+    c: OptimizerConfig = OptimizerConfig() if cfg is None else cfg
+    nodes: list[PlanNode] = _clone_nodes(plan.nodes)
+    root_ref: list[int] = [plan.root_id]
+    trace: list[str] = []
+
+    # Pass 1 always validates binding + schemas regardless of cfg.enabled (error parity!)
+    _pass_bind_validate(nodes, root_ref[0], {})
+    if not c.enabled or c.max_passes == 0:
+        trace.append("optimizer_disabled")
+        return LogicalPlan(
+            nodes, root_ref[0], trace, 0, False,
+            _select_physical_mode(nodes, c.memory_budget_hint), 65536, 1, 0
+        )
+
+    seen_fps: dict[str, int] = {}
+    seen_fps[_plan_fp(nodes, root_ref[0])] = 0
+    passes_run: int = 0
+    cse_reused: int = 0
+
+    while passes_run < c.max_passes:
+        passes_run = passes_run + 1
+        snap_nodes: list[PlanNode] = _clone_nodes(nodes)
+        snap_root: int = root_ref[0]
+        snap_fp: str = _plan_fp(nodes, root_ref[0])
+
+        progressed: bool = False
+        if c.constant_folding:
+            if _pass_constant_fold(nodes, root_ref[0], trace):
+                progressed = True
+        if c.redundant_elim:
+            if _pass_redundant_and_fusion(nodes, root_ref, trace):
+                progressed = True
+        if c.predicate_pushdown:
+            if _pass_predicate_pushdown(nodes, root_ref, trace):
+                progressed = True
+        if c.projection_pushdown:
+            if _pass_projection_pushdown(nodes, root_ref[0], trace):
+                progressed = True
+        if c.limit_pushdown:
+            if _pass_limit_pushdown(nodes, root_ref, trace):
+                progressed = True
+
+        new_fp: str = _plan_fp(nodes, root_ref[0])
+        if new_fp == snap_fp or (not progressed):
+            trace.append("fixpoint_converged_pass_" + str(passes_run))
+            break
+        if new_fp in seen_fps:
+            # Rewrite cycle detected -> restore last acyclic plan & break safely
+            nodes = snap_nodes
+            root_ref[0] = snap_root
+            trace.append("rewrite_cycle_detected_halted_pass_" + str(passes_run))
+            break
+        seen_fps[new_fp] = passes_run
+
+    if c.duplicate_scan_dedup:
+        cse_reused = _pass_dedup_pure_sources(nodes, root_ref[0], trace)
+    if c.join_strategy_opt:
+        _pass_join_and_topk(nodes, root_ref[0], trace)
+
+    phys_mode: str = _select_physical_mode(nodes, c.memory_budget_hint)
+    trace.append("physical_mode=" + phys_mode)
+    return LogicalPlan(
+        nodes, root_ref[0], trace, passes_run, True,
+        phys_mode, 65536, 1, cse_reused
+    )
+
+# --- 10. Plan Executor & Profile Telemetry ---
+
+def _rel_bytes(rt: RelTable) -> int:
+    b: int = 0
+    i: int = 0
+    while i < len(rt.cols):
+        b = checked_add_nonneg(b, rt.cols[i].logical_bytes(), "exec rel_bytes")
+        i = i + 1
+    return b
+
+def _rel_select_cols(rt: RelTable, names: list[str]) -> RelTable:
+    if len(names) == 0 or len(names) == rt.schema.width():
+        same: bool = len(names) == rt.schema.width()
+        if same:
+            si: int = 0
+            while si < len(names):
+                if rt.schema.field_at(si).name() != names[si]:
+                    same = False
+                    break
+                si = si + 1
+            if same:
+                return rt
+    out_f: list[FrameField] = []
+    out_c: list[Series] = []
+    i: int = 0
+    while i < len(names):
+        idx: int = rt.schema.index_of(names[i])
+        if idx < 0:
+            raise ColumnNotFoundError("source pushed column not found: '" + names[i] + "'")
+        out_f.append(rt.schema.field_at(idx))
+        out_c.append(rt.cols[idx])
+        i = i + 1
+    return RelTable(FrameSchema(out_f), out_c, rt.row_count)
+
+def _rel_slice(rt: RelTable, offset: int, length: int) -> RelTable:
+    if offset < 0 or length < 0:
+        raise ShapeError("slice offset and length cannot be negative")
+    safe_off: int = offset
+    actual: int = length
+    if safe_off >= rt.row_count:
+        safe_off = rt.row_count
+        actual = 0
+    elif safe_off + actual > rt.row_count:
+        actual = rt.row_count - safe_off
+    out_c: list[Series] = []
+    i: int = 0
+    while i < len(rt.cols):
+        out_c.append(rt.cols[i].slice(safe_off, actual))
+        i = i + 1
+    return RelTable(rt.schema, out_c, actual)
+
+def _take_table_cols(cols: list[Series], idx: list[int]) -> list[Series]:
+    out: list[Series] = []
+    i: int = 0
+    while i < len(cols):
+        out.append(cols[i].take(idx))
+        i = i + 1
+    return out
+
+def _rel_filter(rt: RelTable, pred: ColExpr) -> RelTable:
+    mask: Series = eval_expr_columns(pred, rt.schema, rt.cols, rt.row_count, False)
+    idx: list[int] = mask_to_selection_indices(mask)
+    return RelTable(rt.schema, _take_table_cols(rt.cols, idx), len(idx))
+
+class PlanExecResult:
+    table: RelTable
+    profile: ExecutionProfile
+    def __init__(self: PlanExecResult, table: RelTable, profile: ExecutionProfile) -> None:
+        self.table = table
+        self.profile = profile
+
+class _ExecMemo:
+    idx: dict[int, int]
+    tables: list[RelTable]
+    def __init__(self: _ExecMemo) -> None:
+        self.idx = {}
+        self.tables = []
+    def has(self: _ExecMemo, nid: int) -> bool:
+        return nid in self.idx
+    def get(self: _ExecMemo, nid: int) -> RelTable:
+        return self.tables[self.idx[nid]]
+    def put(self: _ExecMemo, nid: int, rt: RelTable) -> None:
+        pos: int = len(self.tables)
+        self.tables.append(rt)
+        self.idx[nid] = pos
+
+def _eval_node_exec(
+    plan: LogicalPlan,
+    nid: int,
+    memo: _ExecMemo,
+    ops: list[OperatorProfile],
+    counters: list[int]  # [0]=decoded_cols, [1]=scanned_rows, [2]=cache_hits
+) -> RelTable:
+    nd: PlanNode = plan.node_by_id(nid)
+    if memo.has(nid) and (not nd.side_effects) and nd.kind != "UdfBarrier":
+        cached: RelTable = memo.get(nid)
+        counters[2] = counters[2] + 1
+        ops.append(OperatorProfile(nid, nd.kind, nd.est_rows, cached.row_count, _rel_bytes(cached), 0, 0, 0, 1))
+        return cached
+
+    t0: int = 0
+    out: RelTable = RelTable(nd.output_schema, [], 0)
+    k: str = nd.kind
+
+    if k == "DataFrameSource":
+        if nd.rel_source is None:
+            raise PlanError("DataFrameSource node missing rel_source")
+        src_rt: RelTable = nd.rel_source
+        if len(nd.pushed_source_cols) > 0:
+            out = _rel_select_cols(src_rt, nd.pushed_source_cols)
+        else:
+            out = src_rt
+        counters[0] = counters[0] + len(out.cols)
+        counters[1] = counters[1] + out.row_count
+    elif k == "Scan":
+        if nd.scan_spec is None:
+            raise PlanError("Scan node missing scan_spec")
+        sp: ScanSourceSpec = nd.scan_spec
+        if sp.in_memory_rel is None:
+            raise UnsupportedFeatureError("offline lazy Scan execution for '" + sp.source_kind + "' without in-memory source belongs to E2.5")
+        base_rt: RelTable = sp.in_memory_rel
+        # Materialize ONLY pushed columns first!
+        if len(sp.pushed_columns) > 0:
+            out = _rel_select_cols(base_rt, sp.pushed_columns)
+        else:
+            out = base_rt
+        counters[0] = counters[0] + len(out.cols)
+        counters[1] = counters[1] + out.row_count
+        if sp.pushed_predicate is not None:
+            out = _rel_filter(out, sp.pushed_predicate)
+        if sp.pushed_limit >= 0:
+            out = _rel_slice(out, 0, sp.pushed_limit)
+    elif k == "Projection":
+        in_p: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        fields_p: list[FrameField] = []
+        cols_p: list[Series] = []
+        out_r: int = -1
+        ei: int = 0
+        while ei < len(nd.exprs):
+            s_out: Series = eval_expr_columns(nd.exprs[ei], in_p.schema, in_p.cols, in_p.row_count, True)
+            if out_r < 0:
+                out_r = s_out.len()
+            fields_p.append(FrameField(s_out.name(), s_out.dtype(), True))
+            cols_p.append(s_out)
+            ei = ei + 1
+        out = RelTable(FrameSchema(fields_p), cols_p, out_r if out_r >= 0 else 0)
+    elif k == "WithColumns":
+        in_w: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        col_idx_w: dict[str, int] = {}
+        col_vals_w: list[Series] = []
+        order_w: list[str] = in_w.schema.names()
+        wi: int = 0
+        while wi < len(nd.exprs):
+            sw: Series = eval_expr_columns(nd.exprs[wi], in_w.schema, in_w.cols, in_w.row_count, True)
+            col_idx_w[sw.name()] = len(col_vals_w)
+            col_vals_w.append(sw)
+            if not in_w.schema.has_field(sw.name()) and (not _str_in_list(sw.name(), order_w)):
+                order_w.append(sw.name())
+            wi = wi + 1
+        fields_w: list[FrameField] = []
+        cols_w: list[Series] = []
+        ci: int = 0
+        while ci < len(order_w):
+            nm: str = order_w[ci]
+            s_cur: Series = col_vals_w[col_idx_w[nm]] if (nm in col_idx_w) else in_w.cols[in_w.schema.index_of(nm)]
+            fields_w.append(FrameField(s_cur.name(), s_cur.dtype(), True))
+            cols_w.append(s_cur)
+            ci = ci + 1
+        out = RelTable(FrameSchema(fields_w), cols_w, in_w.row_count)
+    elif k == "Filter":
+        in_f: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        if nd.pred is None:
+            out = in_f
+        else:
+            out = _rel_filter(in_f, nd.pred)
+    elif k == "Aggregate":
+        in_a: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        out = rel_group_by_specs(
+            in_a.schema, in_a.cols, in_a.row_count,
+            nd.agg_keys, nd.agg_specs, nd.drop_nulls, nd.maintain_order, nd.max_groups
+        )
+    elif k == "Join":
+        in_l: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        in_r: RelTable = _eval_node_exec(plan, nd.inputs[1], memo, ops, counters)
+        out = rel_join(
+            in_l, in_r, nd.join_left_on, nd.join_right_on,
+            nd.join_how, nd.join_suffix, nd.join_nulls_equal,
+            nd.join_validate, nd.join_max_rows, nd.join_coerce
+        )
+    elif k == "Sort":
+        in_s: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        skeys: list[Series] = []
+        ski: int = 0
+        while ski < len(nd.sort_by):
+            skeys.append(in_s.cols[in_s.schema.index_of(nd.sort_by[ski])])
+            ski = ski + 1
+        ord_i: list[int] = stable_sort_indices_multi(skeys, nd.sort_asc, nd.sort_nulls_first)
+        out = RelTable(in_s.schema, _take_table_cols(in_s.cols, ord_i), in_s.row_count)
+    elif k == "Limit":
+        child_nd: PlanNode = plan.node_by_id(nd.inputs[0])
+        if nd.top_k_fused and child_nd.kind == "Sort":
+            in_tk: RelTable = _eval_node_exec(plan, child_nd.inputs[0], memo, ops, counters)
+            out = rel_top_k(in_tk, nd.limit_n, child_nd.sort_by, child_nd.sort_asc, child_nd.sort_nulls_first)
+            ops.append(OperatorProfile(child_nd.node_id, "Sort[top_k_fused]", child_nd.est_rows, out.row_count, _rel_bytes(out), 0, 0, _rel_bytes(out), 0))
+        else:
+            in_lm: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+            out = _rel_slice(in_lm, 0, nd.limit_n)
+    elif k == "Slice":
+        in_sl: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        out = _rel_slice(in_sl, nd.slice_offset, nd.slice_length)
+    elif k == "Distinct":
+        in_d: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        out = rel_unique(in_d, nd.distinct_subset, nd.distinct_keep, nd.maintain_order)
+    elif k == "Union":
+        u_ins: list[RelTable] = []
+        ui: int = 0
+        while ui < len(nd.inputs):
+            u_ins.append(_eval_node_exec(plan, nd.inputs[ui], memo, ops, counters))
+            ui = ui + 1
+        out = rel_concat(u_ins, nd.union_how)
+    elif k == "Window":
+        in_wn: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        out = rel_window_apply(in_wn, nd.win_part, nd.win_order, nd.win_asc, nd.win_ops)
+    elif k == "Explode":
+        in_ex: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        if nd.list_col is None:
+            raise PlanError("Explode node missing list_col")
+        out = rel_explode_list(in_ex, nd.list_col)
+    elif k == "Materialize" or k == "Sink":
+        out = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+    elif k == "UdfBarrier":
+        in_u: RelTable = _eval_node_exec(plan, nd.inputs[0], memo, ops, counters)
+        if nd.udf_spec is None:
+            raise PlanError("UdfBarrier missing UdfSpec")
+        us: UdfSpec = nd.udf_spec
+        u_args: list[Series] = []
+        ui2: int = 0
+        while ui2 < len(nd.input_refs):
+            u_args.append(in_u.cols[in_u.schema.index_of(nd.input_refs[ui2])])
+            ui2 = ui2 + 1
+        u_res: Series = us.fn(u_args)
+        if u_res.len() != in_u.row_count:
+            raise ShapeError("UdfBarrier callback returned length " + str(u_res.len()) + ", expected " + str(in_u.row_count))
+        if not u_res.dtype().equals(us.output_dtype):
+            raise DTypeError("UdfBarrier callback returned dtype " + u_res.dtype().name() + ", expected " + us.output_dtype.name())
+        out_f: list[FrameField] = []
+        fi: int = 0
+        while fi < in_u.schema.width():
+            out_f.append(in_u.schema.field_at(fi))
+            fi = fi + 1
+        out_f.append(FrameField(us.name, us.output_dtype, True))
+        out = RelTable(FrameSchema(out_f), in_u.cols[:] + [u_res.rename(us.name)], in_u.row_count)
+    else:
+        raise PlanError("unknown plan node kind: '" + k + "'")
+
+    t1: int = 0
+    out_b: int = _rel_bytes(out)
+    ops.append(OperatorProfile(nid, k, nd.est_rows, out.row_count, out_b, t1 - t0, 0, out_b, 0))
+    if (not nd.side_effects) and k != "UdfBarrier":
+        memo.put(nid, out)
+    return out
+
+def execute_plan(plan: LogicalPlan) -> PlanExecResult:
+    memo: _ExecMemo = _ExecMemo()
+    ops: list[OperatorProfile] = []
+    counters: list[int] = [0, 0, 0]
+    res: RelTable = _eval_node_exec(plan, plan.root_id, memo, ops, counters)
+    prof: ExecutionProfile = ExecutionProfile(
+        plan.optimized, plan.passes_executed, plan.physical_mode,
+        plan.opt_trace[:], 0, counters[0], counters[1], counters[2], ops
+    )
+    return PlanExecResult(res, prof)

@@ -1,0 +1,902 @@
+# df_expr.nox — Expansion II Typed Vectorized Expression DSL (`ColExpr`),
+# Binder (type inference + column dependency set + AST node/depth guards),
+# Trusted Host UDF barrier (`UdfSpec`), and explicit legacy `Expr` bridge.
+# Pure Nox, 100% freestanding & wasm32-wasi portable (NO eval(), zero operator overloading hacks).
+
+__all__: list[str] = [
+    "UdfSpec", "ColExpr", "WhenBuilder", "WhenThenBuilder", "BoundExpr", "EvalResult",
+    "col", "lit_int", "lit_float", "lit_bool", "lit_str", "lit_decimal", "lit_datetime", "lit_null",
+    "expr_add", "expr_sub", "expr_mul", "expr_div", "expr_floordiv", "expr_mod",
+    "expr_eq", "expr_neq", "expr_lt", "expr_lte", "expr_gt", "expr_gte",
+    "expr_and", "expr_or", "expr_not",
+    "expr_sum", "expr_mean", "expr_min", "expr_max", "expr_count", "expr_count_valid",
+    "when", "coalesce", "udf_expr", "expr_from_legacy",
+    "bind_expr", "eval_expr_columns", "eval_expr_with_diagnostics"
+]
+
+import nox.decimal
+from nox.decimal import Decimal
+import nox.strings
+import errors
+from errors import AtlasError, DTypeError, SchemaError, ColumnNotFoundError, ShapeError, ResourceLimitError, UnsupportedFeatureError
+import values
+from values import (
+    Cell, TYPE_NULL, TYPE_INT, TYPE_FLOAT, TYPE_STR, TYPE_BOOL, TYPE_DECIMAL, TYPE_DATETIME
+)
+import expr
+from expr import (
+    Expr, OP_EQ, OP_NEQ, OP_GT, OP_GTE, OP_LT, OP_LTE, OP_IS_MISSING, OP_NOT_MISSING,
+    OP_CONTAINS, OP_STARTS_WITH, OP_ENDS_WITH, OP_REGEX_MATCH, OP_AND, OP_OR, OP_NOT
+)
+import df_types
+from df_types import (
+    DType, FrameSchema, FrameField,
+    dtype_null, dtype_bool, dtype_int64, dtype_float64, dtype_utf8, dtype_decimal, dtype_datetime
+)
+import df_series
+from df_series import Series, series_ints, series_floats, series_bools, series_strs, series_decimals, series_datetimes, series_all_null
+import df_kernels
+from df_kernels import (
+    TryCastResult,
+    kernel_binary_arith, kernel_unary_math, kernel_clip, kernel_round,
+    kernel_compare, kernel_kleene_and, kernel_kleene_or, kernel_kleene_not,
+    kernel_is_null, kernel_is_not_null, kernel_is_nan, kernel_is_not_nan, kernel_is_finite,
+    kernel_fill_null, kernel_fill_nan,
+    kernel_sum, kernel_mean, kernel_min, kernel_max, kernel_variance, kernel_std,
+    kernel_count_valid, kernel_count_rows, kernel_any, kernel_all, kernel_cumsum, kernel_diff,
+    kernel_str_len, kernel_str_byte_len, kernel_str_contains, kernel_str_starts_with, kernel_str_ends_with,
+    kernel_str_trim, kernel_str_casefold, kernel_str_tr_lower, kernel_str_tr_upper,
+    kernel_str_replace, kernel_str_slice, kernel_str_split, kernel_str_concat, kernel_str_regex_match,
+    kernel_dt_part, kernel_where, kernel_coalesce, kernel_try_cast
+)
+
+_MAX_EXPR_NODES: int = 1024
+_MAX_EXPR_DEPTH: int = 128
+
+class UdfSpec:
+    name: str
+    input_dtypes: list[DType]
+    output_dtype: DType
+    fn: (list[Series]) -> Series
+    pure: bool
+    deterministic: bool
+    streaming_safe: bool
+    optimizer_barrier: bool
+
+    def __init__(
+        self: UdfSpec,
+        name: str,
+        input_dtypes: list[DType],
+        output_dtype: DType,
+        fn: (list[Series]) -> Series,
+        pure: bool = True,
+        deterministic: bool = True,
+        streaming_safe: bool = False,
+        optimizer_barrier: bool = True
+    ) -> None:
+        if name == "":
+            raise DTypeError("UDF name cannot be empty")
+        self.name = name
+        self.input_dtypes = input_dtypes
+        self.output_dtype = output_dtype
+        self.fn = fn
+        self.pure = pure
+        self.deterministic = deterministic
+        self.streaming_safe = streaming_safe
+        self.optimizer_barrier = optimizer_barrier
+
+class ColExpr:
+    kind: str
+    op: str
+    col_name: str
+    alias_name: str
+    lit_i: int
+    lit_f: float
+    lit_b: bool
+    lit_s: str
+    lit_d: Decimal
+    target_dtype: DType
+    arg_i1: int
+    arg_i2: int
+    arg_f1: float
+    arg_f2: float
+    arg_s1: str
+    arg_s2: str
+    args: list[ColExpr]
+    udf: UdfSpec | None
+    node_count: int
+    depth: int
+
+    def __init__(
+        self: ColExpr,
+        kind: str,
+        op: str,
+        col_name: str,
+        alias_name: str,
+        lit_i: int,
+        lit_f: float,
+        lit_b: bool,
+        lit_s: str,
+        lit_d: Decimal,
+        target_dtype: DType,
+        arg_i1: int,
+        arg_i2: int,
+        arg_f1: float,
+        arg_f2: float,
+        arg_s1: str,
+        arg_s2: str,
+        args: list[ColExpr],
+        udf: UdfSpec | None
+    ) -> None:
+        total_nodes: int = 1
+        max_child_depth: int = 0
+        i: int = 0
+        n: int = len(args)
+        while i < n:
+            ch: ColExpr = args[i]
+            total_nodes = total_nodes + ch.node_count
+            if ch.depth > max_child_depth:
+                max_child_depth = ch.depth
+            i = i + 1
+        my_depth: int = 1 + max_child_depth
+        if total_nodes > _MAX_EXPR_NODES:
+            raise ResourceLimitError("ColExpr AST node limit exceeded (" + str(total_nodes) + " > " + str(_MAX_EXPR_NODES) + ")")
+        if my_depth > _MAX_EXPR_DEPTH:
+            raise ResourceLimitError("ColExpr AST depth limit exceeded (" + str(my_depth) + " > " + str(_MAX_EXPR_DEPTH) + ")")
+
+        self.kind = kind
+        self.op = op
+        self.col_name = col_name
+        self.alias_name = alias_name
+        self.lit_i = lit_i
+        self.lit_f = lit_f
+        self.lit_b = lit_b
+        self.lit_s = lit_s
+        self.lit_d = lit_d
+        self.target_dtype = target_dtype
+        self.arg_i1 = arg_i1
+        self.arg_i2 = arg_i2
+        self.arg_f1 = arg_f1
+        self.arg_f2 = arg_f2
+        self.arg_s1 = arg_s1
+        self.arg_s2 = arg_s2
+        self.args = args
+        self.udf = udf
+        self.node_count = total_nodes
+        self.depth = my_depth
+
+    def output_name(self: ColExpr) -> str:
+        if self.alias_name != "":
+            return self.alias_name
+        if self.kind == "col":
+            return self.col_name
+        if self.kind == "udf":
+            u: UdfSpec | None = self.udf
+            if u is not None:
+                return u.name
+        if len(self.args) > 0:
+            return self.args[0].output_name()
+        return "literal"
+
+    def alias(self: ColExpr, name: str) -> ColExpr:
+        if name == "":
+            raise SchemaError("expression alias cannot be empty")
+        return ColExpr(
+            self.kind, self.op, self.col_name, name,
+            self.lit_i, self.lit_f, self.lit_b, self.lit_s, self.lit_d,
+            self.target_dtype, self.arg_i1, self.arg_i2, self.arg_f1, self.arg_f2,
+            self.arg_s1, self.arg_s2, self.args, self.udf
+        )
+
+    # Fluent binary arithmetic
+    def add(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_add(self, other)
+    def sub(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_sub(self, other)
+    def mul(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_mul(self, other)
+    def div(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_div(self, other)
+    def floordiv(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_floordiv(self, other)
+    def mod(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_mod(self, other)
+    def pow(self: ColExpr, other: ColExpr) -> ColExpr:
+        return _mk_bin("bin_arith", "pow", self, other)
+
+    # Fluent unary numeric
+    def abs(self: ColExpr) -> ColExpr:
+        return _mk_unary("unary_math", "abs", self)
+    def neg(self: ColExpr) -> ColExpr:
+        return _mk_unary("unary_math", "neg", self)
+    def sign(self: ColExpr) -> ColExpr:
+        return _mk_unary("unary_math", "sign", self)
+    def floor(self: ColExpr) -> ColExpr:
+        return _mk_unary("unary_math", "floor", self)
+    def ceil(self: ColExpr) -> ColExpr:
+        return _mk_unary("unary_math", "ceil", self)
+    def sqrt(self: ColExpr) -> ColExpr:
+        return _mk_unary("unary_math", "sqrt", self)
+    def log(self: ColExpr) -> ColExpr:
+        return _mk_unary("unary_math", "log", self)
+    def exp(self: ColExpr) -> ColExpr:
+        return _mk_unary("unary_math", "exp", self)
+
+    def clip(self: ColExpr, lo: float, hi: float) -> ColExpr:
+        return ColExpr("clip", "clip", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), 0, 0, lo, hi, "", "", [self], None)
+
+    def round(self: ColExpr, decimals: int = 0) -> ColExpr:
+        return ColExpr("round", "round", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), decimals, 0, 0.0, 0.0, "", "", [self], None)
+
+    # Fluent comparisons (3VL; `.eq_` avoids compiler-generated `<Class>_eq` IR symbol)
+    def eq_(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_eq(self, other)
+    def neq(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_neq(self, other)
+    def lt(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_lt(self, other)
+    def lte(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_lte(self, other)
+    def gt(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_gt(self, other)
+    def gte(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_gte(self, other)
+
+    # Fluent Kleene boolean
+    def and_(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_and(self, other)
+    def or_(self: ColExpr, other: ColExpr) -> ColExpr:
+        return expr_or(self, other)
+    def not_(self: ColExpr) -> ColExpr:
+        return expr_not(self)
+
+    # Null & IEEE predicates + fills
+    def is_null(self: ColExpr) -> ColExpr:
+        return _mk_unary("is_null", "is_null", self)
+    def is_not_null(self: ColExpr) -> ColExpr:
+        return _mk_unary("is_not_null", "is_not_null", self)
+    def is_nan(self: ColExpr) -> ColExpr:
+        return _mk_unary("is_nan", "is_nan", self)
+    def is_not_nan(self: ColExpr) -> ColExpr:
+        return _mk_unary("is_not_nan", "is_not_nan", self)
+    def is_finite(self: ColExpr) -> ColExpr:
+        return _mk_unary("is_finite", "is_finite", self)
+    def fill_null(self: ColExpr, fill_expr: ColExpr) -> ColExpr:
+        return _mk_bin("fill_null", "fill_null", self, fill_expr)
+    def fill_nan(self: ColExpr, val: float) -> ColExpr:
+        return ColExpr("fill_nan", "fill_nan", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), 0, 0, val, 0.0, "", "", [self], None)
+
+    # Aggregations & cumulative/diff
+    def sum(self: ColExpr) -> ColExpr:
+        return expr_sum(self)
+    def mean(self: ColExpr) -> ColExpr:
+        return expr_mean(self)
+    def min(self: ColExpr) -> ColExpr:
+        return expr_min(self)
+    def max(self: ColExpr) -> ColExpr:
+        return expr_max(self)
+    def count(self: ColExpr) -> ColExpr:
+        return expr_count(self)
+    def count_valid(self: ColExpr) -> ColExpr:
+        return expr_count_valid(self)
+    def var(self: ColExpr, ddof: int = 1) -> ColExpr:
+        return ColExpr("agg", "variance", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), ddof, 0, 0.0, 0.0, "", "", [self], None)
+    def std(self: ColExpr, ddof: int = 1) -> ColExpr:
+        return ColExpr("agg", "std", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), ddof, 0, 0.0, 0.0, "", "", [self], None)
+    def any(self: ColExpr) -> ColExpr:
+        return _mk_unary("agg", "any", self)
+    def all(self: ColExpr) -> ColExpr:
+        return _mk_unary("agg", "all", self)
+    def cumsum(self: ColExpr) -> ColExpr:
+        return _mk_unary("cumsum", "cumsum", self)
+    def diff(self: ColExpr, periods: int = 1) -> ColExpr:
+        return ColExpr("diff", "diff", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), periods, 0, 0.0, 0.0, "", "", [self], None)
+
+    # String namespace
+    def str_len(self: ColExpr) -> ColExpr:
+        return _mk_str("str_len", self, "", "", 0, 0)
+    def str_byte_len(self: ColExpr) -> ColExpr:
+        return _mk_str("str_byte_len", self, "", "", 0, 0)
+    def str_contains(self: ColExpr, sub: str) -> ColExpr:
+        return _mk_str("str_contains", self, sub, "", 0, 0)
+    def str_starts_with(self: ColExpr, prefix: str) -> ColExpr:
+        return _mk_str("str_starts_with", self, prefix, "", 0, 0)
+    def str_ends_with(self: ColExpr, suffix: str) -> ColExpr:
+        return _mk_str("str_ends_with", self, suffix, "", 0, 0)
+    def str_trim(self: ColExpr) -> ColExpr:
+        return _mk_str("str_trim", self, "", "", 0, 0)
+    def str_casefold(self: ColExpr) -> ColExpr:
+        return _mk_str("str_casefold", self, "", "", 0, 0)
+    def str_tr_lower(self: ColExpr) -> ColExpr:
+        return _mk_str("str_tr_lower", self, "", "", 0, 0)
+    def str_tr_upper(self: ColExpr) -> ColExpr:
+        return _mk_str("str_tr_upper", self, "", "", 0, 0)
+    def str_replace(self: ColExpr, old: str, new: str) -> ColExpr:
+        return _mk_str("str_replace", self, old, new, 0, 0)
+    def str_slice(self: ColExpr, start: int, length: int) -> ColExpr:
+        return _mk_str("str_slice", self, "", "", start, length)
+    def str_split(self: ColExpr, sep: str, part_index: int = 0) -> ColExpr:
+        return _mk_str("str_split", self, sep, "", part_index, 0)
+    def str_concat(self: ColExpr, other: ColExpr, sep: str = "") -> ColExpr:
+        return ColExpr("str_concat", "str_concat", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), 0, 0, 0.0, 0.0, sep, "", [self, other], None)
+    def str_regex_match(self: ColExpr, pattern: str) -> ColExpr:
+        return _mk_str("str_regex_match", self, pattern, "", 1024, 0)
+
+    # Temporal namespace
+    def dt_year(self: ColExpr) -> ColExpr:
+        return _mk_unary("dt_part", "year", self)
+    def dt_month(self: ColExpr) -> ColExpr:
+        return _mk_unary("dt_part", "month", self)
+    def dt_day(self: ColExpr) -> ColExpr:
+        return _mk_unary("dt_part", "day", self)
+    def dt_hour(self: ColExpr) -> ColExpr:
+        return _mk_unary("dt_part", "hour", self)
+    def dt_minute(self: ColExpr) -> ColExpr:
+        return _mk_unary("dt_part", "minute", self)
+    def dt_second(self: ColExpr) -> ColExpr:
+        return _mk_unary("dt_part", "second", self)
+
+    # Explicit Cast & TryCast
+    def cast(self: ColExpr, dt: DType) -> ColExpr:
+        return ColExpr("cast", "cast", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dt, 0, 0, 0.0, 0.0, "", "", [self], None)
+    def try_cast(self: ColExpr, dt: DType) -> ColExpr:
+        return ColExpr("try_cast", "try_cast", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dt, 0, 0, 0.0, 0.0, "", "", [self], None)
+
+# --- Internal AST Node Builders ---
+
+def _mk_bin(kind: str, op: str, left: ColExpr, right: ColExpr) -> ColExpr:
+    return ColExpr(kind, op, "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), 0, 0, 0.0, 0.0, "", "", [left, right], None)
+
+def _mk_unary(kind: str, op: str, child: ColExpr) -> ColExpr:
+    return ColExpr(kind, op, "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), 0, 0, 0.0, 0.0, "", "", [child], None)
+
+def _mk_str(op: str, child: ColExpr, s1: str, s2: str, i1: int, i2: int) -> ColExpr:
+    return ColExpr("str_op", op, "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), i1, i2, 0.0, 0.0, s1, s2, [child], None)
+
+# --- Public Leaf & Functional Constructors (ATLAS_EXPANSION_AGENTS §4) ---
+
+def col(name: str) -> ColExpr:
+    if name == "":
+        raise SchemaError("col() column name cannot be empty")
+    return ColExpr("col", "", name, "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), 0, 0, 0.0, 0.0, "", "", [], None)
+
+def lit_int(v: int) -> ColExpr:
+    return ColExpr("lit_int", "", "", "", v, 0.0, False, "", nox.decimal.from_int(0), dtype_int64(), 0, 0, 0.0, 0.0, "", "", [], None)
+
+def lit_float(v: float) -> ColExpr:
+    return ColExpr("lit_float", "", "", "", 0, v, False, "", nox.decimal.from_int(0), dtype_float64(), 0, 0, 0.0, 0.0, "", "", [], None)
+
+def lit_bool(v: bool) -> ColExpr:
+    return ColExpr("lit_bool", "", "", "", 0, 0.0, v, "", nox.decimal.from_int(0), dtype_bool(), 0, 0, 0.0, 0.0, "", "", [], None)
+
+def lit_str(v: str) -> ColExpr:
+    return ColExpr("lit_str", "", "", "", 0, 0.0, False, v, nox.decimal.from_int(0), dtype_utf8(), 0, 0, 0.0, 0.0, "", "", [], None)
+
+def lit_decimal(d: Decimal, precision: int = 38, scale: int = 10) -> ColExpr:
+    return ColExpr("lit_decimal", "", "", "", 0, 0.0, False, "", d, dtype_decimal(precision, scale), 0, 0, 0.0, 0.0, "", "", [], None)
+
+def lit_datetime(epoch_val: int, unit: str = "ms", timezone: str = "UTC") -> ColExpr:
+    return ColExpr("lit_datetime", "", "", "", epoch_val, 0.0, False, "", nox.decimal.from_int(0), dtype_datetime(unit, timezone), 0, 0, 0.0, 0.0, "", "", [], None)
+
+def lit_null(dt: DType | None = None) -> ColExpr:
+    target: DType = dtype_null()
+    if dt is not None:
+        target = dt
+    return ColExpr("lit_null", "", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), target, 0, 0, 0.0, 0.0, "", "", [], None)
+
+def expr_add(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("bin_arith", "add", a, b)
+def expr_sub(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("bin_arith", "sub", a, b)
+def expr_mul(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("bin_arith", "mul", a, b)
+def expr_div(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("bin_arith", "div", a, b)
+def expr_floordiv(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("bin_arith", "floordiv", a, b)
+def expr_mod(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("bin_arith", "mod", a, b)
+
+def expr_eq(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("cmp", "eq", a, b)
+def expr_neq(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("cmp", "neq", a, b)
+def expr_lt(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("cmp", "lt", a, b)
+def expr_lte(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("cmp", "lte", a, b)
+def expr_gt(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("cmp", "gt", a, b)
+def expr_gte(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("cmp", "gte", a, b)
+
+def expr_and(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("and", "and", a, b)
+def expr_or(a: ColExpr, b: ColExpr) -> ColExpr:
+    return _mk_bin("or", "or", a, b)
+def expr_not(a: ColExpr) -> ColExpr:
+    return _mk_unary("not", "not", a)
+
+def expr_sum(a: ColExpr) -> ColExpr:
+    return _mk_unary("agg", "sum", a)
+def expr_mean(a: ColExpr) -> ColExpr:
+    return _mk_unary("agg", "mean", a)
+def expr_min(a: ColExpr) -> ColExpr:
+    return _mk_unary("agg", "min", a)
+def expr_max(a: ColExpr) -> ColExpr:
+    return _mk_unary("agg", "max", a)
+def expr_count(a: ColExpr) -> ColExpr:
+    return _mk_unary("agg", "count", a)
+def expr_count_valid(a: ColExpr) -> ColExpr:
+    return _mk_unary("agg", "count_valid", a)
+
+class WhenThenBuilder:
+    _cond: ColExpr
+    _then: ColExpr
+
+    def __init__(self: WhenThenBuilder, cond: ColExpr, then_e: ColExpr) -> None:
+        self._cond = cond
+        self._then = then_e
+
+    def otherwise(self: WhenThenBuilder, else_e: ColExpr) -> ColExpr:
+        return ColExpr("when", "when", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), 0, 0, 0.0, 0.0, "", "", [self._cond, self._then, else_e], None)
+
+class WhenBuilder:
+    _cond: ColExpr
+
+    def __init__(self: WhenBuilder, cond: ColExpr) -> None:
+        self._cond = cond
+
+    def then(self: WhenBuilder, then_e: ColExpr) -> WhenThenBuilder:
+        return WhenThenBuilder(self._cond, then_e)
+
+def when(cond: ColExpr) -> WhenBuilder:
+    return WhenBuilder(cond)
+
+def coalesce(exprs: list[ColExpr]) -> ColExpr:
+    if len(exprs) == 0:
+        raise ShapeError("coalesce requires at least 1 ColExpr")
+    return ColExpr("coalesce", "coalesce", "", "", 0, 0.0, False, "", nox.decimal.from_int(0), dtype_null(), 0, 0, 0.0, 0.0, "", "", exprs, None)
+
+def udf_expr(
+    name: str,
+    inputs: list[ColExpr],
+    expected_in_dtypes: list[DType],
+    out_dtype: DType,
+    fn: (list[Series]) -> Series,
+    pure: bool = True,
+    deterministic: bool = True,
+    streaming_safe: bool = False,
+    optimizer_barrier: bool = True
+) -> ColExpr:
+    if len(inputs) != len(expected_in_dtypes):
+        raise ShapeError("udf_expr inputs count mismatch expected_in_dtypes count")
+    spec: UdfSpec = UdfSpec(name, expected_in_dtypes, out_dtype, fn, pure, deterministic, streaming_safe, optimizer_barrier)
+    return ColExpr("udf", name, "", "", 0, 0.0, False, "", nox.decimal.from_int(0), out_dtype, 0, 0, 0.0, 0.0, "", "", inputs, spec)
+
+# --- Explicit Legacy Expr Adapter (Zero Changes to legacy Expr.evaluate) ---
+
+def _cell_to_lit(c: Cell) -> ColExpr:
+    k: int = c.kind
+    if k == TYPE_NULL:
+        return lit_null(dtype_null())
+    if k == TYPE_INT:
+        return lit_int(c.as_int())
+    if k == TYPE_FLOAT:
+        return lit_float(c.as_float())
+    if k == TYPE_STR:
+        return lit_str(c.as_str())
+    if k == TYPE_BOOL:
+        return lit_bool(c.as_bool())
+    if k == TYPE_DECIMAL:
+        return lit_decimal(c.as_decimal())
+    if k == TYPE_DATETIME:
+        return lit_datetime(c.as_epoch_ms())
+    raise UnsupportedFeatureError("unmapped Cell kind in expr_from_legacy: " + str(k))
+
+def expr_from_legacy(e: Expr) -> ColExpr:
+    """Explicit bridge converting supported legacy v1.x row predicates to 3VL ColExpr."""
+    op: int = e.op
+    if op == OP_AND:
+        l1: Expr | None = e.left
+        r1: Expr | None = e.right
+        if l1 is None or r1 is None:
+            raise DTypeError("legacy OP_AND missing child")
+        return expr_and(expr_from_legacy(l1), expr_from_legacy(r1))
+    if op == OP_OR:
+        l2: Expr | None = e.left
+        r2: Expr | None = e.right
+        if l2 is None or r2 is None:
+            raise DTypeError("legacy OP_OR missing child")
+        return expr_or(expr_from_legacy(l2), expr_from_legacy(r2))
+    if op == OP_NOT:
+        l3: Expr | None = e.left
+        if l3 is None:
+            raise DTypeError("legacy OP_NOT missing child")
+        return expr_not(expr_from_legacy(l3))
+
+    c_ref: ColExpr = col(e.col_name)
+    if op == OP_IS_MISSING:
+        return c_ref.is_null()
+    if op == OP_NOT_MISSING:
+        return c_ref.is_not_null()
+    if op == OP_EQ:
+        return c_ref.eq_(_cell_to_lit(e.val))
+    if op == OP_NEQ:
+        return c_ref.neq(_cell_to_lit(e.val))
+    if op == OP_GT:
+        return c_ref.gt(_cell_to_lit(e.val))
+    if op == OP_GTE:
+        return c_ref.gte(_cell_to_lit(e.val))
+    if op == OP_LT:
+        return c_ref.lt(_cell_to_lit(e.val))
+    if op == OP_LTE:
+        return c_ref.lte(_cell_to_lit(e.val))
+    if op == OP_CONTAINS:
+        return c_ref.str_contains(e.str_arg)
+    if op == OP_STARTS_WITH:
+        return c_ref.str_starts_with(e.str_arg)
+    if op == OP_ENDS_WITH:
+        return c_ref.str_ends_with(e.str_arg)
+    if op == OP_REGEX_MATCH:
+        return c_ref.str_regex_match(e.str_arg)
+    raise UnsupportedFeatureError("legacy Expr op code unsupported in expr_from_legacy: " + str(op))
+
+# --- Binder: Column Resolution, Type Inference & Dependency Tracking ---
+
+class BoundExpr:
+    expr: ColExpr
+    output_name: str
+    output_dtype: DType
+    dependencies: list[str]
+    has_agg: bool
+    has_udf: bool
+    is_deterministic: bool
+    optimizer_barrier: bool
+
+    def __init__(
+        self: BoundExpr,
+        e: ColExpr,
+        output_name: str,
+        output_dtype: DType,
+        dependencies: list[str],
+        has_agg: bool,
+        has_udf: bool,
+        is_deterministic: bool,
+        optimizer_barrier: bool
+    ) -> None:
+        self.expr = e
+        self.output_name = output_name
+        self.output_dtype = output_dtype
+        self.dependencies = dependencies
+        self.has_agg = has_agg
+        self.has_udf = has_udf
+        self.is_deterministic = is_deterministic
+        self.optimizer_barrier = optimizer_barrier
+
+def _merge_deps(a: list[str], b: list[str]) -> list[str]:
+    seen: dict[str, bool] = {}
+    out: list[str] = []
+    i: int = 0
+    while i < len(a):
+        nm: str = a[i]
+        if not (nm in seen):
+            seen[nm] = True
+            out.append(nm)
+        i = i + 1
+    j: int = 0
+    while j < len(b):
+        nm2: str = b[j]
+        if not (nm2 in seen):
+            seen[nm2] = True
+            out.append(nm2)
+        j = j + 1
+    return out
+
+def _infer_numeric_pair(da: DType, db: DType, op: str) -> DType:
+    if da.id_code() == 16 and db.id_code() == 16:
+        return da
+    if op == "div" or op == "pow" or da.id_code() == 11 or db.id_code() == 11:
+        if (da.is_numeric() and da.id_code() != 16) and (db.is_numeric() and db.id_code() != 16):
+            return dtype_float64()
+    if da.is_integer() and db.is_integer():
+        return dtype_int64()
+    raise DTypeError("invalid operand dtypes for '" + op + "': " + da.name() + ", " + db.name())
+
+def bind_expr(e: ColExpr, fs: FrameSchema, allow_agg: bool = True) -> BoundExpr:
+    k: str = e.kind
+    out_nm: str = e.output_name()
+    if k == "col":
+        if not fs.has_field(e.col_name):
+            raise ColumnNotFoundError("column '" + e.col_name + "' not found in schema")
+        f: FrameField = fs.field(e.col_name)
+        return BoundExpr(e, out_nm, f.dtype(), [e.col_name], False, False, True, False)
+
+    if k == "lit_int" or k == "lit_float" or k == "lit_bool" or k == "lit_str" or k == "lit_decimal" or k == "lit_datetime" or k == "lit_null":
+        return BoundExpr(e, out_nm, e.target_dtype, [], False, False, True, False)
+
+    # Bind children
+    bound_args: list[BoundExpr] = []
+    deps: list[str] = []
+    has_agg: bool = (k == "agg")
+    has_udf: bool = (k == "udf")
+    det: bool = True
+    barrier: bool = False
+    i: int = 0
+    while i < len(e.args):
+        ba: BoundExpr = bind_expr(e.args[i], fs, allow_agg)
+        bound_args.append(ba)
+        deps = _merge_deps(deps, ba.dependencies)
+        if ba.has_agg:
+            has_agg = True
+        if ba.has_udf:
+            has_udf = True
+        if not ba.is_deterministic:
+            det = False
+        if ba.optimizer_barrier:
+            barrier = True
+        i = i + 1
+
+    if has_agg and not allow_agg:
+        raise DTypeError("aggregate expression not allowed in non-aggregating scalar/filter context: " + e.op)
+
+    inferred: DType = dtype_null()
+    if k == "bin_arith":
+        inferred = _infer_numeric_pair(bound_args[0].output_dtype, bound_args[1].output_dtype, e.op)
+    elif k == "unary_math":
+        da: DType = bound_args[0].output_dtype
+        if da.id_code() == 16 and (e.op == "abs" or e.op == "neg" or e.op == "sign"):
+            inferred = da
+        elif da.is_integer() and (e.op == "abs" or e.op == "neg" or e.op == "sign"):
+            inferred = dtype_int64()
+        elif da.is_numeric() and da.id_code() != 16:
+            inferred = dtype_float64()
+        else:
+            raise DTypeError("unary op '" + e.op + "' unsupported on dtype: " + da.name())
+    elif k == "clip":
+        d_clip: DType = bound_args[0].output_dtype
+        inferred = dtype_int64() if d_clip.is_integer() else dtype_float64()
+    elif k == "round" or k == "fill_nan":
+        inferred = dtype_float64()
+    elif k == "cmp" or k == "and" or k == "or" or k == "not" or k == "is_null" or k == "is_not_null" or k == "is_nan" or k == "is_not_nan" or k == "is_finite":
+        if (k == "and" or k == "or" or k == "not"):
+            bi: int = 0
+            while bi < len(bound_args):
+                if bound_args[bi].output_dtype.id_code() != 1:
+                    raise DTypeError("boolean op '" + e.op + "' requires Bool operand, got: " + bound_args[bi].output_dtype.name())
+                bi = bi + 1
+        inferred = dtype_bool()
+    elif k == "fill_null":
+        if not bound_args[0].output_dtype.equals(bound_args[1].output_dtype):
+            raise DTypeError("fill_null dtype mismatch: " + bound_args[0].output_dtype.name() + " vs " + bound_args[1].output_dtype.name())
+        inferred = bound_args[0].output_dtype
+    elif k == "agg":
+        da2: DType = bound_args[0].output_dtype
+        if e.op == "count" or e.op == "count_valid":
+            inferred = dtype_int64()
+        elif e.op == "mean" or e.op == "variance" or e.op == "std":
+            inferred = dtype_float64()
+        elif e.op == "sum":
+            inferred = dtype_int64() if da2.is_integer() else (da2 if da2.id_code() == 16 else dtype_float64())
+        elif e.op == "any" or e.op == "all":
+            inferred = dtype_bool()
+        else:
+            inferred = da2
+    elif k == "cumsum" or k == "diff":
+        da3: DType = bound_args[0].output_dtype
+        inferred = dtype_int64() if da3.is_integer() else dtype_float64()
+    elif k == "str_op":
+        if e.op == "str_len" or e.op == "str_byte_len":
+            inferred = dtype_int64()
+        elif e.op == "str_contains" or e.op == "str_starts_with" or e.op == "str_ends_with" or e.op == "str_regex_match":
+            inferred = dtype_bool()
+        else:
+            inferred = dtype_utf8()
+    elif k == "str_concat":
+        inferred = dtype_utf8()
+    elif k == "dt_part":
+        inferred = dtype_int64()
+    elif k == "when":
+        if bound_args[0].output_dtype.id_code() != 1:
+            raise DTypeError("when condition must be Bool, got: " + bound_args[0].output_dtype.name())
+        dt_t: DType = bound_args[1].output_dtype
+        dt_o: DType = bound_args[2].output_dtype
+        if dt_t.id_code() == 0:
+            inferred = dt_o
+        elif dt_o.id_code() == 0 or dt_t.equals(dt_o):
+            inferred = dt_t
+        else:
+            raise DTypeError("when/then/otherwise branch mismatch: " + dt_t.name() + " vs " + dt_o.name())
+    elif k == "coalesce":
+        inferred = bound_args[0].output_dtype
+    elif k == "cast" or k == "try_cast":
+        if not e.target_dtype.is_supported_storage():
+            raise UnsupportedFeatureError("cannot cast to unsupported dtype: " + e.target_dtype.name())
+        inferred = e.target_dtype
+    elif k == "udf":
+        spec: UdfSpec | None = e.udf
+        if spec is None:
+            raise DTypeError("UDF node missing UdfSpec")
+        ui: int = 0
+        while ui < len(spec.input_dtypes):
+            if not bound_args[ui].output_dtype.equals(spec.input_dtypes[ui]):
+                raise DTypeError("UDF '" + spec.name + "' arg " + str(ui) + " expected " + spec.input_dtypes[ui].name() + ", got " + bound_args[ui].output_dtype.name())
+            ui = ui + 1
+        inferred = spec.output_dtype
+        if not spec.deterministic:
+            det = False
+        if spec.optimizer_barrier:
+            barrier = True
+    else:
+        raise DTypeError("unknown ColExpr kind in binder: " + k)
+
+    return BoundExpr(e, out_nm, inferred, deps, has_agg, has_udf, det, barrier)
+
+# --- Vectorized Expression Evaluator ---
+
+class EvalResult:
+    series: Series
+    try_cast_failed_count: int
+
+    def __init__(self: EvalResult, series: Series, try_cast_failed_count: int) -> None:
+        self.series = series
+        self.try_cast_failed_count = try_cast_failed_count
+
+def _eval_node(e: ColExpr, fs: FrameSchema, cols: list[Series], row_count: int) -> EvalResult:
+    k: str = e.kind
+    out_nm: str = e.output_name()
+    if k == "col":
+        idx: int = fs.index_of(e.col_name)
+        if idx < 0:
+            raise ColumnNotFoundError("column not found: '" + e.col_name + "'")
+        return EvalResult(cols[idx].rename(out_nm), 0)
+
+    if k == "lit_int":
+        return EvalResult(series_ints(out_nm, [e.lit_i]), 0)
+    if k == "lit_float":
+        return EvalResult(series_floats(out_nm, [e.lit_f]), 0)
+    if k == "lit_bool":
+        return EvalResult(series_bools(out_nm, [e.lit_b]), 0)
+    if k == "lit_str":
+        return EvalResult(series_strs(out_nm, [e.lit_s]), 0)
+    if k == "lit_decimal":
+        return EvalResult(series_decimals(out_nm, [e.lit_d], e.target_dtype.precision(), e.target_dtype.scale()), 0)
+    if k == "lit_datetime":
+        return EvalResult(series_datetimes(out_nm, [e.lit_i], e.target_dtype.time_unit(), e.target_dtype.timezone()), 0)
+    if k == "lit_null":
+        return EvalResult(series_all_null(out_nm, e.target_dtype, 1), 0)
+
+    fails: int = 0
+    eval_args: list[Series] = []
+    i: int = 0
+    while i < len(e.args):
+        er: EvalResult = _eval_node(e.args[i], fs, cols, row_count)
+        eval_args.append(er.series)
+        fails = fails + er.try_cast_failed_count
+        i = i + 1
+
+    res_s: Series = eval_args[0]
+    if k == "bin_arith":
+        res_s = kernel_binary_arith(e.op, eval_args[0], eval_args[1])
+    elif k == "unary_math":
+        res_s = kernel_unary_math(e.op, eval_args[0])
+    elif k == "clip":
+        res_s = kernel_clip(eval_args[0], e.arg_f1, e.arg_f2)
+    elif k == "round":
+        res_s = kernel_round(eval_args[0], e.arg_i1)
+    elif k == "cmp":
+        res_s = kernel_compare(e.op, eval_args[0], eval_args[1])
+    elif k == "and":
+        res_s = kernel_kleene_and(eval_args[0], eval_args[1])
+    elif k == "or":
+        res_s = kernel_kleene_or(eval_args[0], eval_args[1])
+    elif k == "not":
+        res_s = kernel_kleene_not(eval_args[0])
+    elif k == "is_null":
+        res_s = kernel_is_null(eval_args[0])
+    elif k == "is_not_null":
+        res_s = kernel_is_not_null(eval_args[0])
+    elif k == "is_nan":
+        res_s = kernel_is_nan(eval_args[0])
+    elif k == "is_not_nan":
+        res_s = kernel_is_not_nan(eval_args[0])
+    elif k == "is_finite":
+        res_s = kernel_is_finite(eval_args[0])
+    elif k == "fill_null":
+        res_s = kernel_fill_null(eval_args[0], eval_args[1])
+    elif k == "fill_nan":
+        res_s = kernel_fill_nan(eval_args[0], e.arg_f1)
+    elif k == "agg":
+        if e.op == "sum":
+            res_s = kernel_sum(eval_args[0])
+        elif e.op == "mean":
+            res_s = kernel_mean(eval_args[0])
+        elif e.op == "min":
+            res_s = kernel_min(eval_args[0])
+        elif e.op == "max":
+            res_s = kernel_max(eval_args[0])
+        elif e.op == "count":
+            res_s = kernel_count_rows(eval_args[0])
+        elif e.op == "count_valid":
+            res_s = kernel_count_valid(eval_args[0])
+        elif e.op == "variance":
+            res_s = kernel_variance(eval_args[0], e.arg_i1)
+        elif e.op == "std":
+            res_s = kernel_std(eval_args[0], e.arg_i1)
+        elif e.op == "any":
+            res_s = kernel_any(eval_args[0])
+        elif e.op == "all":
+            res_s = kernel_all(eval_args[0])
+        else:
+            raise DTypeError("unknown agg op: " + e.op)
+    elif k == "cumsum":
+        res_s = kernel_cumsum(eval_args[0])
+    elif k == "diff":
+        res_s = kernel_diff(eval_args[0], e.arg_i1)
+    elif k == "str_op":
+        if e.op == "str_len":
+            res_s = kernel_str_len(eval_args[0])
+        elif e.op == "str_byte_len":
+            res_s = kernel_str_byte_len(eval_args[0])
+        elif e.op == "str_contains":
+            res_s = kernel_str_contains(eval_args[0], e.arg_s1)
+        elif e.op == "str_starts_with":
+            res_s = kernel_str_starts_with(eval_args[0], e.arg_s1)
+        elif e.op == "str_ends_with":
+            res_s = kernel_str_ends_with(eval_args[0], e.arg_s1)
+        elif e.op == "str_trim":
+            res_s = kernel_str_trim(eval_args[0])
+        elif e.op == "str_casefold":
+            res_s = kernel_str_casefold(eval_args[0])
+        elif e.op == "str_tr_lower":
+            res_s = kernel_str_tr_lower(eval_args[0])
+        elif e.op == "str_tr_upper":
+            res_s = kernel_str_tr_upper(eval_args[0])
+        elif e.op == "str_replace":
+            res_s = kernel_str_replace(eval_args[0], e.arg_s1, e.arg_s2)
+        elif e.op == "str_slice":
+            res_s = kernel_str_slice(eval_args[0], e.arg_i1, e.arg_i2)
+        elif e.op == "str_split":
+            res_s = kernel_str_split(eval_args[0], e.arg_s1, e.arg_i1)
+        elif e.op == "str_regex_match":
+            res_s = kernel_str_regex_match(eval_args[0], e.arg_s1, e.arg_i1)
+        else:
+            raise DTypeError("unknown str_op: " + e.op)
+    elif k == "str_concat":
+        res_s = kernel_str_concat(eval_args[0], eval_args[1], e.arg_s1)
+    elif k == "dt_part":
+        res_s = kernel_dt_part(eval_args[0], e.op)
+    elif k == "when":
+        res_s = kernel_where(eval_args[0], eval_args[1], eval_args[2])
+    elif k == "coalesce":
+        res_s = kernel_coalesce(eval_args)
+    elif k == "cast":
+        tc: TryCastResult = kernel_try_cast(eval_args[0], e.target_dtype, True)
+        res_s = tc.series
+    elif k == "try_cast":
+        tc2: TryCastResult = kernel_try_cast(eval_args[0], e.target_dtype, False)
+        res_s = tc2.series
+        fails = fails + tc2.failed_count
+    elif k == "udf":
+        spec: UdfSpec | None = e.udf
+        if spec is None:
+            raise DTypeError("UDF node missing UdfSpec")
+        try:
+            res_s = spec.fn(eval_args)
+        except AtlasError as ae:
+            raise DTypeError("UDF '" + spec.name + "' raised error") from ae
+        except ValueError as ve:
+            raise DTypeError("UDF '" + spec.name + "' raised ValueError") from ve
+        if not res_s.dtype().equals(spec.output_dtype):
+            raise DTypeError("UDF '" + spec.name + "' returned wrong dtype: " + res_s.dtype().name())
+        if res_s.len() != row_count and res_s.len() != 1:
+            raise ShapeError("UDF '" + spec.name + "' returned length " + str(res_s.len()) + ", expected " + str(row_count))
+
+    return EvalResult(res_s.rename(out_nm), fails)
+
+def eval_expr_with_diagnostics(e: ColExpr, fs: FrameSchema, cols: list[Series], row_count: int, allow_agg: bool = True) -> EvalResult:
+    _bound: BoundExpr = bind_expr(e, fs, allow_agg)
+    return _eval_node(e, fs, cols, row_count)
+
+def eval_expr_columns(e: ColExpr, fs: FrameSchema, cols: list[Series], row_count: int, allow_agg: bool = True) -> Series:
+    return eval_expr_with_diagnostics(e, fs, cols, row_count, allow_agg).series

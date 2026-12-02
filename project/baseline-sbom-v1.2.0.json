@@ -1,0 +1,13 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "tools": {"components": [{"type": "application", "name": "noxc", "version": "2.2.38"}]},
+    "component": {"type": "application", "bom-ref": "atlas", "name": "atlas", "properties": [{"name": "nox:native", "value": "false"}, {"name": "nox:bin", "value": "true"}]}
+  },
+  "components": [],
+  "dependencies": [
+    {"ref": "atlas", "dependsOn": []}
+  ]
+}

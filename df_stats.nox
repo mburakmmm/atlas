@@ -1,0 +1,1196 @@
+# df_stats.nox — Expansion II E2.7 Freestanding Univariate/Weighted Statistics,
+# Exact Quantiles/Skew/Kurtosis/Mode/Histogram, Pairwise Correlation Matrix (Pearson/Spearman/Kendall),
+# and Explicitly Seeded Bounded Approximate Sketches (HLL & KLL).
+# Pure Nox, 100% --profile freestanding & wasm32-wasi portable.
+
+__all__: list[str] = [
+    "HistogramResult",
+    "series_weighted_mean", "series_weighted_variance",
+    "series_quantile_exact", "series_iqr_exact",
+    "series_skewness", "series_kurtosis",
+    "series_mode", "series_percentile_rank",
+    "series_histogram", "rel_describe_stats",
+    "series_cov", "series_corr", "rel_corr_matrix",
+    "HllSketch", "approx_n_unique_hll",
+    "KllQuantileSketch", "approx_quantile_kll"
+]
+
+import nox.mathx
+import nox.bytes
+import errors
+from errors import DTypeError, ColumnNotFoundError, ShapeError, ResourceLimitError
+import values
+from values import is_nan, float_nan
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema,
+    checked_mul_nonneg,
+    dtype_int64, dtype_uint64, dtype_float64, dtype_utf8, dtype_bool, dtype_decimal
+)
+import df_array
+from df_array import (
+    ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, UInt64ColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, DecimalColumnBuilder
+)
+import df_series
+from df_series import Series, series_from_chunked, series_strs, series_ints, series_floats, series_all_null
+import df_hash
+from df_hash import canonical_scalar_key
+import df_groupby
+from df_groupby import RelTable
+
+def _abs_f_st(x: float) -> float:
+    return -x if x < 0.0 else x
+
+def _val_f_st(s: Series, row: int) -> float:
+    if s.dtype().id_code() == 11:
+        return s.get_float(row)
+    return float(s.get_int(row))
+
+def _neumaier_add(acc: list[float], x: float) -> None:
+    s: float = acc[0]
+    t: float = s + x
+    if _abs_f_st(s) >= _abs_f_st(x):
+        acc[1] = acc[1] + ((s - t) + x)
+    else:
+        acc[1] = acc[1] + ((x - t) + s)
+    acc[0] = t
+
+def _sort_floats_st(vals: list[float]) -> list[float]:
+    arr: list[float] = vals[:]
+    n: int = len(arr)
+    if n <= 32:
+        i: int = 1
+        while i < n:
+            cur: float = arr[i]
+            j: int = i - 1
+            while j >= 0 and arr[j] > cur:
+                arr[j + 1] = arr[j]
+                j = j - 1
+            arr[j + 1] = cur
+            i = i + 1
+        return arr
+    tmp: list[float] = [0.0] * n
+    w: int = 1
+    while w < n:
+        left: int = 0
+        while left < n:
+            mid: int = left + w
+            if mid > n:
+                mid = n
+            right: int = left + w * 2
+            if right > n:
+                right = n
+            li: int = left
+            ri: int = mid
+            ki: int = left
+            while li < mid and ri < right:
+                if arr[li] <= arr[ri]:
+                    tmp[ki] = arr[li]
+                    li = li + 1
+                else:
+                    tmp[ki] = arr[ri]
+                    ri = ri + 1
+                ki = ki + 1
+            while li < mid:
+                tmp[ki] = arr[li]
+                li = li + 1
+                ki = ki + 1
+            while ri < right:
+                tmp[ki] = arr[ri]
+                ri = ri + 1
+                ki = ki + 1
+            ci: int = left
+            while ci < right:
+                arr[ci] = tmp[ci]
+                ci = ci + 1
+            left = left + w * 2
+        w = w * 2
+    return arr
+
+def _sort_idx_by_float(vals: list[float]) -> list[int]:
+    n: int = len(vals)
+    idx: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        idx[i] = i
+        i = i + 1
+    tmp: list[int] = [0] * n
+    w: int = 1
+    while w < n:
+        left: int = 0
+        while left < n:
+            mid: int = left + w
+            if mid > n:
+                mid = n
+            right: int = left + w * 2
+            if right > n:
+                right = n
+            li: int = left
+            ri: int = mid
+            ki: int = left
+            while li < mid and ri < right:
+                if vals[idx[li]] <= vals[idx[ri]]:
+                    tmp[ki] = idx[li]
+                    li = li + 1
+                else:
+                    tmp[ki] = idx[ri]
+                    ri = ri + 1
+                ki = ki + 1
+            while li < mid:
+                tmp[ki] = idx[li]
+                li = li + 1
+                ki = ki + 1
+            while ri < right:
+                tmp[ki] = idx[ri]
+                ri = ri + 1
+                ki = ki + 1
+            ci: int = left
+            while ci < right:
+                idx[ci] = tmp[ci]
+                ci = ci + 1
+            left = left + w * 2
+        w = w * 2
+    return idx
+
+# --- 1. Weighted Statistics ---
+
+def series_weighted_mean(values: Series, weights: Series) -> float | None:
+    """Computes Neumaier-compensated pairwise weighted mean (ignores nulls; rejects negative/NaN weights)."""
+    if values.len() != weights.len():
+        raise ShapeError("weighted_mean length mismatch: " + str(values.len()) + " vs " + str(weights.len()))
+    if values.dtype().id_code() == 16 or (not values.dtype().is_numeric()):
+        raise DTypeError("weighted_mean requires integer/Float64 values, got: " + values.dtype().name())
+    if weights.dtype().id_code() == 16 or (not weights.dtype().is_numeric()):
+        raise DTypeError("weighted_mean requires integer/Float64 weights, got: " + weights.dtype().name())
+
+    n: int = values.len()
+    acc_w: list[float] = [0.0, 0.0]
+    acc_wx: list[float] = [0.0, 0.0]
+    i: int = 0
+    while i < n:
+        if values.is_valid(i) and weights.is_valid(i):
+            w: float = _val_f_st(weights, i)
+            if is_nan(w) or w < 0.0:
+                raise DTypeError("weighted_mean weights cannot be negative or NaN")
+            x: float = _val_f_st(values, i)
+            if is_nan(x):
+                return float_nan()
+            if w > 0.0:
+                _neumaier_add(acc_w, w)
+                _neumaier_add(acc_wx, w * x)
+        i = i + 1
+    tot_w: float = acc_w[0] + acc_w[1]
+    if tot_w <= 0.0:
+        return None
+    return (acc_wx[0] + acc_wx[1]) / tot_w
+
+def series_weighted_variance(
+    values: Series,
+    weights: Series,
+    weight_type: str = "frequency",
+    ddof: int = 1
+) -> float | None:
+    """Two-pass centered weighted variance for 'frequency' or 'reliability' weights with integer ddof."""
+    if weight_type != "frequency" and weight_type != "reliability":
+        raise DTypeError("weight_type must be 'frequency' or 'reliability', got: '" + weight_type + "'")
+    if ddof < 0:
+        raise DTypeError("weighted_variance ddof cannot be negative")
+    mu_opt: float | None = series_weighted_mean(values, weights)
+    if mu_opt == None:
+        return None
+    mu: float = mu_opt
+    if is_nan(mu):
+        return float_nan()
+
+    n: int = values.len()
+    acc_w: list[float] = [0.0, 0.0]
+    acc_w2: list[float] = [0.0, 0.0]
+    acc_ss: list[float] = [0.0, 0.0]
+    pos_cnt: int = 0
+    i: int = 0
+    while i < n:
+        if values.is_valid(i) and weights.is_valid(i):
+            w: float = _val_f_st(weights, i)
+            if w > 0.0:
+                x: float = _val_f_st(values, i)
+                d: float = x - mu
+                _neumaier_add(acc_w, w)
+                _neumaier_add(acc_w2, w * w)
+                _neumaier_add(acc_ss, w * d * d)
+                pos_cnt = pos_cnt + 1
+        i = i + 1
+
+    sw: float = acc_w[0] + acc_w[1]
+    sw2: float = acc_w2[0] + acc_w2[1]
+    ss: float = acc_ss[0] + acc_ss[1]
+    if weight_type == "frequency":
+        den: float = sw - float(ddof)
+        if den <= 0.0 or pos_cnt == 0:
+            return None
+        res_f: float = ss / den
+        return 0.0 if res_f < 0.0 else res_f
+
+    # reliability weights: den = sw - ddof * (sw2 / sw)
+    if sw <= 0.0:
+        return None
+    den_r: float = sw - float(ddof) * (sw2 / sw)
+    if den_r <= 0.0 or pos_cnt < 2:
+        if ddof == 0 and pos_cnt >= 1:
+            return 0.0
+        return None
+    res_r: float = ss / den_r
+    return 0.0 if res_r < 0.0 else res_r
+
+# --- 2. Exact Quantiles (5 Methods), IQR, Skewness, Kurtosis ---
+
+def series_quantile_exact(
+    s: Series,
+    q: float,
+    method: str = "linear",
+    nan_policy: str = "propagate"
+) -> float | None:
+    """Exact quantile supporting linear, lower, higher, nearest, and midpoint interpolation."""
+    if is_nan(q) or q < 0.0 or q > 1.0:
+        raise DTypeError("quantile q must be in [0.0, 1.0]")
+    if method != "linear" and method != "lower" and method != "higher" and method != "nearest" and method != "midpoint":
+        raise DTypeError("unknown quantile method: '" + method + "'")
+    if nan_policy != "propagate" and nan_policy != "omit" and nan_policy != "raise":
+        raise DTypeError("nan_policy must be propagate/omit/raise")
+    dt: DType = s.dtype()
+    if dt.id_code() == 16 or (not dt.is_numeric()):
+        raise DTypeError("series_quantile_exact requires integer/Float64 series, got: " + dt.name())
+
+    vals: list[float] = []
+    n: int = s.len()
+    i: int = 0
+    while i < n:
+        if s.is_valid(i):
+            fv: float = _val_f_st(s, i)
+            if is_nan(fv):
+                if nan_policy == "propagate":
+                    return float_nan()
+                if nan_policy == "raise":
+                    raise DTypeError("NaN encountered in quantile computation")
+            else:
+                vals.append(fv)
+        i = i + 1
+
+    m: int = len(vals)
+    if m == 0:
+        return None
+    sv: list[float] = _sort_floats_st(vals)
+    if m == 1 or q == 0.0:
+        return sv[0]
+    if q == 1.0:
+        return sv[m - 1]
+
+    pos: float = q * float(m - 1)
+    lo: int = int(pos)
+    hi: int = lo + 1
+    if hi >= m:
+        return sv[m - 1]
+    frac: float = pos - float(lo)
+    if frac == 0.0 or method == "lower":
+        return sv[lo]
+    if method == "higher":
+        return sv[hi]
+    if method == "midpoint":
+        return sv[lo] + (sv[hi] - sv[lo]) * 0.5
+    if method == "nearest":
+        if frac < 0.5:
+            return sv[lo]
+        if frac > 0.5:
+            return sv[hi]
+        return sv[lo] if (lo % 2 == 0) else sv[hi]
+    return sv[lo] + (sv[hi] - sv[lo]) * frac
+
+def series_iqr_exact(s: Series, method: str = "linear") -> float | None:
+    q1_opt: float | None = series_quantile_exact(s, 0.25, method, "propagate")
+    q3_opt: float | None = series_quantile_exact(s, 0.75, method, "propagate")
+    if q1_opt == None or q3_opt == None:
+        return None
+    q1: float = q1_opt
+    q3: float = q3_opt
+    if is_nan(q1) or is_nan(q3):
+        return float_nan()
+    return q3 - q1
+
+def _collect_centered_moments(s: Series) -> list[float]:
+    # Returns [valid_cnt_f, m2, m3, m4, has_nan_flag]
+    dt: DType = s.dtype()
+    if dt.id_code() == 16 or (not dt.is_numeric()):
+        raise DTypeError("moment estimator requires integer/Float64 series, got: " + dt.name())
+    n: int = s.len()
+    vals: list[float] = []
+    acc: list[float] = [0.0, 0.0]
+    i: int = 0
+    while i < n:
+        if s.is_valid(i):
+            fv: float = _val_f_st(s, i)
+            if is_nan(fv):
+                return [0.0, 0.0, 0.0, 0.0, 1.0]
+            vals.append(fv)
+            _neumaier_add(acc, fv)
+        i = i + 1
+    nv: int = len(vals)
+    if nv == 0:
+        return [0.0, 0.0, 0.0, 0.0, 0.0]
+    mean_v: float = (acc[0] + acc[1]) / float(nv)
+    a2: list[float] = [0.0, 0.0]
+    a3: list[float] = [0.0, 0.0]
+    a4: list[float] = [0.0, 0.0]
+    j: int = 0
+    while j < nv:
+        d: float = vals[j] - mean_v
+        d2: float = d * d
+        _neumaier_add(a2, d2)
+        _neumaier_add(a3, d2 * d)
+        _neumaier_add(a4, d2 * d2)
+        j = j + 1
+    fn: float = float(nv)
+    return [fn, (a2[0] + a2[1]) / fn, (a3[0] + a3[1]) / fn, (a4[0] + a4[1]) / fn, 0.0]
+
+def series_skewness(s: Series, bias: bool = False) -> float | None:
+    """Computes population (bias=True) or adjusted Fisher-Pearson (bias=False, n>=3) skewness."""
+    ms: list[float] = _collect_centered_moments(s)
+    if ms[4] > 0.5:
+        return float_nan()
+    n: int = int(ms[0])
+    m2: float = ms[1]
+    m3: float = ms[2]
+    if n == 0 or m2 <= 0.0:
+        return None
+    g1: float = m3 / (m2 * nox.mathx.sqrt(m2))
+    if bias:
+        return g1
+    if n < 3:
+        return None
+    fn: float = float(n)
+    return (nox.mathx.sqrt(fn * (fn - 1.0)) / (fn - 2.0)) * g1
+
+def series_kurtosis(s: Series, fisher: bool = True, bias: bool = False) -> float | None:
+    """Computes Fisher excess (fisher=True) or Pearson kurtosis with optional sample bias correction (n>=4)."""
+    ms: list[float] = _collect_centered_moments(s)
+    if ms[4] > 0.5:
+        return float_nan()
+    n: int = int(ms[0])
+    m2: float = ms[1]
+    m4: float = ms[3]
+    if n == 0 or m2 <= 0.0:
+        return None
+    g2_pearson: float = m4 / (m2 * m2)
+    g2_excess: float = g2_pearson - 3.0
+    if bias:
+        return g2_excess if fisher else g2_pearson
+    if n < 4:
+        return None
+    fn: float = float(n)
+    adj_excess: float = ((fn - 1.0) / ((fn - 2.0) * (fn - 3.0))) * ((fn + 1.0) * g2_excess + 6.0)
+    return adj_excess if fisher else (adj_excess + 3.0)
+
+# --- 3. Mode, Percentile Rank, Histogram & Describe ---
+
+def series_mode(s: Series) -> Series:
+    """Returns all most-frequent non-null values in deterministic first-seen order."""
+    n: int = s.len()
+    dt: DType = s.dtype()
+    is_flt: bool = (dt.id_code() == 11)
+    counts: dict[str, int] = {}
+    rep_rows: list[int] = []
+    keys: list[str] = []
+    max_c: int = 0
+    i: int = 0
+    while i < n:
+        if s.is_valid(i):
+            if is_flt and is_nan(s.get_float(i)):
+                pass
+            else:
+                k: str = canonical_scalar_key(s, i, False)
+                if k in counts:
+                    nc: int = counts[k] + 1
+                    counts[k] = nc
+                    if nc > max_c:
+                        max_c = nc
+                else:
+                    counts[k] = 1
+                    rep_rows.append(i)
+                    keys.append(k)
+                    if 1 > max_c:
+                        max_c = 1
+        i = i + 1
+
+    take_rows: list[int] = []
+    j: int = 0
+    while j < len(keys):
+        if counts[keys[j]] == max_c:
+            take_rows.append(rep_rows[j])
+        j = j + 1
+    return s.take(take_rows)
+
+def _assign_ranks_sorted(sorted_vals: list[float], method: str) -> list[float]:
+    m: int = len(sorted_vals)
+    ranks: list[float] = [0.0] * m
+    i: int = 0
+    dense_r: int = 1
+    while i < m:
+        j: int = i + 1
+        while j < m and sorted_vals[j] == sorted_vals[i]:
+            j = j + 1
+        # Tie block [i, j)
+        r_val: float = 0.0
+        if method == "average":
+            r_val = float(i + 1 + j) * 0.5
+        elif method == "min":
+            r_val = float(i + 1)
+        elif method == "max":
+            r_val = float(j)
+        else:
+            r_val = float(dense_r)
+        k: int = i
+        while k < j:
+            ranks[k] = r_val
+            k = k + 1
+        dense_r = dense_r + 1
+        i = j
+    return ranks
+
+def series_percentile_rank(s: Series, method: str = "average", pct: bool = True) -> Series:
+    if method != "average" and method != "min" and method != "max" and method != "dense":
+        raise DTypeError("percentile_rank method must be average/min/max/dense, got: '" + method + "'")
+    dt: DType = s.dtype()
+    if dt.id_code() == 16 or (not dt.is_numeric()):
+        raise DTypeError("series_percentile_rank requires integer/Float64 series, got: " + dt.name())
+    n: int = s.len()
+    v_idx: list[int] = []
+    v_flt: list[float] = []
+    nan_rows: list[bool] = [False] * n
+    i: int = 0
+    while i < n:
+        if s.is_valid(i):
+            fv: float = _val_f_st(s, i)
+            if is_nan(fv):
+                nan_rows[i] = True
+            else:
+                v_idx.append(i)
+                v_flt.append(fv)
+        i = i + 1
+
+    m: int = len(v_flt)
+    out_vals: list[float] = [0.0] * n
+    out_has: list[bool] = [False] * n
+    if m > 0:
+        perm: list[int] = _sort_idx_by_float(v_flt)
+        sv: list[float] = [0.0] * m
+        p: int = 0
+        while p < m:
+            sv[p] = v_flt[perm[p]]
+            p = p + 1
+        sorted_r: list[float] = _assign_ranks_sorted(sv, method)
+        denom: float = float(m)
+        if method == "dense" and pct:
+            denom = sorted_r[m - 1]
+        k: int = 0
+        while k < m:
+            orig_i: int = v_idx[perm[k]]
+            r_out: float = (sorted_r[k] / denom) if pct else sorted_r[k]
+            out_vals[orig_i] = r_out
+            out_has[orig_i] = True
+            k = k + 1
+
+    fb: FloatColumnBuilder = FloatColumnBuilder(n)
+    r: int = 0
+    while r < n:
+        if nan_rows[r]:
+            fb.append_float(float_nan())
+        elif out_has[r]:
+            fb.append_float(out_vals[r])
+        else:
+            fb.append_null()
+        r = r + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+class HistogramResult:
+    edges_low: list[float]
+    edges_high: list[float]
+    counts: list[int]
+
+    def __init__(self: HistogramResult, edges_low: list[float], edges_high: list[float], counts: list[int]) -> None:
+        self.edges_low = edges_low
+        self.edges_high = edges_high
+        self.counts = counts
+
+    def to_table(self: HistogramResult) -> RelTable:
+        fs: FrameSchema = FrameSchema([
+            FrameField("bin_low", dtype_float64(), False),
+            FrameField("bin_high", dtype_float64(), False),
+            FrameField("count", dtype_int64(), False)
+        ])
+        return RelTable(
+            fs,
+            [
+                series_floats("bin_low", self.edges_low),
+                series_floats("bin_high", self.edges_high),
+                series_ints("count", self.counts)
+            ],
+            len(self.counts)
+        )
+
+def series_histogram(
+    s: Series,
+    bins: int = 10,
+    min_val: float | None = None,
+    max_val: float | None = None
+) -> HistogramResult:
+    if bins <= 0 or bins > 100000:
+        raise ShapeError("series_histogram bins must be in [1..100000]")
+    dt: DType = s.dtype()
+    if dt.id_code() == 16 or (not dt.is_numeric()):
+        raise DTypeError("series_histogram requires integer/Float64 series, got: " + dt.name())
+    vals: list[float] = []
+    min_obs: float = 0.0
+    max_obs: float = 0.0
+    has_v: bool = False
+    n: int = s.len()
+    i: int = 0
+    while i < n:
+        if s.is_valid(i):
+            fv: float = _val_f_st(s, i)
+            if not is_nan(fv):
+                vals.append(fv)
+                if not has_v:
+                    min_obs = fv
+                    max_obs = fv
+                    has_v = True
+                else:
+                    if fv < min_obs:
+                        min_obs = fv
+                    if fv > max_obs:
+                        max_obs = fv
+        i = i + 1
+
+    lo_b: float = min_obs
+    hi_b: float = max_obs
+    if min_val != None:
+        lo_b = min_val
+    if max_val != None:
+        hi_b = max_val
+    if (not has_v) and min_val == None and max_val == None:
+        lo_b = 0.0
+        hi_b = 1.0
+    if hi_b < lo_b:
+        raise ShapeError("series_histogram max_val cannot be < min_val")
+    if hi_b == lo_b:
+        lo_b = lo_b - 0.5
+        hi_b = hi_b + 0.5
+
+    step: float = (hi_b - lo_b) / float(bins)
+    el: list[float] = [0.0] * bins
+    eh: list[float] = [0.0] * bins
+    cnts: list[int] = [0] * bins
+    bi: int = 0
+    while bi < bins:
+        el[bi] = lo_b + float(bi) * step
+        eh[bi] = lo_b + float(bi + 1) * step if bi + 1 < bins else hi_b
+        bi = bi + 1
+
+    j: int = 0
+    while j < len(vals):
+        x: float = vals[j]
+        if x >= lo_b and x <= hi_b:
+            pos: int = int((x - lo_b) / step)
+            if pos >= bins:
+                pos = bins - 1
+            if pos < 0:
+                pos = 0
+            cnts[pos] = cnts[pos] + 1
+        j = j + 1
+    return HistogramResult(el, eh, cnts)
+
+def _push_opt_f(fb: FloatColumnBuilder, v_opt: float | None) -> None:
+    if v_opt == None:
+        fb.append_null()
+    else:
+        fb.append_float(v_opt)
+
+def rel_describe_stats(rt: RelTable, q_method: str = "linear") -> RelTable:
+    """Comprehensive column summary across numeric non-Decimal columns (count, null_count, mean, std, min, p25, p50, p75, max, iqr, skew, kurtosis)."""
+    stat_names: list[str] = ["count", "null_count", "mean", "std", "min", "25%", "50%", "75%", "max", "iqr", "skew", "kurtosis"]
+    out_fields: list[FrameField] = [FrameField("statistic", dtype_utf8(), False)]
+    out_cols: list[Series] = [series_strs("statistic", stat_names)]
+
+    ci: int = 0
+    while ci < len(rt.cols):
+        s: Series = rt.cols[ci]
+        dt: DType = s.dtype()
+        if dt.is_numeric() and dt.id_code() != 16:
+            n: int = s.len()
+            vc: int = 0
+            nc: int = 0
+            acc: list[float] = [0.0, 0.0]
+            min_v: float = 0.0
+            max_v: float = 0.0
+            has_mm: bool = False
+            has_nan_s: bool = False
+            ri: int = 0
+            while ri < n:
+                if s.is_null(ri):
+                    nc = nc + 1
+                else:
+                    fv: float = _val_f_st(s, ri)
+                    vc = vc + 1
+                    if is_nan(fv):
+                        has_nan_s = True
+                    else:
+                        _neumaier_add(acc, fv)
+                        if not has_mm:
+                            min_v = fv
+                            max_v = fv
+                            has_mm = True
+                        else:
+                            if fv < min_v:
+                                min_v = fv
+                            if fv > max_v:
+                                max_v = fv
+                ri = ri + 1
+
+            mean_opt: float | None = None
+            std_opt: float | None = None
+            if has_nan_s:
+                mean_opt = float_nan()
+                std_opt = float_nan()
+            elif vc > 0:
+                mu: float = (acc[0] + acc[1]) / float(vc)
+                mean_opt = mu
+                if vc >= 2:
+                    a_ss: list[float] = [0.0, 0.0]
+                    rj: int = 0
+                    while rj < n:
+                        if s.is_valid(rj):
+                            d: float = _val_f_st(s, rj) - mu
+                            _neumaier_add(a_ss, d * d)
+                        rj = rj + 1
+                    var_v: float = (a_ss[0] + a_ss[1]) / float(vc - 1)
+                    std_opt = 0.0 if var_v < 0.0 else nox.mathx.sqrt(var_v)
+
+            q25: float | None = series_quantile_exact(s, 0.25, q_method, "propagate")
+            q50: float | None = series_quantile_exact(s, 0.50, q_method, "propagate")
+            q75: float | None = series_quantile_exact(s, 0.75, q_method, "propagate")
+            iqr_v: float | None = series_iqr_exact(s, q_method)
+            sk_v: float | None = series_skewness(s, False)
+            kt_v: float | None = series_kurtosis(s, True, False)
+
+            min_opt: float | None = None
+            max_opt: float | None = None
+            if has_nan_s:
+                min_opt = float_nan()
+                max_opt = float_nan()
+            elif has_mm:
+                min_opt = min_v
+                max_opt = max_v
+
+            fb: FloatColumnBuilder = FloatColumnBuilder(12)
+            fb.append_float(float(vc))
+            fb.append_float(float(nc))
+            _push_opt_f(fb, mean_opt)
+            _push_opt_f(fb, std_opt)
+            _push_opt_f(fb, min_opt)
+            _push_opt_f(fb, q25)
+            _push_opt_f(fb, q50)
+            _push_opt_f(fb, q75)
+            _push_opt_f(fb, max_opt)
+            _push_opt_f(fb, iqr_v)
+            _push_opt_f(fb, sk_v)
+            _push_opt_f(fb, kt_v)
+            out_fields.append(FrameField(s.name(), dtype_float64(), True))
+            out_cols.append(series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows())))
+        ci = ci + 1
+    return RelTable(FrameSchema(out_fields), out_cols, len(stat_names))
+
+# --- 4. Pairwise Covariance & Correlation Matrix (Pearson / Spearman / Kendall) ---
+
+def _extract_pairwise_valid(a: Series, b: Series) -> list[list[float]]:
+    if a.len() != b.len():
+        raise ShapeError("pairwise stat length mismatch: " + str(a.len()) + " vs " + str(b.len()))
+    if a.dtype().id_code() == 16 or (not a.dtype().is_numeric()) or b.dtype().id_code() == 16 or (not b.dtype().is_numeric()):
+        raise DTypeError("cov/corr requires integer/Float64 numeric series")
+    xs: list[float] = []
+    ys: list[float] = []
+    n: int = a.len()
+    i: int = 0
+    while i < n:
+        if a.is_valid(i) and b.is_valid(i):
+            fa: float = _val_f_st(a, i)
+            fb: float = _val_f_st(b, i)
+            if (not is_nan(fa)) and (not is_nan(fb)):
+                xs.append(fa)
+                ys.append(fb)
+        i = i + 1
+    return [xs, ys]
+
+def _pearson_raw(xs: list[float], ys: list[float]) -> float | None:
+    m: int = len(xs)
+    if m < 2:
+        return None
+    ax: list[float] = [0.0, 0.0]
+    ay: list[float] = [0.0, 0.0]
+    i: int = 0
+    while i < m:
+        _neumaier_add(ax, xs[i])
+        _neumaier_add(ay, ys[i])
+        i = i + 1
+    mx: float = (ax[0] + ax[1]) / float(m)
+    my: float = (ay[0] + ay[1]) / float(m)
+    sxx: list[float] = [0.0, 0.0]
+    syy: list[float] = [0.0, 0.0]
+    sxy: list[float] = [0.0, 0.0]
+    j: int = 0
+    while j < m:
+        dx: float = xs[j] - mx
+        dy: float = ys[j] - my
+        _neumaier_add(sxx, dx * dx)
+        _neumaier_add(syy, dy * dy)
+        _neumaier_add(sxy, dx * dy)
+        j = j + 1
+    vx: float = sxx[0] + sxx[1]
+    vy: float = syy[0] + syy[1]
+    if vx <= 0.0 or vy <= 0.0:
+        return None
+    r: float = (sxy[0] + sxy[1]) / nox.mathx.sqrt(vx * vy)
+    if r > 1.0:
+        r = 1.0
+    elif r < -1.0:
+        r = -1.0
+    return r
+
+def _average_ranks_float_vec(vals: list[float]) -> list[float]:
+    m: int = len(vals)
+    perm: list[int] = _sort_idx_by_float(vals)
+    sv: list[float] = [0.0] * m
+    p: int = 0
+    while p < m:
+        sv[p] = vals[perm[p]]
+        p = p + 1
+    sr: list[float] = _assign_ranks_sorted(sv, "average")
+    out: list[float] = [0.0] * m
+    k: int = 0
+    while k < m:
+        out[perm[k]] = sr[k]
+        k = k + 1
+    return out
+
+def series_cov(a: Series, b: Series, ddof: int = 1) -> float | None:
+    if ddof < 0:
+        raise DTypeError("series_cov ddof cannot be negative")
+    pair: list[list[float]] = _extract_pairwise_valid(a, b)
+    xs: list[float] = pair[0]
+    ys: list[float] = pair[1]
+    m: int = len(xs)
+    if m <= ddof or m == 0:
+        return None
+    ax: list[float] = [0.0, 0.0]
+    ay: list[float] = [0.0, 0.0]
+    i: int = 0
+    while i < m:
+        _neumaier_add(ax, xs[i])
+        _neumaier_add(ay, ys[i])
+        i = i + 1
+    mx: float = (ax[0] + ax[1]) / float(m)
+    my: float = (ay[0] + ay[1]) / float(m)
+    sxy: list[float] = [0.0, 0.0]
+    j: int = 0
+    while j < m:
+        _neumaier_add(sxy, (xs[j] - mx) * (ys[j] - my))
+        j = j + 1
+    return (sxy[0] + sxy[1]) / float(m - ddof)
+
+def series_corr(a: Series, b: Series, method: str = "pearson", max_kendall_n: int = 20000) -> float | None:
+    """Pairwise correlation supporting pearson, spearman, and Kendall tau-b (with ties + n limit)."""
+    if method != "pearson" and method != "spearman" and method != "kendall":
+        raise DTypeError("corr method must be pearson/spearman/kendall, got: '" + method + "'")
+    pair: list[list[float]] = _extract_pairwise_valid(a, b)
+    xs: list[float] = pair[0]
+    ys: list[float] = pair[1]
+    m: int = len(xs)
+    if m < 2:
+        return None
+    if method == "pearson":
+        return _pearson_raw(xs, ys)
+    if method == "spearman":
+        return _pearson_raw(_average_ranks_float_vec(xs), _average_ranks_float_vec(ys))
+
+    # Kendall tau-b with exact tie handling and O(n^2) limit guard
+    if max_kendall_n > 0 and m > max_kendall_n:
+        raise ResourceLimitError("Kendall correlation pair count " + str(m) + " exceeds max_kendall_n=" + str(max_kendall_n))
+    conc: int = 0
+    disc: int = 0
+    tx: int = 0
+    ty: int = 0
+    txy: int = 0
+    i: int = 0
+    while i < m:
+        j: int = i + 1
+        while j < m:
+            dx: float = xs[j] - xs[i]
+            dy: float = ys[j] - ys[i]
+            if dx == 0.0 and dy == 0.0:
+                txy = txy + 1
+            elif dx == 0.0:
+                tx = tx + 1
+            elif dy == 0.0:
+                ty = ty + 1
+            elif (dx > 0.0 and dy > 0.0) or (dx < 0.0 and dy < 0.0):
+                conc = conc + 1
+            else:
+                disc = disc + 1
+            j = j + 1
+        i = i + 1
+    n0: int = m * (m - 1) // 2
+    denom_x: int = n0 - tx - txy
+    denom_y: int = n0 - ty - txy
+    if denom_x <= 0 or denom_y <= 0:
+        return None
+    return float(conc - disc) / nox.mathx.sqrt(float(denom_x) * float(denom_y))
+
+def rel_corr_matrix(
+    rt: RelTable,
+    cols: list[str] | None = None,
+    method: str = "pearson",
+    max_cols: int = 64,
+    max_kendall_n: int = 10000
+) -> RelTable:
+    """Computes pairwise correlation matrix with explicit O(p^2) column cap and Kendall n guard."""
+    use_cols: list[Series] = []
+    if cols != None and len(cols) > 0:
+        ci: int = 0
+        while ci < len(cols):
+            idx: int = rt.schema.index_of(cols[ci])
+            if idx < 0:
+                raise ColumnNotFoundError("corr_matrix column not found: '" + cols[ci] + "'")
+            use_cols.append(rt.cols[idx])
+            ci = ci + 1
+    else:
+        ci2: int = 0
+        while ci2 < len(rt.cols):
+            s0: Series = rt.cols[ci2]
+            if s0.dtype().is_numeric() and s0.dtype().id_code() != 16:
+                use_cols.append(s0)
+            ci2 = ci2 + 1
+
+    p: int = len(use_cols)
+    if p > max_cols:
+        raise ResourceLimitError("rel_corr_matrix column count " + str(p) + " exceeds max_cols=" + str(max_cols))
+
+    names: list[str] = []
+    fbs: list[FloatColumnBuilder] = []
+    k: int = 0
+    while k < p:
+        names.append(use_cols[k].name())
+        fbs.append(FloatColumnBuilder(p))
+        k = k + 1
+
+    mat_v: list[list[float]] = []
+    mat_ok: list[list[bool]] = []
+    i: int = 0
+    while i < p:
+        mat_v.append([0.0] * p)
+        mat_ok.append([False] * p)
+        i = i + 1
+
+    r: int = 0
+    while r < p:
+        c: int = r
+        while c < p:
+            val_opt: float | None = series_corr(use_cols[r], use_cols[c], method, max_kendall_n)
+            if val_opt != None:
+                mat_v[r][c] = val_opt
+                mat_v[c][r] = val_opt
+                mat_ok[r][c] = True
+                mat_ok[c][r] = True
+            c = c + 1
+        r = r + 1
+
+    out_fields: list[FrameField] = [FrameField("column", dtype_utf8(), False)]
+    out_cols: list[Series] = [series_strs("column", names)]
+    col_j: int = 0
+    while col_j < p:
+        row_i: int = 0
+        while row_i < p:
+            if not mat_ok[row_i][col_j]:
+                fbs[col_j].append_null()
+            else:
+                fbs[col_j].append_float(mat_v[row_i][col_j])
+            row_i = row_i + 1
+        out_fields.append(FrameField(names[col_j], dtype_float64(), True))
+        out_cols.append(series_from_chunked(names[col_j], ChunkedArray(dtype_float64(), [fbs[col_j].finish()]).rechunk(default_chunk_rows())))
+        col_j = col_j + 1
+    return RelTable(FrameSchema(out_fields), out_cols, p)
+
+# --- 5. Explicitly Seeded, Mergeable Approximate Sketches (NEVER silent exact replacement) ---
+
+def _wrap_mul64(a: u64, b: u64) -> u64:
+    """Exact mod-2^64 unsigned multiply using 32-bit halves (never triggers Nox u64 overflow trap)."""
+    m32: u64 = u64(4294967295)
+    alo: u64 = a & m32
+    ahi: u64 = a >> 32
+    blo: u64 = b & m32
+    bhi: u64 = b >> 32
+    p0: u64 = alo * blo
+    p1: u64 = (alo * bhi) & m32
+    p2: u64 = (ahi * blo) & m32
+    hi: u64 = ((p0 >> 32) + p1 + p2) & m32
+    return (hi << 32) | (p0 & m32)
+
+def _mix64(x_in: u64) -> u64:
+    c1: u64 = (u64(3210233709) << 32) | u64(484763065)
+    c2: u64 = u64(2685821657736338717)
+    z: u64 = x_in
+    z = _wrap_mul64(z ^ (z >> 30), c1)
+    z = _wrap_mul64(z ^ (z >> 27), c2)
+    z = z ^ (z >> 31)
+    return z
+
+def _hash_key_u64(key: str, seed: int) -> u64:
+    bs: list[int] = nox.bytes.list_from_str(key)
+    h: u64 = u64(1469598103934665603) ^ u64(seed)
+    i: int = 0
+    while i < len(bs):
+        h = _wrap_mul64(h ^ u64(bs[i]), u64(1099511628211))
+        i = i + 1
+    return _mix64(h)
+
+def _clz_u64_from_bit(w: u64, start_bits: int) -> int:
+    # Leading zeros + 1 across top `start_bits` bits (start_bits = 64 - p)
+    pos: int = start_bits - 1
+    rho: int = 1
+    while pos >= 0:
+        if ((w >> pos) & u64(1)) == u64(1):
+            return rho
+        rho = rho + 1
+        pos = pos - 1
+    return rho
+
+class HllSketch:
+    """Explicit HyperLogLog distinct-count sketch with seed, error bound, and associative merge."""
+    precision: int
+    seed: int
+    m: int
+    regs: list[int]
+
+    def __init__(self: HllSketch, precision: int = 10, seed: int = 0) -> None:
+        if precision < 4 or precision > 16:
+            raise ShapeError("HllSketch precision p must be in [4..16], got: " + str(precision))
+        self.precision = precision
+        self.seed = seed
+        m_v: int = 1 << precision
+        self.m = m_v
+        self.regs = [0] * m_v
+
+    def rel_std_error(self: HllSketch) -> float:
+        return 1.04 / nox.mathx.sqrt(float(self.m))
+
+    def add_key(self: HllSketch, key: str) -> None:
+        h: u64 = _hash_key_u64(key, self.seed)
+        shift_b: int = 64 - self.precision
+        idx: int = int(h >> shift_b)
+        mask: u64 = (u64(1) << shift_b) - u64(1)
+        w: u64 = h & mask
+        rho: int = _clz_u64_from_bit(w, shift_b)
+        if rho > self.regs[idx]:
+            self.regs[idx] = rho
+
+    def add_series(self: HllSketch, s: Series) -> None:
+        n: int = s.len()
+        i: int = 0
+        while i < n:
+            if s.is_valid(i):
+                self.add_key(canonical_scalar_key(s, i, False))
+            i = i + 1
+
+    def merge(self: HllSketch, other: HllSketch) -> HllSketch:
+        if self.precision != other.precision or self.seed != other.seed:
+            raise DTypeError("cannot merge HllSketch with mismatched precision/seed")
+        out: HllSketch = HllSketch(self.precision, self.seed)
+        i: int = 0
+        while i < self.m:
+            a: int = self.regs[i]
+            b: int = other.regs[i]
+            out.regs[i] = a if a >= b else b
+            i = i + 1
+        return out
+
+    def estimate(self: HllSketch) -> int:
+        mf: float = float(self.m)
+        alpha_m: float = 0.7213 / (1.0 + 1.079 / mf)
+        if self.m == 16:
+            alpha_m = 0.673
+        elif self.m == 32:
+            alpha_m = 0.697
+        elif self.m == 64:
+            alpha_m = 0.709
+
+        inv_sum: float = 0.0
+        zeros: int = 0
+        i: int = 0
+        while i < self.m:
+            r: int = self.regs[i]
+            if r == 0:
+                zeros = zeros + 1
+                inv_sum = inv_sum + 1.0
+            else:
+                inv_sum = inv_sum + nox.mathx.pow(2.0, -float(r))
+            i = i + 1
+        raw_est: float = alpha_m * mf * mf / inv_sum
+        if raw_est <= 2.5 * mf and zeros > 0:
+            return int((mf * nox.mathx.log(mf / float(zeros))) + 0.5)
+        return int(raw_est + 0.5)
+
+def approx_n_unique_hll(s: Series, precision: int = 10, seed: int = 0) -> int:
+    """Explicit opt-in approximate distinct count using HllSketch (never replaces exact n_unique)."""
+    sk: HllSketch = HllSketch(precision, seed)
+    sk.add_series(s)
+    return sk.estimate()
+
+class KllQuantileSketch:
+    """Explicit bounded-space KLL streaming quantile sketch with deterministic seed & merge."""
+    k: int
+    seed: int
+    rng_state: u64
+    total_n: int
+    levels: list[list[float]]
+
+    def __init__(self: KllQuantileSketch, k: int = 128, seed: int = 42) -> None:
+        if k < 16 or k > 65536:
+            raise ShapeError("KllQuantileSketch k must be in [16..65536], got: " + str(k))
+        self.k = k
+        self.seed = seed
+        st: int = seed if seed != 0 else 1
+        self.rng_state = u64(st)
+        self.total_n = 0
+        self.levels = [[]]
+
+    def error_bound(self: KllQuantileSketch) -> float:
+        return 1.65 / float(self.k)
+
+    def _next_coin(self: KllQuantileSketch) -> int:
+        # XORShift64* deterministic coin flip (overflow-safe)
+        x: u64 = self.rng_state
+        x = x ^ (x >> 12)
+        x = x ^ ((x & u64(549755813887)) << 25)
+        x = x ^ (x >> 27)
+        if x == u64(0):
+            x = u64(88172645463325252)
+        self.rng_state = x
+        return int(_wrap_mul64(x, u64(2685821657736338717)) >> 63)
+
+    def _level_cap(self: KllQuantileSketch, lvl: int) -> int:
+        num_lvls: int = len(self.levels)
+        dist_top: int = (num_lvls - 1) - lvl
+        cap_f: float = float(self.k) * nox.mathx.pow(0.6666666666666666, float(dist_top))
+        c: int = int(cap_f)
+        return 8 if c < 8 else c
+
+    def _compact_level(self: KllQuantileSketch, lvl: int) -> None:
+        if lvl + 1 >= len(self.levels):
+            self.levels.append([])
+        cur: list[float] = _sort_floats_st(self.levels[lvl])
+        offset: int = self._next_coin()
+        promoted: list[float] = self.levels[lvl + 1]
+        i: int = offset
+        while i < len(cur):
+            promoted.append(cur[i])
+            i = i + 2
+        self.levels[lvl + 1] = promoted
+        self.levels[lvl] = []
+
+    def add_float(self: KllQuantileSketch, x: float) -> None:
+        if is_nan(x):
+            return
+        self.levels[0].append(x)
+        self.total_n = self.total_n + 1
+        lvl: int = 0
+        while lvl < len(self.levels):
+            if len(self.levels[lvl]) > self._level_cap(lvl):
+                self._compact_level(lvl)
+            lvl = lvl + 1
+
+    def add_series(self: KllQuantileSketch, s: Series) -> None:
+        dt: DType = s.dtype()
+        if dt.id_code() == 16 or (not dt.is_numeric()):
+            raise DTypeError("KllQuantileSketch requires integer/Float64 numeric series")
+        n: int = s.len()
+        i: int = 0
+        while i < n:
+            if s.is_valid(i):
+                self.add_float(_val_f_st(s, i))
+            i = i + 1
+
+    def merge(self: KllQuantileSketch, other: KllQuantileSketch) -> KllQuantileSketch:
+        if self.k != other.k or self.seed != other.seed:
+            raise DTypeError("cannot merge KllQuantileSketch with mismatched k/seed")
+        out: KllQuantileSketch = KllQuantileSketch(self.k, self.seed)
+        max_l: int = len(self.levels) if len(self.levels) >= len(other.levels) else len(other.levels)
+        out.levels = []
+        li: int = 0
+        while li < max_l:
+            merged_lvl: list[float] = []
+            if li < len(self.levels):
+                ai: int = 0
+                while ai < len(self.levels[li]):
+                    merged_lvl.append(self.levels[li][ai])
+                    ai = ai + 1
+            if li < len(other.levels):
+                bi: int = 0
+                while bi < len(other.levels[li]):
+                    merged_lvl.append(other.levels[li][bi])
+                    bi = bi + 1
+            out.levels.append(merged_lvl)
+            li = li + 1
+        out.total_n = self.total_n + other.total_n
+        lvl: int = 0
+        while lvl < len(out.levels):
+            if len(out.levels[lvl]) > out._level_cap(lvl):
+                out._compact_level(lvl)
+            lvl = lvl + 1
+        return out
+
+    def quantile(self: KllQuantileSketch, q: float) -> float | None:
+        if is_nan(q) or q < 0.0 or q > 1.0:
+            raise DTypeError("KLL quantile q must be in [0.0, 1.0]")
+        if self.total_n == 0:
+            return None
+        w_vals: list[float] = []
+        w_weights: list[int] = []
+        tot_w: int = 0
+        lvl: int = 0
+        wt: int = 1
+        while lvl < len(self.levels):
+            arr: list[float] = self.levels[lvl]
+            j: int = 0
+            while j < len(arr):
+                w_vals.append(arr[j])
+                w_weights.append(wt)
+                tot_w = tot_w + wt
+                j = j + 1
+            wt = wt * 2
+            lvl = lvl + 1
+        if tot_w == 0:
+            return None
+        perm: list[int] = _sort_idx_by_float(w_vals)
+        target: float = q * float(tot_w)
+        cum: int = 0
+        p: int = 0
+        while p < len(perm):
+            idx: int = perm[p]
+            cum = cum + w_weights[idx]
+            if float(cum) >= target:
+                return w_vals[idx]
+            p = p + 1
+        return w_vals[perm[len(perm) - 1]]
+
+def approx_quantile_kll(s: Series, q: float, k: int = 128, seed: int = 42) -> float | None:
+    """Explicit opt-in approximate quantile via KllQuantileSketch (never silently replaces exact quantile)."""
+    sk: KllQuantileSketch = KllQuantileSketch(k, seed)
+    sk.add_series(s)
+    return sk.quantile(q)

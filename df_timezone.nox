@@ -1,0 +1,239 @@
+# df_timezone.nox — Expansion II E2.7 Hosted IANA Timezone Localization, Conversion & DST Policies.
+# Uses nox.timezone (tzdata / POSIX TZ rules). Exported ONLY via atlas.nox (never atlas_core.nox).
+
+__all__: list[str] = [
+    "tz_is_supported", "tz_resolve_local_ms",
+    "series_tz_localize", "series_tz_convert", "series_tz_format_iso"
+]
+
+import nox.strings
+import nox.bytes
+import nox.timezone
+from nox.timezone import TimezoneError
+import errors
+from errors import DTypeError, TypeConversionError, UnsupportedFeatureError
+import df_types
+from df_types import DType, dtype_datetime, dtype_utf8
+import df_array
+from df_array import ChunkedArray, default_chunk_rows, IntColumnBuilder, Utf8ColumnBuilder
+import df_series
+from df_series import Series, series_from_chunked
+import df_temporal
+from df_temporal import DateComponents, civil_from_days, format_iso_datetime_utc
+
+def _tz_floor_div(a: int, b: int) -> int:
+    q: int = a // b
+    if a - q * b < 0:
+        return q - 1
+    return q
+
+def _tz_pad_z(v: int, w: int) -> str:
+    neg: bool = v < 0
+    x: int = -v if neg else v
+    s: str = str(x)
+    while len(s) < w:
+        s = "0" + s
+    if neg:
+        return "-" + s
+    return s
+
+def _tz_components_from_epoch(epoch_val: int, unit: str) -> DateComponents:
+    tp_sec: int = 1000 if unit == "ms" else (1000000 if unit == "us" else 1000000000)
+    tp_day: int = 86400 * tp_sec
+    days: int = _tz_floor_div(epoch_val, tp_day)
+    rem: int = epoch_val - days * tp_day
+    dc: DateComponents = civil_from_days(days)
+    tot_s: int = rem // tp_sec
+    sub: int = rem - tot_s * tp_sec
+    return DateComponents(dc.year, dc.month, dc.day, tot_s // 3600, (tot_s % 3600) // 60, tot_s % 60, sub, unit)
+
+def _validate_iana_zone_id(zone: str) -> None:
+    if zone == "":
+        raise TypeConversionError("timezone ID cannot be empty (use 'UTC' or IANA region name)")
+    # Offset != Zone ID: explicitly reject raw numeric offsets or fixed GMT+N/UTC+N abbreviations
+    raw: list[int] = nox.bytes.list_from_str(zone)
+    if raw[0] == 43 or raw[0] == 45 or zone == "Z" or zone == "z":
+        raise TypeConversionError("fixed UTC offset '" + zone + "' is not an IANA timezone ID; use FixedOffset instead")
+    if nox.strings.starts_with(zone, "UTC+") or nox.strings.starts_with(zone, "UTC-") or nox.strings.starts_with(zone, "GMT+") or nox.strings.starts_with(zone, "GMT-"):
+        raise TypeConversionError("fixed offset label '" + zone + "' is not an IANA timezone ID; use FixedOffset instead")
+
+def tz_is_supported() -> bool:
+    return nox.timezone.is_supported()
+
+def _tz_offset_checked(zone: str, unix_s: int) -> int:
+    _validate_iana_zone_id(zone)
+    if zone == "UTC" or zone == "Etc/UTC" or zone == "GMT":
+        return 0
+    if not nox.timezone.is_supported():
+        raise UnsupportedFeatureError("IANA timezone '" + zone + "' unavailable on this target (only UTC is portable)")
+    try:
+        return nox.timezone.utc_offset(zone, unix_s)
+    except TimezoneError as te:
+        raise TypeConversionError("timezone error for '" + zone + "': " + str(te))
+
+def tz_resolve_local_ms(
+    zone: str,
+    wall_ms: int,
+    nonexistent: str = "raise",
+    ambiguous: str = "raise"
+) -> int | None:
+    """Resolves local wall-clock epoch ms in `zone` to UTC epoch ms with explicit DST gap/fold policies."""
+    if nonexistent != "raise" and nonexistent != "shift_forward" and nonexistent != "shift_backward" and nonexistent != "null":
+        raise DTypeError("invalid nonexistent DST policy: '" + nonexistent + "'")
+    if ambiguous != "raise" and ambiguous != "earliest" and ambiguous != "latest" and ambiguous != "null":
+        raise DTypeError("invalid ambiguous DST policy: '" + ambiguous + "'")
+
+    _validate_iana_zone_id(zone)
+    if zone == "UTC" or zone == "Etc/UTC" or zone == "GMT":
+        return wall_ms
+
+    wall_s: int = _tz_floor_div(wall_ms, 1000)
+    rem_ms: int = wall_ms - wall_s * 1000
+
+    off_before: int = _tz_offset_checked(zone, wall_s - 86400)
+    off_after: int = _tz_offset_checked(zone, wall_s + 86400)
+
+    cand_before: int = wall_s - off_before
+    cand_after: int = wall_s - off_after
+    ok_before: bool = _tz_offset_checked(zone, cand_before) == off_before
+    ok_after: bool = _tz_offset_checked(zone, cand_after) == off_after
+
+    # Unambiguous instant when offsets match or only one candidate validates cleanly
+    if cand_before == cand_after:
+        if ok_before:
+            return cand_before * 1000 + rem_ms
+    if ok_before and ok_after:
+        if cand_before == cand_after:
+            return cand_before * 1000 + rem_ms
+        # Ambiguous local time (fall-back overlap)
+        if ambiguous == "raise":
+            raise TypeConversionError("ambiguous local datetime during DST fall-back in '" + zone + "'")
+        if ambiguous == "null":
+            return None
+        early_s: int = cand_before if cand_before < cand_after else cand_after
+        late_s: int = cand_after if cand_before < cand_after else cand_before
+        pick_s: int = early_s if ambiguous == "earliest" else late_s
+        return pick_s * 1000 + rem_ms
+
+    if ok_before:
+        return cand_before * 1000 + rem_ms
+    if ok_after:
+        return cand_after * 1000 + rem_ms
+
+    # Nonexistent local time (spring-forward gap): find exact transition UTC second in [cand_after, cand_before]
+    if nonexistent == "raise":
+        raise TypeConversionError("nonexistent local datetime in DST spring-forward gap in '" + zone + "'")
+    if nonexistent == "null":
+        return None
+    lo: int = cand_after if cand_after < cand_before else cand_before
+    hi: int = cand_before if cand_after < cand_before else cand_after
+    while lo < hi:
+        mid: int = lo + ((hi - lo) // 2)
+        if _tz_offset_checked(zone, mid) == off_before:
+            lo = mid + 1
+        else:
+            hi = mid
+    if nonexistent == "shift_forward":
+        return lo * 1000
+    return (lo * 1000) - 1
+
+def _ticks_per_ms(unit: str) -> int:
+    if unit == "ms":
+        return 1
+    if unit == "us":
+        return 1000
+    if unit == "ns":
+        return 1000000
+    raise DTypeError("unsupported datetime unit: " + unit)
+
+def series_tz_localize(
+    s: Series,
+    zone: str,
+    nonexistent: str = "raise",
+    ambiguous: str = "raise"
+) -> Series:
+    """Interprets naive UTC-wall DateTime ticks as local wall time in `zone`, returning UTC instants tagged with `zone`."""
+    dt: DType = s.dtype()
+    if dt.id_code() != 15:
+        raise DTypeError("series_tz_localize requires DateTime series, got: " + dt.name())
+    _validate_iana_zone_id(zone)
+    u: str = dt.time_unit()
+    scale: int = _ticks_per_ms(u)
+    out_dt: DType = dtype_datetime(u, zone)
+    n: int = s.len()
+    ib: IntColumnBuilder = IntColumnBuilder(out_dt, n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            v: int = s.get_int(i)
+            wall_ms: int = _tz_floor_div(v, scale)
+            sub_ticks: int = v - wall_ms * scale
+            res_opt: int | None = tz_resolve_local_ms(zone, wall_ms, nonexistent, ambiguous)
+            if res_opt == None:
+                ib.append_null()
+            else:
+                utc_ms: int = res_opt
+                ib.append_int(utc_ms * scale + sub_ticks)
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(out_dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+def series_tz_convert(s: Series, target_zone: str) -> Series:
+    """Converts DateTime timezone metadata preserving exact UTC instants (rejects raw numeric offsets)."""
+    dt: DType = s.dtype()
+    if dt.id_code() != 15:
+        raise DTypeError("series_tz_convert requires DateTime series, got: " + dt.name())
+    _validate_iana_zone_id(target_zone)
+    _probe: int = _tz_offset_checked(target_zone, 0)
+    out_dt: DType = dtype_datetime(dt.time_unit(), target_zone)
+    n: int = s.len()
+    ib: IntColumnBuilder = IntColumnBuilder(out_dt, n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            ib.append_int(s.get_int(i))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(out_dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+def series_tz_format_iso(s: Series, zone: str = "", out_name: str = "") -> Series:
+    """Formats DateTime instants in RFC-3339 / ISO-8601 local offset notation for `zone` (or series timezone)."""
+    dt: DType = s.dtype()
+    if dt.id_code() != 15:
+        raise DTypeError("series_tz_format_iso requires DateTime series, got: " + dt.name())
+    use_z: str = zone if zone != "" else dt.timezone()
+    _validate_iana_zone_id(use_z)
+    u: str = dt.time_unit()
+    scale: int = _ticks_per_ms(u)
+    n: int = s.len()
+    nm: str = out_name if out_name != "" else s.name()
+    ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ub.append_null()
+        else:
+            v: int = s.get_int(i)
+            if use_z == "UTC" or use_z == "Etc/UTC" or use_z == "GMT":
+                ub.append_str(format_iso_datetime_utc(v, u))
+            else:
+                utc_s: int = _tz_floor_div(v, 1000 * scale)
+                off_s: int = _tz_offset_checked(use_z, utc_s)
+                local_ticks: int = v + off_s * 1000 * scale
+                dc: DateComponents = _tz_components_from_epoch(local_ticks, u)
+                base: str = (
+                    _tz_pad_z(dc.year, 4) + "-" + _tz_pad_z(dc.month, 2) + "-" + _tz_pad_z(dc.day, 2) +
+                    "T" + _tz_pad_z(dc.hour, 2) + ":" + _tz_pad_z(dc.minute, 2) + ":" + _tz_pad_z(dc.second, 2)
+                )
+                if dc.subsecond > 0:
+                    w: int = 3 if u == "ms" else (6 if u == "us" else 9)
+                    base = base + "." + _tz_pad_z(dc.subsecond, w)
+                sign: str = "+" if off_s >= 0 else "-"
+                av: int = off_s if off_s >= 0 else -off_s
+                oh: int = av // 3600
+                om: int = (av % 3600) // 60
+                ub.append_str(base + sign + _tz_pad_z(oh, 2) + ":" + _tz_pad_z(om, 2))
+        i = i + 1
+    return series_from_chunked(nm, ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))

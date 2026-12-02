@@ -1,0 +1,120 @@
+# benchmarks/expansion_ii/bench_e2_4_pushdown.nox
+# E2.4 Benchmark: Unoptimized vs Optimized LazyFrame Plan (200,000 rows x 10 columns)
+# Measures latency, OS Peak RSS, decoded column count, and checksum parity across:
+# projection pushdown + predicate pushdown + Top-K fusion.
+
+import nox.os
+import nox.time
+import atlas_core
+from atlas_core import (
+    FrameField, FrameSchema, RelTable, Series, DataFrame,
+    ScanSourceSpec, LazyFrame, LazyCollectResult,
+    dtype_int64, dtype_utf8, dtype_float64,
+    series_ints, series_strs, series_floats,
+    make_scan_spec, scan_lazy_source,
+    col, lit_int, lit_str
+)
+
+def mk_wide_scan(n: int) -> ScanSourceSpec:
+    ids: list[int] = [0] * n
+    ks: list[str] = [""] * n
+    vs: list[int] = [0] * n
+    p1: list[int] = [0] * n
+    p2: list[int] = [0] * n
+    p3: list[float] = [0.0] * n
+    p4: list[float] = [0.0] * n
+    p5: list[str] = [""] * n
+    p6: list[int] = [0] * n
+    p7: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        ids[i] = i
+        ks[i] = "hot" if (i % 20 == 0) else "cold"
+        vs[i] = (i * 17) % 10000
+        p1[i] = i + 1
+        p2[i] = i + 2
+        p3[i] = float(i) * 0.5
+        p4[i] = float(i) * 1.5
+        p5[i] = "pad"
+        p6[i] = i + 6
+        p7[i] = i + 7
+        i = i + 1
+    rt: RelTable = RelTable(
+        FrameSchema([
+            FrameField("id", dtype_int64(), False),
+            FrameField("k", dtype_utf8(), False),
+            FrameField("v", dtype_int64(), False),
+            FrameField("p1", dtype_int64(), False),
+            FrameField("p2", dtype_int64(), False),
+            FrameField("p3", dtype_float64(), False),
+            FrameField("p4", dtype_float64(), False),
+            FrameField("p5", dtype_utf8(), False),
+            FrameField("p6", dtype_int64(), False),
+            FrameField("p7", dtype_int64(), False)
+        ]),
+        [
+            series_ints("id", ids),
+            series_strs("k", ks),
+            series_ints("v", vs),
+            series_ints("p1", p1),
+            series_ints("p2", p2),
+            series_floats("p3", p3),
+            series_floats("p4", p4),
+            series_strs("p5", p5),
+            series_ints("p6", p6),
+            series_ints("p7", p7)
+        ],
+        n
+    )
+    return make_scan_spec("memory", "wide_200k", "", rt.schema, n, n * 80, True, True, True, True, rt)
+
+def build_query(sp: ScanSourceSpec) -> LazyFrame:
+    return (
+        scan_lazy_source(sp)
+        .filter(col("k").eq_(lit_str("hot")))
+        .with_columns([col("v").add(lit_int(1)).alias("v1")])
+        .select([col("id"), col("v1")])
+        .sort(["v1", "id"], [False, True])
+        .limit(100)
+    )
+
+def checksum_df(df: DataFrame) -> int:
+    return df.column("id").sum_int() + df.column("v1").sum_int() + df.height()
+
+def run_b() -> None:
+    argc: int = nox.os.arg_count()
+    mode: str = "check"
+    if argc >= 2:
+        mode = nox.os.arg(1)
+
+    if mode == "check":
+        sp_c: ScanSourceSpec = mk_wide_scan(2000)
+        q_c: LazyFrame = build_query(sp_c)
+        ru: LazyCollectResult = q_c.collect_with_profile(False)
+        ro: LazyCollectResult = q_c.collect_with_profile(True)
+        assert checksum_df(ru.frame) == checksum_df(ro.frame), "E2.4 checksum mismatch"
+        assert ro.profile.decoded_columns_count < ru.profile.decoded_columns_count, "pushdown failed to cut decoded cols"
+        print("E2_4_CHECK_OK|" + str(ru.profile.decoded_columns_count) + "->" + str(ro.profile.decoded_columns_count))
+        return
+
+    n: int = 200000
+    sp: ScanSourceSpec = mk_wide_scan(n)
+    q: LazyFrame = build_query(sp)
+    opt_flag: bool = (mode == "optimized")
+
+    w: int = 0
+    while w < 2:
+        _w_r: LazyCollectResult = q.collect_with_profile(opt_flag)
+        w = w + 1
+    r: int = 0
+    while r < 7:
+        t0: int = nox.time.monotonic_ns()
+        res: LazyCollectResult = q.collect_with_profile(opt_flag)
+        t1: int = nox.time.monotonic_ns()
+        print(
+            "SAMPLE|" + mode + "_200k|" + str(r) + "|" + str(t1 - t0) +
+            "|" + str(res.profile.decoded_columns_count) + "|" + str(checksum_df(res.frame))
+        )
+        r = r + 1
+
+run_b()

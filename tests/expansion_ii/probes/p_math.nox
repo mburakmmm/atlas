@@ -1,0 +1,36 @@
+# P-MATH probe: NaN/Inf, Decimal, mathx, DateTime, int64 max boundaries
+import nox.mathx
+import nox.decimal
+from nox.decimal import Decimal
+import nox.time
+
+def run_probe() -> None:
+    nan_v: float = 0.0 / 0.0
+    inf_v: float = 1.0 / 0.0
+    ninf_v: float = -1.0 / 0.0
+    assert nan_v != nan_v, "IEEE 754 NaN != NaN failed"
+    assert inf_v > 1000000.0, "+Inf compare failed"
+    assert ninf_v < -1000000.0, "-Inf compare failed"
+
+    # mathx sqrt
+    assert nox.mathx.sqrt(9.0) == 3.0, "mathx sqrt failed"
+    assert nox.mathx.floor(3.9) == 3.0, "mathx floor failed"
+
+    # Decimal precision
+    d1: Decimal = nox.decimal.parse("0.10")
+    d2: Decimal = nox.decimal.parse("0.20")
+    d3: Decimal = d1 + d2
+    assert str(d3) == "0.30", "decimal add failed: " + str(d3)
+
+    # Big int 64-bit near max (2^62)
+    big: int = 4611686018427387904
+    assert big + 1 == 4611686018427387905, "i64 high bits failed"
+
+    # Epoch bounds
+    dt: nox.time.DateTime = nox.time.from_epoch_ms(0)
+    assert dt.year == 1970 and dt.month == 1 and dt.day == 1, "epoch 0 failed"
+    assert dt.to_epoch_ms() == 0, "to_epoch_ms 0 failed"
+
+    print("P-MATH OK")
+
+run_probe()

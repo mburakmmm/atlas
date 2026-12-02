@@ -1,0 +1,558 @@
+# tests/temporal_window_stats_test.nox — Expansion II E2.7 Temporal, DST, Rolling/Window,
+# Dynamic Resample/AsOf-Ex, Numerical/Multivariate Stats & Sketch Test Suite.
+
+import nox.test
+import nox.mathx
+import nox.decimal
+from nox.decimal import Decimal, parse as dec_parse
+import values
+from values import float_nan, is_nan, cell_str, cell_int
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8, dtype_date, dtype_datetime, dtype_duration, dtype_decimal,
+    FrameField, FrameSchema, Series, RelTable, GroupAggSpec,
+    series_ints, series_floats, series_strs, series_dates, series_datetimes, series_durations,
+    series_decimals, series_opt_ints, series_opt_floats, series_opt_strs,
+    DateComponents, FixedDuration, CalendarInterval, FixedOffset,
+    is_leap_year, days_in_month, days_from_civil, civil_from_days,
+    parse_iso_date_days, parse_iso_datetime_unit, format_iso_date, format_iso_datetime_utc,
+    add_calendar_interval_utc,
+    series_parse_date, series_parse_datetime,
+    series_add_duration, series_sub_duration, series_diff_datetime, series_add_calendar_interval,
+    series_dt_truncate, series_dt_part,
+    rel_group_by_dynamic, rel_resample, series_interpolate, rel_join_asof_ex,
+    tz_is_supported, tz_resolve_local_ms,
+    series_tz_localize, series_tz_convert, series_tz_format_iso,
+    series_rolling, series_rolling_time,
+    series_shift, series_diff, series_pct_change,
+    series_ewm_mean, series_ffill, series_bfill,
+    rel_partition_fill, rel_partition_rolling,
+    HistogramResult,
+    series_weighted_mean, series_weighted_variance,
+    series_quantile_exact, series_iqr_exact,
+    series_skewness, series_kurtosis,
+    series_mode, series_percentile_rank,
+    series_histogram, rel_describe_stats,
+    series_cov, series_corr, rel_corr_matrix,
+    HllSketch, approx_n_unique_hll,
+    KllQuantileSketch, approx_quantile_kll,
+    Table, WindowContext, create_table, schema_from_names_and_types, TYPE_INT, TYPE_STR,
+    DTypeError, TypeConversionError, SortError, ResourceLimitError
+)
+
+def _abs_f_e27(x: float) -> float:
+    return -x if x < 0.0 else x
+
+def _assert_close(actual: float, expected: float, tol: float, msg: str) -> None:
+    if is_nan(expected):
+        nox.test.assert_true(is_nan(actual), msg + " expected NaN")
+        return
+    nox.test.assert_true(not is_nan(actual), msg + " unexpected NaN")
+    diff: float = _abs_f_e27(actual - expected)
+    nox.test.assert_true(diff <= tol, msg + " actual=" + str(actual) + " expected=" + str(expected))
+
+def test_calendar_leap_negative_epochs_and_duration() -> None:
+    # Leap year rules (1900 false, 2000 true, 2024 true, 2100 false, -4 true)
+    nox.test.assert_true(not is_leap_year(1900), "1900 not leap")
+    nox.test.assert_true(is_leap_year(2000), "2000 leap")
+    nox.test.assert_true(is_leap_year(2024), "2024 leap")
+    nox.test.assert_true(not is_leap_year(2100), "2100 not leap")
+    nox.test.assert_true(is_leap_year(-4), "-4 leap")
+    nox.test.assert_eq_int(29, days_in_month(2024, 2), "Feb 2024 = 29")
+    nox.test.assert_eq_int(28, days_in_month(1900, 2), "Feb 1900 = 28")
+
+    # Negative pre-1970 epoch truncation & ISO roundtrip (-1 ms MUST be 1969-12-31T23:59:59.999Z)
+    nox.test.assert_eq_str("1969-12-31T23:59:59.999Z", format_iso_datetime_utc(-1, "ms"), "-1ms ISO")
+    nox.test.assert_eq_int(-1, parse_iso_datetime_unit("1969-12-31T23:59:59.999Z", "ms"), "-1ms parse")
+    nox.test.assert_eq_str("1969-07-20T20:17:40Z", format_iso_datetime_utc(parse_iso_datetime_unit("1969-07-20T20:17:40Z", "ms"), "ms"), "Apollo 11 pre-1970 roundtrip")
+
+    # Negative year date roundtrip
+    d_neg: int = parse_iso_date_days("-0004-02-29")
+    nox.test.assert_eq_str("-0004-02-29", format_iso_date(d_neg), "negative leap date roundtrip")
+
+    # Fixed +HH:MM offset normalization to UTC + sub-ms us/ns precision
+    t_off_ms: int = parse_iso_datetime_unit("2024-06-15T12:00:00+03:00", "ms")
+    nox.test.assert_eq_str("2024-06-15T09:00:00Z", format_iso_datetime_utc(t_off_ms, "ms"), "+03:00 -> UTC")
+    t_ns: int = parse_iso_datetime_unit("2024-06-15T09:00:00.123456789Z", "ns")
+    nox.test.assert_eq_str("2024-06-15T09:00:00.123456789Z", format_iso_datetime_utc(t_ns, "ns"), "ns precision roundtrip")
+
+    # FixedDuration vs CalendarInterval month-end clamping
+    jan31_ms: int = parse_iso_datetime_unit("2024-01-31T15:30:00Z", "ms")
+    leap_1m: int = add_calendar_interval_utc(jan31_ms, "ms", CalendarInterval(0, 1, 0), False)
+    nox.test.assert_eq_str("2024-02-29T15:30:00Z", format_iso_datetime_utc(leap_1m, "ms"), "2024-01-31 + 1m -> Feb 29")
+    nonleap_1m: int = add_calendar_interval_utc(parse_iso_datetime_unit("2023-01-31T15:30:00Z", "ms"), "ms", CalendarInterval(0, 1, 0), False)
+    nox.test.assert_eq_str("2023-02-28T15:30:00Z", format_iso_datetime_utc(nonleap_1m, "ms"), "2023-01-31 + 1m -> Feb 28")
+    feb29_1y: int = add_calendar_interval_utc(leap_1m, "ms", CalendarInterval(1, 0, 0), False)
+    nox.test.assert_eq_str("2025-02-28T15:30:00Z", format_iso_datetime_utc(feb29_1y, "ms"), "2024-02-29 + 1y -> 2025-02-28")
+
+    # Fixed 30-day duration from 2024-01-31 reaches 2024-03-01 (proves fixed duration != calendar month)
+    s_jan: Series = series_parse_datetime(series_strs("ts", ["2024-01-31T15:30:00Z"]), "ms")
+    s_30d: Series = series_add_duration(s_jan, FixedDuration(30 * 86400 * 1000, "ms"))
+    nox.test.assert_eq_str("2024-03-01T15:30:00Z", format_iso_datetime_utc(s_30d.get_int(0), "ms"), "Fixed 30d != 1 calendar month")
+
+    # Duration difference & floor/ceil truncation on negative ms
+    s_neg: Series = series_datetimes("t", [-1, 3600001], "ms", "UTC")
+    s_flr: Series = series_dt_truncate(s_neg, FixedDuration(3600000, "ms"), "floor")
+    s_cil: Series = series_dt_truncate(s_neg, FixedDuration(3600000, "ms"), "ceil")
+    nox.test.assert_eq_int(-3600000, s_flr.get_int(0), "floor(-1ms, 1h) == -3600000")
+    nox.test.assert_eq_int(0, s_cil.get_int(0), "ceil(-1ms, 1h) == 0")
+    nox.test.assert_eq_int(3600000, s_flr.get_int(1), "floor(3600001, 1h)")
+    nox.test.assert_eq_int(7200000, s_cil.get_int(1), "ceil(3600001, 1h)")
+
+    s_dur: Series = series_diff_datetime(s_30d, s_jan, "elapsed")
+    nox.test.assert_eq_int(18, s_dur.dtype().id_code(), "Duration id_code == 18")
+    nox.test.assert_eq_int(30 * 86400 * 1000, s_dur.get_int(0), "Duration 30d ms")
+
+    # dt parts + negative floor weekday/dayofyear
+    s_dtp: Series = series_parse_date(series_strs("d", ["2024-02-29", "1970-01-01"]))
+    s_yr: Series = series_dt_part(s_dtp, "year")
+    s_wd: Series = series_dt_part(s_dtp, "weekday")
+    s_doy: Series = series_dt_part(s_dtp, "dayofyear")
+    nox.test.assert_eq_int(2024, s_yr.get_int(0), "year 2024")
+    nox.test.assert_eq_int(4, s_wd.get_int(0), "2024-02-29 is Thursday (ISO 4)")
+    nox.test.assert_eq_int(4, s_wd.get_int(1), "1970-01-01 is Thursday (ISO 4)")
+    nox.test.assert_eq_int(60, s_doy.get_int(0), "2024-02-29 dayofyear == 60")
+
+    # Offset != Zone ID guard
+    fo: FixedOffset = FixedOffset(10800)
+    nox.test.assert_eq_str("+03:00", fo.label(), "FixedOffset +03:00")
+    got_off_err: bool = False
+    try:
+        _r: int | None = tz_resolve_local_ms("+03:00", 0, "raise", "raise")
+    except TypeConversionError:
+        got_off_err = True
+    nox.test.assert_true(got_off_err, "raw '+03:00' rejected where IANA zone ID required")
+
+def test_dst_transitions_and_iana_roundtrip() -> None:
+    if not tz_is_supported():
+        return
+    # 1. Nonexistent spring-forward time: America/New_York 2024-03-10 02:30:00
+    wall_gap: int = parse_iso_datetime_unit("2024-03-10T02:30:00Z", "ms")
+    got_gap_err: bool = False
+    try:
+        _x: int | None = tz_resolve_local_ms("America/New_York", wall_gap, "raise", "raise")
+    except TypeConversionError:
+        got_gap_err = True
+    nox.test.assert_true(got_gap_err, "DST spring-forward raises by default")
+
+    fwd_opt: int | None = tz_resolve_local_ms("America/New_York", wall_gap, "shift_forward", "raise")
+    bwd_opt: int | None = tz_resolve_local_ms("America/New_York", wall_gap, "shift_backward", "raise")
+    nul_opt: int | None = tz_resolve_local_ms("America/New_York", wall_gap, "null", "raise")
+    nox.test.assert_true(fwd_opt != None and bwd_opt != None and nul_opt == None, "gap policies non-null/null")
+    if fwd_opt != None and bwd_opt != None:
+        fwd_ms: int = fwd_opt
+        bwd_ms: int = bwd_opt
+        # 2024-03-10 03:00 EDT == 07:00 UTC
+        nox.test.assert_eq_int(parse_iso_datetime_unit("2024-03-10T07:00:00Z", "ms"), fwd_ms, "shift_forward -> 07:00 UTC")
+        nox.test.assert_eq_int(parse_iso_datetime_unit("2024-03-10T06:59:59.999Z", "ms"), bwd_ms, "shift_backward -> 06:59:59.999 UTC")
+
+    # 2. Ambiguous fall-back time: America/New_York 2024-11-03 01:30:00
+    wall_fold: int = parse_iso_datetime_unit("2024-11-03T01:30:00Z", "ms")
+    got_amb_err: bool = False
+    try:
+        _y: int | None = tz_resolve_local_ms("America/New_York", wall_fold, "raise", "raise")
+    except TypeConversionError:
+        got_amb_err = True
+    nox.test.assert_true(got_amb_err, "DST fall-back raises by default")
+
+    ear_opt: int | None = tz_resolve_local_ms("America/New_York", wall_fold, "raise", "earliest")
+    lat_opt: int | None = tz_resolve_local_ms("America/New_York", wall_fold, "raise", "latest")
+    amb_null: int | None = tz_resolve_local_ms("America/New_York", wall_fold, "raise", "null")
+    nox.test.assert_true(ear_opt != None and lat_opt != None and amb_null == None, "fold policies resolved")
+    if ear_opt != None and lat_opt != None:
+        ear_ms: int = ear_opt
+        lat_ms: int = lat_opt
+        nox.test.assert_eq_int(parse_iso_datetime_unit("2024-11-03T05:30:00Z", "ms"), ear_ms, "earliest -> EDT 05:30 UTC")
+        nox.test.assert_eq_int(parse_iso_datetime_unit("2024-11-03T06:30:00Z", "ms"), lat_ms, "latest -> EST 06:30 UTC")
+
+    # 3. Europe/Istanbul roundtrip localization & format_iso
+    s_wall: Series = series_parse_datetime(series_strs("ts", ["2024-07-15T21:00:00Z", "2024-01-15T00:00:00Z"]), "ms")
+    s_ist: Series = series_tz_localize(s_wall, "Europe/Istanbul", "raise", "raise")
+    s_fmt: Series = series_tz_format_iso(s_ist)
+    nox.test.assert_eq_str("2024-07-15T21:00:00+03:00", s_fmt.get_str(0), "Istanbul summer ISO")
+    nox.test.assert_eq_str("2024-01-15T00:00:00+03:00", s_fmt.get_str(1), "Istanbul permanent +03:00 winter")
+    s_utc_conv: Series = series_tz_convert(s_ist, "UTC")
+    nox.test.assert_eq_str("2024-07-15T18:00:00Z", series_tz_format_iso(s_utc_conv).get_str(0), "Istanbul -> UTC exact instant")
+
+def _brute_force_roll(vals: list[float], valids: list[bool], i: int, win: int, op: str, min_p: int, center: bool) -> float | None:
+    n: int = len(vals)
+    lp: int = (win - 1) if not center else ((win - 1) // 2)
+    rp: int = 0 if not center else (win // 2)
+    lo: int = i - lp
+    if lo < 0:
+        lo = 0
+    hi: int = i + rp
+    if hi >= n:
+        hi = n - 1
+    obs: list[float] = []
+    k: int = lo
+    while k <= hi:
+        if valids[k]:
+            obs.append(vals[k])
+        k = k + 1
+    m: int = len(obs)
+    if m < min_p or m == 0:
+        if op == "count" and m >= min_p:
+            return float(m)
+        return None
+    if op == "count":
+        return float(m)
+    s: float = 0.0
+    mn: float = obs[0]
+    mx: float = obs[0]
+    j: int = 0
+    while j < m:
+        s = s + obs[j]
+        if obs[j] < mn:
+            mn = obs[j]
+        if obs[j] > mx:
+            mx = obs[j]
+        j = j + 1
+    if op == "sum":
+        return s
+    if op == "mean":
+        return s / float(m)
+    if op == "min":
+        return mn
+    if op == "max":
+        return mx
+    mu: float = s / float(m)
+    ss: float = 0.0
+    j2: int = 0
+    while j2 < m:
+        d: float = obs[j2] - mu
+        ss = ss + d * d
+        j2 = j2 + 1
+    if m <= 1:
+        return None
+    vr: float = ss / float(m - 1)
+    if op == "variance":
+        return vr
+    return nox.mathx.sqrt(vr)
+
+def test_rolling_windows_oracle_ewm_fill_and_bounds() -> None:
+    # Seeded random array with nulls compared against brute-force oracle
+    n: int = 80
+    vals: list[float] = [0.0] * n
+    valids: list[bool] = [True] * n
+    rng: int = 1234567
+    i: int = 0
+    while i < n:
+        rng = (rng * 1103515245 + 12345) % 2147483648
+        if i % 7 == 0:
+            valids[i] = False
+        else:
+            vals[i] = float((rng % 400) - 200) * 0.25
+        i = i + 1
+    s: Series = series_opt_floats("x", vals, valids)
+
+    ops: list[str] = ["count", "sum", "mean", "min", "max", "variance", "std"]
+    wins: list[int] = [1, 4, 5]
+    wi: int = 0
+    while wi < len(wins):
+        w: int = wins[wi]
+        ci: int = 0
+        while ci < 2:
+            ctr: bool = (ci == 1)
+            mp: int = 1 if w == 1 else 2
+            oi: int = 0
+            while oi < len(ops):
+                op: str = ops[oi]
+                res: Series = series_rolling(s, w, op, mp, ctr, 1, 0.5)
+                r: int = 0
+                while r < n:
+                    exp_opt: float | None = _brute_force_roll(vals, valids, r, w, op, mp, ctr)
+                    if exp_opt == None:
+                        nox.test.assert_true(res.is_null(r), "oracle null op=" + op + " w=" + str(w) + " r=" + str(r))
+                    else:
+                        act_v: float = float(res.get_int(r)) if op == "count" else res.get_float(r)
+                        _assert_close(act_v, exp_opt, 1e-8, "oracle op=" + op + " w=" + str(w) + " ctr=" + str(ctr) + " r=" + str(r))
+                    r = r + 1
+                oi = oi + 1
+            ci = ci + 1
+        wi = wi + 1
+
+    # Quadratic resource limit check (O(n*w) guard triggers cleanly)
+    got_q_lim: bool = False
+    try:
+        _bad_r: Series = series_rolling(s, 10, "std", 1, False, 1, 0.5, 100)
+    except ResourceLimitError:
+        got_q_lim = True
+    nox.test.assert_true(got_q_lim, "max_quadratic_ops guard enforced")
+
+    # Time rolling closed modes ("both", "left", "right", "neither")
+    ts_r: Series = series_datetimes("t", [0, 100, 200, 300, 600], "ms", "UTC")
+    vs_r: Series = series_ints("v", [10, 20, 30, 40, 50])
+    rb: Series = series_rolling_time(ts_r, vs_r, 200, "sum", 1, "both")
+    rl: Series = series_rolling_time(ts_r, vs_r, 200, "sum", 1, "left")
+    rr: Series = series_rolling_time(ts_r, vs_r, 200, "sum", 1, "right")
+    rn: Series = series_rolling_time(ts_r, vs_r, 200, "sum", 1, "neither")
+    # At t=300 (idx 3), window [100, 300]: both=20+30+40=90, left=20+30=50, right=30+40=70, neither=30
+    nox.test.assert_eq_int(90, rb.get_int(3), "rolling_time closed=both")
+    nox.test.assert_eq_int(50, rl.get_int(3), "rolling_time closed=left")
+    nox.test.assert_eq_int(70, rr.get_int(3), "rolling_time closed=right")
+    nox.test.assert_eq_int(30, rn.get_int(3), "rolling_time closed=neither")
+
+    # Shift / Diff / PctChange / EWM Mean
+    s_sh: Series = series_ints("v", [10, 20, 0, 10])
+    sh1: Series = series_shift(s_sh, 1)
+    nox.test.assert_true(sh1.is_null(0) and sh1.get_int(1) == 10, "series_shift(+1)")
+    df1: Series = series_diff(s_sh, 1)
+    nox.test.assert_true(df1.is_null(0) and df1.get_int(1) == 10 and df1.get_int(2) == -20, "series_diff(1)")
+    pc1: Series = series_pct_change(s_sh, 1)
+    _assert_close(pc1.get_float(1), 1.0, 1e-12, "pct_change 10->20 == 1.0")
+    nox.test.assert_true(pc1.is_null(3), "pct_change from 0 -> null")
+
+    ew_s: Series = series_opt_floats("e", [1.0, 0.0, 3.0], [True, False, True])
+    ew_ign: Series = series_ewm_mean(ew_s, 0.5, False, True, 1)
+    ew_dec: Series = series_ewm_mean(ew_s, 0.5, False, False, 1)
+    # Row 2: with ignore_nulls=True, alpha=0.5 -> 0.5*3 + 0.5*1 = 2.0; with ignore_nulls=False (1 gap step -> eff_decay=0.25) -> 0.75*3 + 0.25*1 = 2.5
+    _assert_close(ew_ign.get_float(2), 2.0, 1e-9, "ewm adjust=False ignore_nulls=True")
+    _assert_close(ew_dec.get_float(2), 2.5, 1e-9, "ewm adjust=False ignore_nulls=False")
+
+    # Partition FFill/BFill with limit (must never cross partition!)
+    rt_p: RelTable = RelTable(
+        FrameSchema([FrameField("g", dtype_utf8(), False), FrameField("v", dtype_int64(), True)]),
+        [series_strs("g", ["A", "A", "A", "B", "B"]), series_opt_ints("v", [10, 0, 0, 0, 99], [True, False, False, False, True])],
+        5
+    )
+    ff_lim1: RelTable = rel_partition_fill(rt_p, "v", ["g"], "forward", 1)
+    nox.test.assert_eq_int(10, ff_lim1.cols[1].get_int(1), "partition ffill limit=1 row 1")
+    nox.test.assert_true(ff_lim1.cols[1].is_null(2), "partition ffill limit=1 stops at row 2")
+    nox.test.assert_true(ff_lim1.cols[1].is_null(3), "partition B start stays null (no A->B bleed)")
+
+    # Partition rolling preserves row order
+    rt_pr: RelTable = RelTable(
+        FrameSchema([FrameField("g", dtype_utf8(), False), FrameField("ord", dtype_int64(), False), FrameField("v", dtype_int64(), False)]),
+        [series_strs("g", ["B", "A", "B", "A"]), series_ints("ord", [2, 2, 1, 1]), series_ints("v", [20, 4, 10, 2])],
+        4
+    )
+    rolled_p: RelTable = rel_partition_rolling(rt_pr, "v", ["g"], ["ord"], 2, "sum", 1, False, "v_roll")
+    nox.test.assert_eq_int(30, rolled_p.cols[3].get_int(0), "row 0 (B, ord=2) sums 10+20=30")
+    nox.test.assert_eq_int(6, rolled_p.cols[3].get_int(1), "row 1 (A, ord=2) sums 2+4=6")
+    nox.test.assert_eq_int(10, rolled_p.cols[3].get_int(2), "row 2 (B, ord=1) == 10")
+
+    # Verify legacy WindowContext untouched
+    lt: Table = create_table(schema_from_names_and_types(["g", "v"], [TYPE_STR, TYPE_INT]), [
+        [cell_str("a"), cell_int(1)],
+        [cell_str("a"), cell_int(2)]
+    ])
+    wc: WindowContext = WindowContext(lt, ["g"], ["v"], True)
+    nox.test.assert_eq_int(2, wc.with_row_number().to_table().row_count(), "legacy WindowContext intact")
+
+def test_dynamic_groupby_resample_interpolate_and_asof_ex() -> None:
+    ts_m: Series = series_datetimes("ts", [0, 30000, 120000], "ms", "UTC")
+    vs_m: Series = series_floats("val", [10.0, 20.0, 70.0])
+    rt: RelTable = RelTable(FrameSchema([FrameField("ts", dtype_datetime("ms", "UTC"), False), FrameField("val", dtype_float64(), False)]), [ts_m, vs_m], 3)
+
+    specs: list[GroupAggSpec] = [GroupAggSpec("sum", "val", "val_sum")]
+    dyn: RelTable = rel_group_by_dynamic(rt, "ts", FixedDuration(60000, "ms"), specs, None, "floor", False)
+    nox.test.assert_eq_int(2, dyn.row_count, "dynamic buckets == 2")
+    _assert_close(dyn.cols[1].get_float(0), 30.0, 1e-9, "bucket 0 sum == 30")
+
+    res_z: RelTable = rel_resample(rt, "ts", FixedDuration(60000, "ms"), specs, "floor", "zero")
+    nox.test.assert_eq_int(3, res_z.row_count, "dense resample fills missing 60s bucket (0, 60s, 120s)")
+    _assert_close(res_z.cols[1].get_float(1), 0.0, 1e-9, "missing bucket filled zero")
+    _assert_close(res_z.cols[1].get_float(2), 70.0, 1e-9, "bucket 120s == 70")
+
+    # Interpolate: time-proportional weighting at uneven time points t=[0, 10, 100] with val=[0.0, null, 100.0] -> 10.0!
+    t_uneven: Series = series_ints("t", [0, 10, 100])
+    v_gap: Series = series_opt_floats("v", [0.0, 0.0, 100.0], [True, False, True])
+    vi_time: Series = series_interpolate(v_gap, "time", t_uneven)
+    vi_lin: Series = series_interpolate(v_gap, "linear")
+    _assert_close(vi_time.get_float(1), 10.0, 1e-9, "time interpolation uses timestamp distance")
+    _assert_close(vi_lin.get_float(1), 50.0, 1e-9, "linear interpolation uses index distance")
+
+    # rel_join_asof_ex: allow_exact_matches=False + nearest tie + unsorted rejection
+    l_t: RelTable = RelTable(
+        FrameSchema([FrameField("t", dtype_datetime("ms", "UTC"), False), FrameField("id", dtype_int64(), False)]),
+        [series_datetimes("t", [100, 150, 200], "ms", "UTC"), series_ints("id", [1, 2, 3])],
+        3
+    )
+    r_t: RelTable = RelTable(
+        FrameSchema([FrameField("t", dtype_datetime("ms", "UTC"), False), FrameField("px", dtype_float64(), False)]),
+        [series_datetimes("t", [100, 200], "ms", "UTC"), series_floats("px", [50.0, 90.0])],
+        2
+    )
+    as_no_ex: RelTable = rel_join_asof_ex(l_t, r_t, "t", None, "backward", -1, False, "_r", True)
+    nox.test.assert_true(as_no_ex.cols[2].is_null(0), "allow_exact_matches=False skips t=100==100")
+    _assert_close(as_no_ex.cols[2].get_float(1), 50.0, 1e-9, "t=150 matches 100")
+    _assert_close(as_no_ex.cols[2].get_float(2), 50.0, 1e-9, "t=200 skips 200, matches 100")
+
+    as_near: RelTable = rel_join_asof_ex(l_t, r_t, "t", None, "nearest", 50, True, "_r", True)
+    # Row 1 (t=150) is equidistant from 100 and 200 -> deterministic tie breaks backward to 50.0
+    _assert_close(as_near.cols[2].get_float(1), 50.0, 1e-9, "nearest exact tie breaks backward")
+
+    # Unsorted check -> SortError
+    l_unsorted: RelTable = RelTable(
+        FrameSchema([FrameField("t", dtype_datetime("ms", "UTC"), False)]),
+        [series_datetimes("t", [200, 100], "ms", "UTC")],
+        2
+    )
+    got_sort_e: bool = False
+    try:
+        _u: RelTable = rel_join_asof_ex(l_unsorted, r_t, "t")
+    except SortError:
+        got_sort_e = True
+    nox.test.assert_true(got_sort_e, "unsorted left raises SortError")
+
+def test_adversarial_stats_corr_and_sketches() -> None:
+    # 1. Adversarial offset floats 1e12 + 1..10 (catastrophic cancellation test)
+    base: float = 1000000000000.0
+    adv: Series = series_floats("a", [
+        base + 1.0, base + 2.0, base + 3.0, base + 4.0, base + 5.0,
+        base + 6.0, base + 7.0, base + 8.0, base + 9.0, base + 10.0
+    ])
+    w_ones: Series = series_floats("w", [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    wvar: float | None = series_weighted_variance(adv, w_ones, "frequency", 1)
+    nox.test.assert_true(wvar != None, "wvar non-null")
+    if wvar != None:
+        _assert_close(wvar, 9.166666666666666, 1e-6, "adversarial 1e12 centered variance")
+
+    # Weighted mean + reliability weights
+    xv: Series = series_floats("x", [10.0, 20.0, 30.0])
+    wv: Series = series_floats("w", [1.0, 2.0, 1.0])
+    wmu_o: float | None = series_weighted_mean(xv, wv)
+    nox.test.assert_true(wmu_o != None, "wmu non-null")
+    if wmu_o != None:
+        _assert_close(wmu_o, 20.0, 1e-12, "weighted mean == 20.0")
+    wv_rel: float | None = series_weighted_variance(xv, wv, "reliability", 1)
+    # sum(w*(x-20)^2)=200; sw=4, sw2=6 => den = 4 - 6/4 = 2.5 => 200 / 2.5 = 80.0
+    nox.test.assert_true(wv_rel != None, "reliability wvar non-null")
+    if wv_rel != None:
+        _assert_close(wv_rel, 80.0, 1e-9, "reliability weighted variance == 80.0")
+
+    # 2. All 5 exact quantiles on [10.0, 20.0, 30.0, 40.0], q=0.5 (pos=1.5, lo=1->20, hi=2->30)
+    qs: Series = series_floats("q", [40.0, 10.0, 30.0, 20.0])
+    ql: float | None = series_quantile_exact(qs, 0.5, "linear")
+    qlo: float | None = series_quantile_exact(qs, 0.5, "lower")
+    qhi: float | None = series_quantile_exact(qs, 0.5, "higher")
+    qmd: float | None = series_quantile_exact(qs, 0.5, "midpoint")
+    qnr: float | None = series_quantile_exact(qs, 0.5, "nearest")
+    if ql != None and qlo != None and qhi != None and qmd != None and qnr != None:
+        _assert_close(ql, 25.0, 1e-12, "q linear")
+        _assert_close(qlo, 20.0, 1e-12, "q lower")
+        _assert_close(qhi, 30.0, 1e-12, "q higher")
+        _assert_close(qmd, 25.0, 1e-12, "q midpoint")
+        _assert_close(qnr, 30.0, 1e-12, "q nearest half-even idx 1 -> 2")
+
+    # Skewness & Kurtosis (symmetric -> skew == 0.0; sample excess kurtosis of [1,2,3,4,5] == -1.2)
+    sym: Series = series_ints("s", [1, 2, 3, 4, 5])
+    sk_o: float | None = series_skewness(sym, False)
+    kt_o: float | None = series_kurtosis(sym, True, False)
+    if sk_o != None and kt_o != None:
+        _assert_close(sk_o, 0.0, 1e-12, "symmetric skew == 0")
+        _assert_close(kt_o, -1.2, 1e-9, "sample excess kurtosis [1..5] == -1.2")
+
+    # Mode (ties preserved deterministically), Percentile Rank, Histogram, Describe
+    ms: Series = series_strs("m", ["b", "a", "b", "c", "a"])
+    md_s: Series = series_mode(ms)
+    nox.test.assert_eq_int(2, md_s.len(), "bimodal count == 2")
+    nox.test.assert_eq_str("b", md_s.get_str(0), "mode 0 first seen")
+    nox.test.assert_eq_str("a", md_s.get_str(1), "mode 1 second seen")
+
+    rk_s: Series = series_percentile_rank(series_ints("r", [10, 20, 20, 30]), "average", True)
+    _assert_close(rk_s.get_float(0), 0.25, 1e-12, "rank 10 == 0.25")
+    _assert_close(rk_s.get_float(1), 0.625, 1e-12, "tied 20 average rank == 2.5/4 = 0.625")
+
+    hr: HistogramResult = series_histogram(series_ints("h", [0, 1, 5, 9, 10]), 2, 0.0, 10.0)
+    nox.test.assert_eq_int(2, hr.counts[0], "hist bin 0 [0,5) has {0,1}")
+    nox.test.assert_eq_int(3, hr.counts[1], "hist bin 1 [5,10] has {5,9,10}")
+
+    # 3. Pairwise Correlation (Pearson / Spearman / Kendall tau-b with ties & pairwise nulls) & Resource Caps
+    cx: Series = series_opt_floats("x", [1.0, 2.0, 2.0, 4.0, 999.0], [True, True, True, True, False])
+    cy: Series = series_opt_floats("y", [10.0, 20.0, 30.0, 40.0, 1.0], [True, True, True, True, True])
+    cp: float | None = series_corr(cx, cy, "pearson")
+    cs: float | None = series_corr(cx, cy, "spearman")
+    ck: float | None = series_corr(cx, cy, "kendall")
+    # Manual Kendall tau-b on [(1,10), (2,20), (2,30), (4,40)]:
+    # Pairs: (1,2)C, (1,2)C, (1,4)C, (2,2)tx=1, (2,4)C, (2,4)C => C=5, D=0, tx=1, ty=0, n0=6 => 5 / sqrt(5 * 6) = 5 / sqrt(30)
+    if cp != None and cs != None and ck != None:
+        _assert_close(cp, 45.0 / nox.mathx.sqrt(2375.0), 1e-9, "pearson pairwise")
+        _assert_close(cs, 0.9486832980505138, 1e-9, "spearman pairwise with ties")
+        _assert_close(ck, 5.0 / nox.mathx.sqrt(30.0), 1e-9, "kendall tau-b exact tie formula")
+
+    rt_c: RelTable = RelTable(FrameSchema([FrameField("x", dtype_float64(), True), FrameField("y", dtype_float64(), True)]), [cx, cy], 5)
+    cm: RelTable = rel_corr_matrix(rt_c, None, "pearson", 64, 1000)
+    nox.test.assert_eq_int(2, cm.row_count, "corr_matrix 2x2")
+    _assert_close(cm.cols[1].get_float(0), 1.0, 1e-12, "corr diag == 1.0")
+    _assert_close(cm.cols[2].get_float(0), cm.cols[1].get_float(1), 1e-12, "corr matrix symmetric")
+
+    desc: RelTable = rel_describe_stats(rt_c)
+    nox.test.assert_eq_int(12, desc.row_count, "describe 12 stats")
+
+    got_mc: bool = False
+    try:
+        _cm_bad: RelTable = rel_corr_matrix(rt_c, None, "pearson", 1, 1000)
+    except ResourceLimitError:
+        got_mc = True
+    nox.test.assert_true(got_mc, "rel_corr_matrix max_cols enforced")
+
+    # 4. HLL & KLL Sketches: Seed Determinism, Associative Merge & Error Bounds
+    u_a: list[str] = [""] * 1000
+    u_b: list[str] = [""] * 1000
+    k_vals_a: list[int] = [0] * 1000
+    k_vals_b: list[int] = [0] * 1000
+    ui: int = 0
+    while ui < 1000:
+        u_a[ui] = "user_" + str(ui)
+        u_b[ui] = "user_" + str(500 + ui)   # 500 overlap -> exact union = 1500
+        k_vals_a[ui] = ui + 1
+        k_vals_b[ui] = 1001 + ui            # [1..2000], median ~ 1000.5
+        ui = ui + 1
+
+    h1: HllSketch = HllSketch(10, 7)
+    h2: HllSketch = HllSketch(10, 7)
+    h1.add_series(series_strs("u", u_a))
+    h2.add_series(series_strs("u", u_b))
+    hm: HllSketch = h1.merge(h2)
+    est_u: int = hm.estimate()
+    nox.test.assert_true(est_u >= 1200 and est_u <= 1800, "HLL merge estimate within error bound (~1500): " + str(est_u))
+    nox.test.assert_eq_int(approx_n_unique_hll(series_strs("u", u_a), 10, 7), h1.estimate(), "HLL seed deterministic")
+
+    kl1: KllQuantileSketch = KllQuantileSketch(128, 99)
+    kl2: KllQuantileSketch = KllQuantileSketch(128, 99)
+    kl1.add_series(series_ints("v", k_vals_a))
+    kl2.add_series(series_ints("v", k_vals_b))
+    klm: KllQuantileSketch = kl1.merge(kl2)
+    med_kll: float | None = klm.quantile(0.5)
+    nox.test.assert_true(med_kll != None, "KLL merge median non-null")
+    if med_kll != None:
+        _assert_close(med_kll, 1000.5, 60.0, "KLL merge median ~1000.5 within bounded error")
+
+def test_finance_decimal_and_sensor_datasets() -> None:
+    # 1. Finance Decimal(18, 4) exact ledger resample + rolling sum (no float drift: 0.10 + 0.20 == 0.3000)
+    t_fin: Series = series_datetimes("ts", [0, 60000, 120000, 180000], "ms", "UTC")
+    amt_fin: Series = series_decimals("amt", [dec_parse("10.1000"), dec_parse("20.2000"), dec_parse("-5.3000"), dec_parse("0.5000")], 18, 4)
+    rt_fin: RelTable = RelTable(
+        FrameSchema([FrameField("ts", dtype_datetime("ms", "UTC"), False), FrameField("amt", dtype_decimal(18, 4), False)]),
+        [t_fin, amt_fin],
+        4
+    )
+    res_fin: RelTable = rel_resample(rt_fin, "ts", FixedDuration(120000, "ms"), [GroupAggSpec("sum", "amt", "net_amt")], "floor", "zero")
+    nox.test.assert_eq_int(2, res_fin.row_count, "finance 2m resample == 2 buckets")
+    nox.test.assert_true(res_fin.cols[1].get_decimal(0) == dec_parse("30.3000"), "Decimal exact resample bucket 0")
+    roll_fin: Series = series_rolling(amt_fin, 2, "sum", 1)
+    nox.test.assert_true(roll_fin.get_decimal(1) == dec_parse("30.3000"), "Decimal exact rolling sum")
+
+    # 2. Sensor irregular time series -> resample -> time interpolate -> time rolling -> calibration asof join
+    t_sen: Series = series_datetimes("ts", [0, 1000, 4000], "ms", "UTC")
+    v_sen: Series = series_floats("temp", [20.0, 22.0, 28.0])
+    rt_sen: RelTable = RelTable(
+        FrameSchema([FrameField("ts", dtype_datetime("ms", "UTC"), False), FrameField("temp", dtype_float64(), False)]),
+        [t_sen, v_sen],
+        3
+    )
+    grid_sen: RelTable = rel_resample(rt_sen, "ts", FixedDuration(1000, "ms"), [GroupAggSpec("mean", "temp", "temp")], "floor", "null")
+    nox.test.assert_eq_int(5, grid_sen.row_count, "sensor 1s grid 0..4s == 5 rows")
+    temp_interp: Series = series_interpolate(grid_sen.cols[1], "time", grid_sen.cols[0])
+    _assert_close(temp_interp.get_float(2), 24.0, 1e-9, "sensor t=2s interpolated temp == 24.0")
+    _assert_close(temp_interp.get_float(3), 26.0, 1e-9, "sensor t=3s interpolated temp == 26.0")
+
+test_calendar_leap_negative_epochs_and_duration()
+test_dst_transitions_and_iana_roundtrip()
+test_rolling_windows_oracle_ewm_fill_and_bounds()
+test_dynamic_groupby_resample_interpolate_and_asof_ex()
+test_adversarial_stats_corr_and_sketches()
+test_finance_decimal_and_sensor_datasets()
+print("temporal_window_stats_test passed")

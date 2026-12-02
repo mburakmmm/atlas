@@ -1,0 +1,349 @@
+# tests/columnar_storage_test.nox — Expansion II E2.1 comprehensive unit, negative & property test suite.
+# Tests pure portable atlas_core (DType, NullBitmap, ColChunk, ChunkedArray, Series, FrameSchema, DataFrame, Table<->DataFrame).
+
+import nox.test
+import nox.decimal
+from nox.decimal import Decimal
+import nox.property
+from nox.property import Rng
+import atlas_core
+from atlas_core import (
+    DTypeId, DType, FrameField, FrameSchema, NullBitmap, NullBitmapBuilder,
+    MemoryTracker, checked_mul_nonneg, checked_add_nonneg,
+    validate_utf8_bytes, dtype_id_int,
+    dtype_null, dtype_bool, dtype_int8, dtype_int16, dtype_int32, dtype_int64,
+    dtype_uint8, dtype_uint16, dtype_uint32, dtype_uint64,
+    dtype_float32, dtype_float64, dtype_utf8, dtype_binary,
+    dtype_date, dtype_datetime, dtype_decimal, dtype_categorical,
+    dtype_from_legacy, dtype_to_legacy, bitmap_all_valid, bitmap_from_bools,
+    Series, DataFrame, ColChunk, ChunkedArray,
+    IntColumnBuilder, FloatColumnBuilder, BoolColumnBuilder, Utf8ColumnBuilder,
+    BinaryColumnBuilder, DecimalColumnBuilder, CategoricalColumnBuilder,
+    series_ints, series_int_width, series_u64s, series_floats, series_bools,
+    series_strs, series_bytes, series_decimals, series_dates, series_datetimes,
+    series_categorical, series_opt_ints, series_opt_strs, series_all_null,
+    series_from_chunked, frame_schema_from_legacy,
+    dataframe_from_series, dataframe_empty, dataframe_zero_col,
+    dataframe_from_table, Table, Schema, ColumnDef, Cell,
+    cell_null, cell_int, cell_float, cell_str, cell_bool, cell_decimal_str, cell_datetime_ms,
+    TYPE_INT, TYPE_FLOAT, TYPE_STR, TYPE_BOOL, TYPE_DECIMAL, TYPE_DATETIME,
+    INT64_MAX, INT64_MIN,
+    AtlasError, DTypeError, SchemaError, ColumnNotFoundError, ShapeError,
+    TypeConversionError, MissingValueError, ResourceLimitError, UnsupportedFeatureError
+)
+
+def test_dtype_and_schema_contracts() -> None:
+    d_i64: DType = dtype_int64()
+    d_f64: DType = dtype_float64()
+    d_f32: DType = dtype_float32()
+    assert d_i64.equals(dtype_int64()), "dtype equals failed"
+    assert not d_i64.equals(d_f64), "dtype inequality failed"
+    assert d_i64.is_numeric() and d_i64.is_integer() and d_i64.is_signed_int(), "i64 flags failed"
+    assert dtype_uint64().is_unsigned_int(), "u64 flag failed"
+    assert d_f64.is_float() and d_f64.is_supported_storage(), "f64 flag failed"
+    assert not d_f32.is_supported_storage(), "Float32 must be unsupported (no silent widen)"
+
+    # Unsupported Float32 storage creation must throw UnsupportedFeatureError
+    threw_f32: bool = False
+    try:
+        _bad_f: FrameField = FrameField("x", dtype_float32(), True)
+    except UnsupportedFeatureError:
+        threw_f32 = True
+    assert threw_f32, "Float32 FrameField should throw UnsupportedFeatureError"
+
+    # Legacy Schema <-> FrameSchema mapping
+    leg_s: Schema = Schema([
+        ColumnDef("id", TYPE_INT, False),
+        ColumnDef("amt", TYPE_DECIMAL, True),
+        ColumnDef("ts", TYPE_DATETIME, True),
+        ColumnDef("name", TYPE_STR, True)
+    ])
+    fs: FrameSchema = frame_schema_from_legacy(leg_s)
+    assert fs.width() == 4, "frame_schema_from_legacy width"
+    assert fs.field("amt").dtype().id_code() == dtype_id_int(DTypeId.Decimal), "Decimal map failed"
+    assert fs.field("ts").dtype().id_code() == dtype_id_int(DTypeId.DateTime), "DateTime map failed"
+    round_leg: Schema = fs.to_legacy_schema()
+    assert round_leg.column_names() == leg_s.column_names(), "Schema roundtrip names mismatch"
+
+    # Duplicate schema rejection
+    dup_err: bool = False
+    try:
+        _dup: FrameSchema = FrameSchema([FrameField("a", d_i64), FrameField("a", d_f64)])
+    except SchemaError:
+        dup_err = True
+    assert dup_err, "duplicate column must raise SchemaError"
+
+def test_null_bitmap_tail_normalization_and_slicing() -> None:
+    # 65 bits: 2 words, second word only bit 0 is valid! Tail bits 1..63 MUST normalize to 0.
+    bm: NullBitmap = bitmap_all_valid(65)
+    assert bm.len() == 65, "bitmap len"
+    assert bm.null_count() == 0, "bitmap all_valid null_count"
+    w1: int = bm.word_at(1)
+    assert w1 == 1, "tail-bit normalization failed on word 1: " + str(w1)
+
+    # Mixed nulls across word boundary [0..139]
+    flags: list[bool] = []
+    i: int = 0
+    while i < 140:
+        flags.append((i % 5) != 0)
+        i = i + 1
+    mixed: NullBitmap = bitmap_from_bools(flags)
+    assert mixed.null_count() == 28, "140/5 == 28 nulls expected"
+    assert mixed.is_null(0) and mixed.is_valid(1) and mixed.is_null(65) and mixed.is_valid(66), "mixed validity check"
+
+    # Slice across word boundary
+    sl: NullBitmap = mixed.slice(62, 10)
+    assert sl.len() == 10, "sliced len"
+    assert sl.is_valid(0) and sl.is_null(3) and sl.is_valid(4), "sliced cross-word validity"
+
+    # Concat bitmaps
+    cat: NullBitmap = bm.concat(sl)
+    assert cat.len() == 75 and cat.null_count() == sl.null_count(), "bitmap concat mismatch"
+
+def test_checked_math_and_memory_tracker() -> None:
+    ov: bool = False
+    try:
+        _big: int = checked_mul_nonneg(INT64_MAX, 2, "test")
+    except ResourceLimitError:
+        ov = True
+    assert ov, "checked_mul_nonneg must detect i64 overflow"
+
+    mt: MemoryTracker = MemoryTracker(1000, False)
+    mt.reserve(400)
+    mt.allocate(600)
+    assert mt.live_bytes() == 600 and mt.reserved_bytes() == 400 and mt.peak_bytes() == 1000, "exact budget failed"
+    over_budget: bool = False
+    try:
+        mt.allocate(1)
+    except ResourceLimitError:
+        over_budget = True
+    assert over_budget, "budget + 1 must fail"
+    mt.release_bytes(200)
+    mt.unreserve(400)
+    assert mt.live_bytes() == 400 and mt.peak_bytes() == 1000, "release/unreserve tracking failed"
+
+def test_builders_sealing_and_subwidths() -> None:
+    ib: IntColumnBuilder = IntColumnBuilder(dtype_int8(), 4)
+    ib.append_int(-128)
+    ib.append_null()
+    ib.append_int(127)
+    ck: ColChunk = ib.finish()
+    assert ck.len() == 3 and ck.null_count() == 1, "i8 chunk len/null mismatch"
+    assert ck.get_int(0) == -128 and ck.get_int(2) == 127, "i8 extrema failed"
+
+    # Sealed builder must reject post-finish mutation
+    sealed_err: bool = False
+    try:
+        ib.append_int(1)
+    except DTypeError:
+        sealed_err = True
+    assert sealed_err, "finished builder must reject append"
+
+    # Int8 out-of-range trap
+    oob_i8: bool = False
+    try:
+        _bad_s: Series = series_int_width("x", dtype_int8(), [128])
+    except TypeConversionError:
+        oob_i8 = True
+    assert oob_i8, "Int8 128 must raise TypeConversionError"
+
+    # UInt64 > INT64_MAX lossless storage + safe checked cast to Int64 rejection
+    u64_big: u64 = (u64(1) << 63) + u64(55)
+    su: Series = series_u64s("bigu", [u64(42), u64_big])
+    assert su.get_u64(1) == u64_big, "UInt64 high value lost"
+    cast_ov: bool = False
+    try:
+        _ci: Series = su.cast(dtype_int64())
+    except TypeConversionError:
+        cast_ov = True
+    assert cast_ov, "UInt64 > INT64_MAX cast to Int64 must raise TypeConversionError"
+
+    # Bool bitpack test (>64 bools)
+    bools: list[bool] = []
+    i: int = 0
+    while i < 130:
+        bools.append((i % 3) == 0)
+        i = i + 1
+    sb: Series = series_bools("flags", bools)
+    assert sb.len() == 130 and sb.get_bool(0) and not sb.get_bool(1) and sb.get_bool(129), "Bool bitpack mismatch"
+
+    # Null missing read must throw MissingValueError
+    miss_err: bool = False
+    try:
+        _v: int = ck.get_int(1)
+    except MissingValueError:
+        miss_err = True
+    assert miss_err, "reading null cell must raise MissingValueError"
+
+def test_utf8_binary_decimal_temporal_categorical() -> None:
+    # 1. Utf8 Turkish + Emoji + byte vs codepoint distinction
+    s_utf: Series = series_strs("txt", ["Ağı", "🚀", "", "İstanbul"])
+    assert s_utf.get_str(0) == "Ağı" and s_utf.get_str(1) == "🚀" and s_utf.get_str(3) == "İstanbul", "UTF-8 roundtrip failed"
+
+    # Strict UTF-8 rejects malformed byte sequence 0xFF
+    bad_bytes: list[u8] = [u8(65), u8(0xFF), u8(66)]
+    utf_err: bool = False
+    try:
+        _u: list[u8] = validate_utf8_bytes(bad_bytes, 0, 3, False)
+    except DTypeError:
+        utf_err = True
+    assert utf_err, "strict UTF-8 must reject 0xFF"
+
+    # Explicit replacement replaces invalid byte with U+FFFD (EF BF BD)
+    rep: list[u8] = validate_utf8_bytes(bad_bytes, 0, 3, True)
+    assert len(rep) == 5 and rep[1] == u8(0xEF) and rep[2] == u8(0xBF) and rep[3] == u8(0xBD), "UTF-8 U+FFFD replacement failed"
+
+    # 2. Binary embedded NUL valid
+    b_raw: list[u8] = [u8(0), u8(1), u8(0), u8(255)]
+    sbin: Series = series_bytes("bin", [b_raw, []])
+    assert len(sbin.get_bytes(0)) == 4 and sbin.get_bytes(0)[0] == u8(0) and sbin.get_bytes(0)[3] == u8(255), "Binary embedded NUL failed"
+
+    # 3. Decimal lossless precision
+    sd: Series = series_decimals("dec", [nox.decimal.parse("0.10"), nox.decimal.parse("0.20")], 38, 10)
+    dsum: Decimal = sd.get_decimal(0) + sd.get_decimal(1)
+    assert str(dsum) == "0.30", "Decimal precision lost"
+
+    # 4. Categorical: unused dict entry != null + concat dictionary remap
+    cb1: CategoricalColumnBuilder = CategoricalColumnBuilder(["unused_cat", "A", "B"])
+    cb1.append_str("A")
+    cb1.append_null()
+    cb1.append_str("B")
+    c1: ColChunk = cb1.finish()
+    assert c1.null_count() == 1 and len(c1.categorical_dict()) == 3, "unused categorical entry should stay in dict without turning null"
+
+    cb2: CategoricalColumnBuilder = CategoricalColumnBuilder(["B", "C"])
+    cb2.append_str("C")
+    cb2.append_str("B")
+    s_cat1: Series = series_from_chunked("cat", ChunkedArray(dtype_categorical(), [c1]))
+    s_cat2: Series = series_from_chunked("cat", ChunkedArray(dtype_categorical(), [cb2.finish()]))
+    s_cat_merged: Series = s_cat1.concat(s_cat2)
+    assert s_cat_merged.len() == 5 and s_cat_merged.is_null(1) and s_cat_merged.get_str(3) == "C" and s_cat_merged.get_str(4) == "B", "Categorical concat remap failed"
+
+def test_chunked_dataframe_and_edge_cases() -> None:
+    # Multi-chunk slice/rechunk/take
+    s1: Series = series_ints("x", [10, 20, 30])
+    s2: Series = series_ints("x", [40, 50, 60, 70])
+    sc: Series = s1.concat(s2)
+    assert sc.num_chunks() == 2 and sc.len() == 7, "chunk concat mismatch"
+    sl: Series = sc.slice(2, 4)
+    assert sl.len() == 4 and sl.get_int(0) == 30 and sl.get_int(3) == 60, "cross-chunk slice mismatch"
+    rech: Series = sc.rechunk(2)
+    assert rech.num_chunks() == 4 and rech.sum_int() == 280, "rechunk sum mismatch"
+    tk: Series = sc.take([6, 0, 3])
+    assert tk.get_int(0) == 70 and tk.get_int(1) == 10 and tk.get_int(2) == 40, "take mismatch"
+
+    # DataFrame construction, select, with_column, drop, rename, concat
+    s_name: Series = series_strs("name", ["Alice", "Bob", "Cara"])
+    s_age: Series = series_ints("age", [30, 25, 40])
+    df: DataFrame = dataframe_from_series([s_name, s_age])
+    assert df.height() == 3 and df.width() == 2, "df shape"
+    s_bonus: Series = series_floats("bonus", [1.5, 2.5, 3.5])
+    df2: DataFrame = df.with_column(s_bonus).rename("name", "user")
+    assert df2.width() == 3 and df2.column("bonus").sum_float() == 7.5, "with_column/rename failed"
+    df_sel: DataFrame = df2.select(["user", "bonus"])
+    assert df_sel.width() == 2 and df_sel.column_at(0).get_str(2) == "Cara", "select failed"
+
+    # Edge cases: empty schema df, zero-column + nonzero-row df, wide 120-col df
+    df_empty: DataFrame = dataframe_empty(df.schema())
+    assert df_empty.height() == 0 and df_empty.width() == 2, "empty df with schema"
+    df_zcol: DataFrame = dataframe_zero_col(5)
+    assert df_zcol.height() == 5 and df_zcol.width() == 0, "0-col nonzero-row df"
+    assert df_zcol.slice(1, 3).height() == 3, "0-col slice failed"
+
+    wide_cols: list[Series] = []
+    wi: int = 0
+    while wi < 120:
+        wide_cols.append(series_ints("c" + str(wi), [wi, wi + 1]))
+        wi = wi + 1
+    df_wide: DataFrame = dataframe_from_series(wide_cols)
+    assert df_wide.width() == 120 and df_wide.height() == 2, "wide df failed"
+
+    # ShapeError on unequal column lengths
+    bad_len: bool = False
+    try:
+        _bad_df: DataFrame = dataframe_from_series([series_ints("a", [1, 2]), series_ints("b", [1])])
+    except ShapeError:
+        bad_len = True
+    assert bad_len, "unequal column length must raise ShapeError"
+
+def test_table_dataframe_isolation_and_roundtrip() -> None:
+    # 1. Mutation alias isolation: caller list -> Series
+    raw_ints: list[int] = [100, 200, 300]
+    s_iso: Series = series_ints("v", raw_ints)
+    raw_ints[0] = 999999
+    raw_ints.append(400)
+    assert s_iso.len() == 3 and s_iso.get_int(0) == 100, "caller list mutation leaked into Series"
+
+    # 2. Table -> DataFrame deep snapshot & Table.rows mutation isolation
+    leg_schema: Schema = Schema([
+        ColumnDef("id", TYPE_INT, False),
+        ColumnDef("score", TYPE_FLOAT, True),
+        ColumnDef("label", TYPE_STR, True),
+        ColumnDef("ok", TYPE_BOOL, True),
+        ColumnDef("amt", TYPE_DECIMAL, True),
+        ColumnDef("ts", TYPE_DATETIME, True)
+    ])
+    rows: list[list[Cell]] = [
+        [cell_int(1), cell_float(9.5), cell_str("x"), cell_bool(True), cell_decimal_str("12.34"), cell_datetime_ms(1700000000000)],
+        [cell_int(2), cell_null(), cell_str("ğ"), cell_null(), cell_null(), cell_datetime_ms(0)]
+    ]
+    t: Table = Table(leg_schema, rows)
+    df: DataFrame = t.to_frame()
+
+    # Mutate original Table.rows directly after t.to_frame()
+    t.rows[0][0] = cell_int(-999)
+    t.rows[0][2] = cell_str("CORRUPTED")
+    assert df.column("id").get_int(0) == 1, "Table.rows int mutation leaked to DataFrame"
+    assert df.column("label").get_str(0) == "x", "Table.rows str mutation leaked to DataFrame"
+    assert df.column("score").is_null(1) and df.column("ok").is_null(1), "nulls lost in Table->DataFrame"
+    assert str(df.column("amt").get_decimal(0)) == "12.34", "Decimal lost in Table->DataFrame"
+    assert df.column("ts").get_int(0) == 1700000000000, "DateTime lost in Table->DataFrame"
+
+    # DataFrame -> Table roundtrip
+    t2: Table = df.to_table()
+    assert t2.row_count() == 2 and t2.rows[0][0].as_int() == 1 and t2.rows[1][1].is_missing(), "DataFrame->Table mismatch"
+    assert t2.rows[1][2].as_str() == "ğ" and str(t2.rows[0][4].as_decimal()) == "12.34", "DataFrame->Table value mismatch"
+
+def test_randomized_property_roundtrip() -> None:
+    rng: Rng = Rng(20261120, 180)
+    trial: int = 0
+    while trial < 15:
+        n: int = rng.int_range(0, 180)
+        vals: list[int] = []
+        flags: list[bool] = []
+        s_expected: int = 0
+        i: int = 0
+        while i < n:
+            if rng.int_range(0, 4) == 0:
+                vals.append(0)
+                flags.append(False)
+            else:
+                v: int = rng.int_range(-100000, 100000)
+                if i == 0 and n > 2:
+                    v = INT64_MIN // 2
+                vals.append(v)
+                flags.append(True)
+                s_expected = s_expected + v
+            i = i + 1
+        ser: Series = series_opt_ints("r", vals, flags, dtype_int64()).rechunk(37)
+        assert ser.len() == n and ser.sum_int() == s_expected, "property rechunk sum mismatch"
+
+        if n > 10:
+            off: int = rng.int_range(0, n // 2)
+            sl_len: int = rng.int_range(0, n - off)
+            sl: Series = ser.slice(off, sl_len)
+            sub_df: DataFrame = dataframe_from_series([sl])
+            t_rt: Table = sub_df.to_table()
+            df_rt: DataFrame = dataframe_from_table(t_rt)
+            assert df_rt.column("r").sum_int() == sl.sum_int(), "property Table<->DataFrame slice roundtrip mismatch"
+        trial = trial + 1
+
+test_dtype_and_schema_contracts()
+test_null_bitmap_tail_normalization_and_slicing()
+test_checked_math_and_memory_tracker()
+test_builders_sealing_and_subwidths()
+test_utf8_binary_decimal_temporal_categorical()
+test_chunked_dataframe_and_edge_cases()
+test_table_dataframe_isolation_and_roundtrip()
+test_randomized_property_roundtrip()
+print("columnar_storage_test passed")

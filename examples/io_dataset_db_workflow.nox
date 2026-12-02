@@ -1,0 +1,48 @@
+# examples/io_dataset_db_workflow.nox — End-to-End E2.8 Streaming CSV/NDJSON,
+# Partitioned Hive Dataset, Atomic Multi-Part Sinks & SQLite Transactional Workflow.
+
+import nox.fs
+import nox.tempfile
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8, dtype_decimal,
+    FrameField, FrameSchema, RelTable,
+    col, lit_int, expr_gt,
+    DatasetScanOptions, DatasetReadResult, read_dataset_frame_with_stats,
+    NdjsonSinkOptions, SinkReport, write_ndjson_frame,
+    DbWriteOptions, DbWriteReport, read_sqlite_query, write_sqlite_table,
+    db_param_int
+)
+
+tmp: str = nox.tempfile.mkdtemp("atlas_e28_ex_")
+try:
+    root: str = tmp + "/lake"
+    nox.fs.create_dir_all(root + "/year=2025/region=TR")
+    nox.fs.create_dir_all(root + "/year=2025/region=EU")
+    nox.fs.write_string(root + "/year=2025/region=TR/orders.csv", "id,cust,amount\n001,Ada,120.5\n002,Baris,45.0\n")
+    nox.fs.write_string(root + "/year=2025/region=EU/orders.csv", "id,cust,amount\n003,Cem,310.0\n")
+
+    ds_res: DatasetReadResult = read_dataset_frame_with_stats(
+        DatasetScanOptions(
+            root, "*.csv", "csv", True, 100, True,
+            {"year": dtype_int64()}, {"region": "TR"},
+            ["id", "cust", "amount", "year"],
+            expr_gt(col("amount"), lit_int(50))
+        )
+    )
+    print(
+        "Dataset matched=" + str(ds_res.stats.files_matched)
+        + " pruned=" + str(ds_res.stats.files_pruned)
+        + " rows=" + str(ds_res.table.row_count)
+    )
+
+    nd_rep: SinkReport = write_ndjson_frame(ds_res.table, tmp + "/filtered.ndjson", NdjsonSinkOptions("error", True, False, True, 0))
+    print("NDJSON sink rows=" + str(nd_rep.rows_written) + " files=" + str(len(nd_rep.files_written)))
+
+    db_file: str = tmp + "/ledger.sqlite"
+    wrep: DbWriteReport = write_sqlite_table(db_file, "orders", ds_res.table, DbWriteOptions("sqlite", 100, 1000, True, True))
+    qback: RelTable = read_sqlite_query(db_file, "SELECT id, cust, amount, year FROM orders WHERE year = ?", [db_param_int(2025)])
+    print("SQLite written=" + str(wrep.rows_written) + " queried=" + str(qback.row_count))
+finally:
+    if nox.fs.exists(tmp):
+        nox.fs.remove_dir_all(tmp)

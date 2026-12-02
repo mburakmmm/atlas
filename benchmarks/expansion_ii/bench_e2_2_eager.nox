@@ -1,0 +1,98 @@
+# benchmarks/expansion_ii/bench_e2_2_eager.nox
+# E2.2 Benchmark: 200,000 rows Numeric Filter + Project + Sum
+# Compares Legacy v1.2 Table (Expr + select/sum_val) vs E2.2 Vectorized DataFrame (ColExpr filter_expr + with_columns + sum).
+
+import nox.os
+import nox.time
+import atlas_core
+from atlas_core import (
+    Table, Schema, ColumnDef, Cell, cell_int, cell_float, TYPE_INT, TYPE_FLOAT,
+    DataFrame, Series, series_ints, series_floats, dataframe_from_series,
+    col, lit_int, lit_float
+)
+import expr
+from expr import col_gt_int
+
+def mk_table(n: int) -> Table:
+    s: Schema = Schema([
+        ColumnDef("id", TYPE_INT, False),
+        ColumnDef("qty", TYPE_INT, False),
+        ColumnDef("price", TYPE_FLOAT, False)
+    ])
+    rows: list[list[Cell]] = []
+    i: int = 0
+    while i < n:
+        rows.append([cell_int(i), cell_int((i * 7 + 1) % 100), cell_float(float((i * 13) % 50) + 1.5)])
+        i = i + 1
+    return Table(s, rows)
+
+def mk_df(n: int) -> DataFrame:
+    ids: list[int] = [0] * n
+    qtys: list[int] = [0] * n
+    prices: list[float] = [0.0] * n
+    i: int = 0
+    while i < n:
+        ids[i] = i
+        qtys[i] = (i * 7 + 1) % 100
+        prices[i] = float((i * 13) % 50) + 1.5
+        i = i + 1
+    return dataframe_from_series([series_ints("id", ids), series_ints("qty", qtys), series_floats("price", prices)])
+
+def run_legacy_pipeline(t: Table) -> int:
+    sub: Table = t.filter(col_gt_int("qty", 40), False).select(["id", "qty", "price"])
+    return int(sub.sum_val("qty")) + int(sub.sum_val("price")) + sub.row_count()
+
+def run_expr_pipeline(df: DataFrame) -> int:
+    res: DataFrame = (
+        df.filter_expr(col("qty").gt(lit_int(40)))
+        .with_columns([col("price").add(lit_float(1.5)).alias("price_adj")])
+        .select_exprs([col("id"), col("qty"), col("price")])
+    )
+    return res.column("qty").sum_int() + int(res.column("price").sum_float()) + res.height()
+
+def run_b() -> None:
+    argc: int = nox.os.arg_count()
+    mode: str = "check"
+    if argc >= 2:
+        mode = nox.os.arg(1)
+    n: int = 200000
+
+    if mode == "check":
+        t: Table = mk_table(2000)
+        d: DataFrame = mk_df(2000)
+        assert run_legacy_pipeline(t) == run_expr_pipeline(d), "E2.2 pipeline parity mismatch"
+        print("E2_2_CHECK_OK|" + str(run_expr_pipeline(d)))
+        return
+
+    if mode == "legacy":
+        tb: Table = mk_table(n)
+        exp: int = run_legacy_pipeline(tb)
+        w: int = 0
+        while w < 2:
+            assert run_legacy_pipeline(tb) == exp
+            w = w + 1
+        r: int = 0
+        while r < 7:
+            t0: int = nox.time.monotonic_ns()
+            chk: int = run_legacy_pipeline(tb)
+            t1: int = nox.time.monotonic_ns()
+            assert chk == exp
+            print("SAMPLE|legacy_200k|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk))
+            r = r + 1
+    elif mode == "expr":
+        df: DataFrame = mk_df(n)
+        exp2: int = run_expr_pipeline(df)
+        w2: int = 0
+        while w2 < 2:
+            assert run_expr_pipeline(df) == exp2
+            w2 = w2 + 1
+        r2: int = 0
+        while r2 < 7:
+            t0: int = nox.time.monotonic_ns()
+            chk2: int = run_expr_pipeline(df)
+            t1: int = nox.time.monotonic_ns()
+            assert chk2 == exp2
+            print("SAMPLE|expr_200k|" + str(r2) + "|" + str(t1 - t0) + "|" + str(df.logical_bytes()) + "|" + str(chk2))
+            r2 = r2 + 1
+
+run_b()

@@ -19,7 +19,7 @@ jobs:
     name: Release Gate Matrix (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
@@ -32,7 +32,7 @@ jobs:
 
       - name: Install build prerequisites (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential curl
+        run: sudo apt-get update && sudo apt-get install -y build-essential curl libsqlite3-dev
 
       - name: Install Nox (Linux / macOS)
         if: runner.os != 'Windows'
@@ -52,15 +52,14 @@ jobs:
           noxc version
           noxc sbom .
 
-      - name: Typecheck Atlas Package, Fast Adapters & Strict Concurrency Lint
+      - name: Typecheck Atlas Package, Core Freestanding, WASI & Strict Concurrency Lint
         run: |
           noxc check atlas.nox
-          noxc check --strict-spawn-shared atlas.nox
-          noxc check atlas_fast.nox
-          noxc check --strict-spawn-shared atlas_fast.nox
-          noxc check main.nox
+          noxc check --strict-spawn-shared atlas.nox atlas_core.nox atlas_fast.nox adapters/ecosystem_interop.nox main.nox
+          noxc check --profile freestanding errors.nox values.nox df_types.nox df_array.nox df_series.nox df_kernels.nox df_expr.nox df_hash.nox df_groupby.nox df_relational.nox df_plan.nox df_optimizer.nox df_exec.nox df_temporal.nox df_window_ext.nox df_stats.nox df_arrow_ipc.nox df_parquet.nox df_sql_ast.nox df_sql.nox df_index.nox df_features.nox df_analytics.nox
+          noxc check --target wasm32-wasi atlas_core.nox df_index.nox df_features.nox df_analytics.nox
 
-      - name: Run Full Test Suite (All 48 Suites)
+      - name: Run Full Test Suite (All 62 Suites)
         run: noxc test
 
       - name: Verify Cross-Backend Execution Matrix (QBE & LLVM)
@@ -78,6 +77,20 @@ jobs:
           noxc test --backend qbe tests/dataclass_interop_test.nox
           noxc test --backend qbe tests/fast_adapter_test.nox
           noxc test --backend qbe tests/nox_2_2_features_test.nox
+          noxc run --backend qbe tests/columnar_storage_test.nox
+          noxc run --backend qbe tests/kernels_expr_test.nox
+          noxc run --backend qbe tests/relational_engine_test.nox
+          noxc run --backend qbe tests/lazy_opt_test.nox
+          noxc run --backend qbe tests/exec_streaming_test.nox
+          noxc run --backend qbe tests/parallel_scheduler_test.nox
+          noxc run --backend qbe tests/out_of_core_spill_test.nox
+          noxc run --backend qbe tests/temporal_window_stats_test.nox
+          noxc run --backend qbe tests/io_dataset_db_test.nox
+          noxc run --backend qbe tests/arrow_ipc_test.nox
+          noxc run --backend qbe tests/parquet_test.nox
+          noxc run --backend qbe tests/sql_ctx_test.nox
+          noxc run --backend qbe tests/ergonomics_analytics_test.nox
+          noxc run --backend qbe tests/rc_stress_security_test.nox
 
       - name: Run Window, Parallel & JSON Performance Benchmarks
         run: |
@@ -142,6 +155,6 @@ jobs:
           name: Atlas ${{ steps.version_check.outputs.tag }}
           body_path: release_notes.md
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(steps.version_check.outputs.tag, '-') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

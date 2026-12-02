@@ -1,0 +1,27 @@
+# examples/columnar_basics.nox — E2.1 Columnar Series, FrameSchema, DataFrame, and Table conversion example.
+
+import atlas_core
+from atlas_core import (
+    DType, DataFrame, Series, FrameSchema, FrameField,
+    dtype_int64, dtype_float64, dtype_utf8,
+    series_ints, series_floats, series_opt_strs,
+    dataframe_from_series, Table
+)
+
+def demo() -> None:
+    names: Series = series_opt_strs("name", ["Alice", "Bob", "", "Diana"], [True, True, False, True])
+    scores: Series = series_ints("score", [90, 85, 70, 95])
+    weights: Series = series_floats("weight", [1.0, 1.5, 2.0, 1.25])
+
+    df: DataFrame = dataframe_from_series([names, scores, weights])
+    print("Rows=" + str(df.height()) + " Cols=" + str(df.width()) + " Nulls=" + str(df.total_null_count()))
+    print("Sum(score)=" + str(df.column("score").sum_int()))
+    print("Sum(weight)=" + str(df.column("weight").sum_float()))
+    print("LogicalBytes=" + str(df.logical_bytes()))
+
+    # Deep snapshot roundtrip to/from legacy row-oriented Table
+    tbl: Table = df.to_table()
+    df_back: DataFrame = tbl.to_frame()
+    print("RoundtripSum=" + str(df_back.column("score").sum_int()))
+
+demo()

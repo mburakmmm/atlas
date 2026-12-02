@@ -1,0 +1,92 @@
+# examples/out_of_core_spill_workflow.nox — Atlas Expansion II E2.6 Out-of-Core Spill & Execution Workflow.
+# Demonstrates bounded-RAM external sort, partitioned hash GroupBy, partitioned Join + streaming BatchSink,
+# optional xchacha20-poly1305 AEAD encrypted spill, and DatasetSnapshot provenance checks.
+
+import nox.fs
+import nox.path
+import nox.tempfile
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8,
+    FrameField, FrameSchema, Series, RelTable, GroupAggSpec,
+    series_ints, series_floats, series_strs,
+    ExecutionOptions, QueryContext, BatchSink,
+    SpillConfig, DatasetSnapshot, create_dataset_snapshot,
+    external_sort_rel, external_group_by_rel, external_join_rel
+)
+
+def _rm_dir_ex(p: str) -> None:
+    if not nox.fs.exists(p):
+        return
+    if nox.fs.is_dir(p):
+        ents: list[str] = nox.fs.read_dir(p)
+        i: int = 0
+        while i < len(ents):
+            _rm_dir_ex(nox.path.safe_join(p, ents[i]))
+            i = i + 1
+        nox.fs.remove_dir(p)
+    else:
+        nox.fs.remove_file(p)
+
+def _build_sales(n: int) -> RelTable:
+    depts: list[str] = [""] * n
+    scores: list[float] = [0.0] * n
+    ids: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        depts[i] = "dept_" + str((i * 7) % 16)
+        scores[i] = float((i * 19) % 250) + 0.5
+        ids[i] = i
+        i = i + 1
+    fs: FrameSchema = FrameSchema([
+        FrameField("dept", dtype_utf8(), False),
+        FrameField("score", dtype_float64(), False),
+        FrameField("id", dtype_int64(), False)
+    ])
+    return RelTable(fs, [series_strs("dept", depts), series_floats("score", scores), series_ints("id", ids)], n)
+
+spill_dir: str = nox.tempfile.mkdtemp("atlas_ex_ooc_", "")
+try:
+    sales: RelTable = _build_sales(1200)
+    # 1. External Sort with 16 KiB logical budget (>3x smaller than input) and AEAD encrypted spill
+    opts: ExecutionOptions = ExecutionOptions(16384, 0, 0, 0, 0, 0, 128)
+    scfg_enc: SpillConfig = SpillConfig(spill_dir, 33554432, 128, 32, 8, True)
+    ctx_sort: QueryContext = QueryContext(opts, 10)
+    sorted_tbl: RelTable = external_sort_rel(sales, ["dept", "score"], [True, False], False, ctx_sort, scfg_enc, 2)
+    print("External Sort (encrypted): rows=" + str(sorted_tbl.row_count) + " spill_bytes=" + str(ctx_sort.metrics.spill_bytes) + " spill_files=" + str(ctx_sort.metrics.spill_files))
+    ctx_sort.close()
+
+    # 2. Partitioned Hash GroupBy
+    ctx_gb: QueryContext = QueryContext(opts, 11)
+    scfg_plain: SpillConfig = SpillConfig(spill_dir, 33554432, 128, 32, 8, False)
+    specs: list[GroupAggSpec] = [GroupAggSpec("count", "", "cnt"), GroupAggSpec("mean", "score", "avg_score")]
+    gb_tbl: RelTable = external_group_by_rel(sales, ["dept"], specs, False, True, 0, "exact", ctx_gb, scfg_plain)
+    print("Partitioned GroupBy: groups=" + str(gb_tbl.row_count) + " spill_bytes=" + str(ctx_gb.metrics.spill_bytes))
+    ctx_gb.close()
+
+    # 3. Partitioned Join into streaming BatchSink
+    dim_depts: list[str] = [""] * 16
+    dim_tiers: list[int] = [0] * 16
+    dk: int = 0
+    while dk < 16:
+        dim_depts[dk] = "dept_" + str(dk)
+        dim_tiers[dk] = dk + 1
+        dk = dk + 1
+    dim: RelTable = RelTable(
+        FrameSchema([FrameField("dept", dtype_utf8(), False), FrameField("tier", dtype_int64(), False)]),
+        [series_strs("dept", dim_depts), series_ints("tier", dim_tiers)],
+        16
+    )
+    ctx_jn: QueryContext = QueryContext(opts, 12)
+    sink: BatchSink = BatchSink("count_sum_agg", "tier")
+    jn_agg: RelTable = external_join_rel(sales, dim, ["dept"], ["dept"], "inner", "_r", False, "many_to_many", 0, False, ctx_jn, scfg_plain, sink)
+    print("Partitioned Join (sink): matched_rows=" + str(jn_agg.cols[0].get_int(0)) + " sum_tier=" + str(jn_agg.cols[1].get_int(0)) + " spill_bytes=" + str(ctx_jn.metrics.spill_bytes))
+    ctx_jn.close()
+
+    # 4. DatasetSnapshot provenance verification
+    nox.fs.write_string(nox.path.safe_join(spill_dir, "input_manifest.csv"), "dept,budget\ndept_0,100\n")
+    snap: DatasetSnapshot = create_dataset_snapshot(spill_dir, ["input_manifest.csv"])
+    snap.verify_unchanged()
+    print("DatasetSnapshot verified (" + str(snap.len()) + " file)")
+finally:
+    _rm_dir_ex(spill_dir)

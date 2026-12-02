@@ -1,0 +1,202 @@
+# benchmarks/expansion_ii/bench_e2_5_exec.nox
+# E2.5 Calibration Benchmark:
+# 1) 500k Streaming Sink vs In-Memory Collect (OS Peak RSS + internal MemoryTracker peak)
+# 2) Parallel Filter+Project & GroupBy across 1w vs 2w vs 4w at 50k, 200k, 500k rows
+#    recording isolation_clone_ns, isolation_clone_bytes, actual_workers, and checksum parity.
+
+import nox.os
+import nox.time
+import nox.thread
+import atlas
+from atlas import (
+    FrameField, FrameSchema, RelTable, Series, DataFrame, GroupAggSpec,
+    dtype_int64, dtype_utf8, dtype_float64,
+    series_ints, series_strs, series_floats, dataframe_from_series,
+    LazyFrame, LazyCollectResult, lazy_frame,
+    ColExpr, col, lit_int, expr_gt, expr_mul,
+    ExecutionOptions, QueryContext, BatchSink, ExecutionProfile, ParallelPlanResult,
+    parallel_filter_project_rel, parallel_group_by_rel
+)
+
+def mk_bench_rel(n: int) -> RelTable:
+    grps: list[str] = [""] * n
+    vals: list[int] = [0] * n
+    flts: list[float] = [0.0] * n
+    i: int = 0
+    while i < n:
+        grps[i] = "K" + str(i % 16)
+        vals[i] = ((i * 29) % 1000) + 1
+        flts[i] = float((i * 17) % 100) * 0.5
+        i = i + 1
+    fs: FrameSchema = FrameSchema([
+        FrameField("grp", dtype_utf8(), False),
+        FrameField("val", dtype_int64(), False),
+        FrameField("flt", dtype_float64(), False)
+    ])
+    return RelTable(fs, [series_strs("grp", grps), series_ints("val", vals), series_floats("flt", flts)], n)
+
+def _run_stream_or_inmem(n: int, streaming: bool) -> None:
+    rt: RelTable = mk_bench_rel(n)
+    df: DataFrame = DataFrame(rt.schema, rt.cols, rt.row_count)
+    # 4 MiB budget for streaming (batches ~256 KiB); 128 MiB for in-memory so full table fits cleanly
+    if streaming:
+        opts_s: ExecutionOptions = ExecutionOptions(
+            4194304, 0, 0, 0, 0, 1, 8192, 8388608, 0, True, False, "", True, "streaming_required"
+        )
+        lf: LazyFrame = (
+            lazy_frame(df)
+            .filter(expr_gt(col("val"), lit_int(200)))
+            .with_columns([expr_mul(col("val"), lit_int(2)).alias("v2")])
+            .select([col("v2")])
+        )
+        w: int = 0
+        while w < 1:
+            sk_w: BatchSink = BatchSink("count_sum_agg", "v2")
+            _pw: ExecutionProfile = lf.sink_streaming(sk_w, opts_s)
+            w = w + 1
+        r: int = 0
+        while r < 5:
+            sk: BatchSink = BatchSink("count_sum_agg", "v2")
+            t0: int = nox.time.monotonic_ns()
+            p: ExecutionProfile = lf.sink_streaming(sk, opts_s)
+            t1: int = nox.time.monotonic_ns()
+            res_t: RelTable = sk.finish(QueryContext(opts_s))
+            chk: int = res_t.cols[0].get_int(0) + res_t.cols[1].get_int(0)
+            print(
+                "SAMPLE|stream_sink|" + str(n) + "|1|" + str(r) + "|" + str(t1 - t0) + "|" +
+                str(p.peak_tracked_bytes) + "|0|0|" + str(p.batches_processed) + "|" + str(chk)
+            )
+            r = r + 1
+    else:
+        opts_m: ExecutionOptions = ExecutionOptions(
+            134217728, 0, 0, 0, 0, 1, 8192, 8388608, 0, True, False, "", True, "in_memory"
+        )
+        lf_m: LazyFrame = (
+            lazy_frame(df)
+            .filter(expr_gt(col("val"), lit_int(200)))
+            .with_columns([expr_mul(col("val"), lit_int(2)).alias("v2")])
+            .select([col("v2")])
+        )
+        w2: int = 0
+        while w2 < 1:
+            _rm_w: LazyCollectResult = lf_m.collect_with_options(opts_m)
+            w2 = w2 + 1
+        r2: int = 0
+        while r2 < 5:
+            t0m: int = nox.time.monotonic_ns()
+            rm: LazyCollectResult = lf_m.collect_with_options(opts_m)
+            t1m: int = nox.time.monotonic_ns()
+            chk_m: int = rm.frame.height() + rm.frame.column("v2").sum_int()
+            print(
+                "SAMPLE|inmem_collect|" + str(n) + "|1|" + str(r2) + "|" + str(t1m - t0m) + "|" +
+                str(rm.profile.peak_tracked_bytes) + "|0|0|1|" + str(chk_m)
+            )
+            r2 = r2 + 1
+
+async def _run_par_fp_async(n: int, workers: int) -> None:
+    rt: RelTable = mk_bench_rel(n)
+    opts: ExecutionOptions = ExecutionOptions(
+        268435456, 0, 0, 0, 0, workers, 8192, 8388608, 0, True, False, "", True, "auto", 1000
+    )
+    pred: ColExpr = expr_gt(col("val"), lit_int(200))
+    proj_e: list[ColExpr] = [col("grp"), col("v2")]
+    wc_e: list[ColExpr] = [expr_mul(col("val"), lit_int(2)).alias("v2")]
+
+    w: int = 0
+    while w < 1:
+        _pw: ParallelPlanResult = await (spawn parallel_filter_project_rel(
+            rt, [pred], proj_e, wc_e, QueryContext(opts, w + 1), "auto", 0
+        ))
+        w = w + 1
+
+    r: int = 0
+    while r < 5:
+        t0: int = nox.time.monotonic_ns()
+        res: ParallelPlanResult = await (spawn parallel_filter_project_rel(
+            rt, [pred], proj_e, wc_e, QueryContext(opts, r + 10), "auto", 0
+        ))
+        t1: int = nox.time.monotonic_ns()
+        chk: int = res.table.row_count + res.table.cols[1].sum_int()
+        print(
+            "SAMPLE|par_fp|" + str(n) + "|" + str(res.profile.actual_workers) + "|" + str(r) + "|" +
+            str(t1 - t0) + "|" + str(res.profile.peak_tracked_bytes) + "|" +
+            str(res.profile.isolation_clone_ns) + "|" + str(res.profile.isolation_clone_bytes) + "|1|" + str(chk)
+        )
+        r = r + 1
+
+async def _run_par_gb_async(n: int, workers: int) -> None:
+    rt: RelTable = mk_bench_rel(n)
+    opts: ExecutionOptions = ExecutionOptions(
+        268435456, 0, 0, 0, 0, workers, 8192, 8388608, 0, True, False, "", True, "auto", 1000
+    )
+    specs: list[GroupAggSpec] = [
+        GroupAggSpec("count", "", "cnt"),
+        GroupAggSpec("sum", "val", "s_val"),
+        GroupAggSpec("mean", "flt", "m_flt"),
+        GroupAggSpec("min", "val", "mn_val"),
+        GroupAggSpec("max", "val", "mx_val")
+    ]
+    w: int = 0
+    while w < 1:
+        _pw: ParallelPlanResult = await (spawn parallel_group_by_rel(
+            rt, ["grp"], specs, QueryContext(opts, w + 1), False, True, 0, "auto", 0
+        ))
+        w = w + 1
+
+    r: int = 0
+    while r < 5:
+        t0: int = nox.time.monotonic_ns()
+        res: ParallelPlanResult = await (spawn parallel_group_by_rel(
+            rt, ["grp"], specs, QueryContext(opts, r + 10), False, True, 0, "auto", 0
+        ))
+        t1: int = nox.time.monotonic_ns()
+        chk: int = res.table.row_count + res.table.cols[1].sum_int() + res.table.cols[2].sum_int()
+        print(
+            "SAMPLE|par_gb|" + str(n) + "|" + str(res.profile.actual_workers) + "|" + str(r) + "|" +
+            str(t1 - t0) + "|" + str(res.profile.peak_tracked_bytes) + "|" +
+            str(res.profile.isolation_clone_ns) + "|" + str(res.profile.isolation_clone_bytes) + "|1|" + str(chk)
+        )
+        r = r + 1
+
+def _parse_int_arg(idx: int, default_v: int) -> int:
+    if nox.os.arg_count() > idx:
+        return int(nox.os.arg(idx))
+    return default_v
+
+async def _entry_fp_cli() -> None:
+    rows: int = _parse_int_arg(2, 50000)
+    workers: int = _parse_int_arg(3, 4)
+    t: Task[None] = spawn _run_par_fp_async(rows, workers)
+    await t
+
+async def _entry_gb_cli() -> None:
+    rows: int = _parse_int_arg(2, 50000)
+    workers: int = _parse_int_arg(3, 4)
+    t: Task[None] = spawn _run_par_gb_async(rows, workers)
+    await t
+
+def run_bench() -> None:
+    mode: str = "check"
+    if nox.os.arg_count() >= 2:
+        mode = nox.os.arg(1)
+    rows: int = _parse_int_arg(2, 50000)
+    workers: int = _parse_int_arg(3, 4)
+
+    if mode == "check":
+        _run_stream_or_inmem(5000, True)
+        _run_stream_or_inmem(5000, False)
+        return
+    if mode == "stream_sink":
+        _run_stream_or_inmem(rows, True)
+        return
+    if mode == "inmem_collect":
+        _run_stream_or_inmem(rows, False)
+        return
+    if mode == "par_fp":
+        nox.thread.pool_run(workers, _entry_fp_cli)
+        return
+    if mode == "par_gb":
+        nox.thread.pool_run(workers, _entry_gb_cli)
+        return
+
+run_bench()

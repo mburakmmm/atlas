@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "phase": "E2.1",
+  "timestamp_utc": "2026-11-20T05:26:05.708216+00:00",
+  "compile_ms_release": 6202.561,
+  "machine": "arm64",
+  "os": "macOS-27.2-arm64-arm-64bit-Mach-O",
+  "summary": {
+    "speedup_sum_median": 13.84,
+    "speedup_build": 6.08,
+    "rss_ratio_col_vs_table": 0.124
+  },
+  "results": [
+    {
+      "mode": "table",
+      "rows": 1000000,
+      "build_ms": 57.459,
+      "sum_min_ms": 70.875,
+      "sum_median_ms": 71.917,
+      "sum_p95_ms": 74.89,
+      "sum_max_ms": 74.89,
+      "logical_bytes": 24000000,
+      "peak_rss_bytes": 428670976,
+      "rss_amplification_vs_24mb_raw": 17.861,
+      "wall_total_ms": 833.232,
+      "checksum": 749500000
+    },
+    {
+      "mode": "columnar",
+      "rows": 1000000,
+      "build_ms": 9.452,
+      "sum_min_ms": 5.021,
+      "sum_median_ms": 5.198,
+      "sum_p95_ms": 5.316,
+      "sum_max_ms": 5.316,
+      "logical_bytes": 24375000,
+      "peak_rss_bytes": 53329920,
+      "rss_amplification_vs_24mb_raw": 2.222,
+      "wall_total_ms": 68.005,
+      "checksum": 749500000
+    }
+  ]
+}

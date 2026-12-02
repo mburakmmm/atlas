@@ -1,0 +1,52 @@
+# examples/parquet_workflow.nox — End-to-End E2.10 Pure-Nox Parquet + Pushdown + Hive Dataset Workflow.
+
+import nox.fs
+import nox.tempfile
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8,
+    FrameField, FrameSchema, RelTable,
+    series_ints, series_floats, series_strs,
+    col, lit_int, expr_gt,
+    ParquetWriteOptions, ParquetScanOptions, ParquetReadResult,
+    write_parquet, read_parquet_with_stats,
+    DatasetScanOptions, DatasetReadResult, read_dataset_frame_with_stats
+)
+
+tmp: str = nox.tempfile.mkdtemp("atlas_e210_ex_")
+try:
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("amount", dtype_float64(), False),
+        FrameField("city", dtype_utf8(), False)
+    ])
+    rt: RelTable = RelTable(sch, [
+        series_ints("id", [1, 2, 3, 4, 5, 6]),
+        series_floats("amount", [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
+        series_strs("city", ["Istanbul", "Ankara", "Izmir", "Bursa", "Antalya", "Adana"])
+    ], 6)
+
+    # Write 3 RowGroups (2 rows each) with Snappy compression & statistics
+    nbytes: int = write_parquet(rt, "orders.parquet", ParquetWriteOptions(2, 2, "snappy", True, True, False, tmp))
+    res: ParquetReadResult = read_parquet_with_stats(
+        "orders.parquet",
+        ParquetScanOptions(["id", "city"], expr_gt(col("id"), lit_int(4)), True),
+        None,
+        tmp
+    )
+    print(
+        "Parquet bytes=" + str(nbytes)
+        + " rg_total=" + str(res.stats.row_groups_total)
+        + " rg_pruned=" + str(res.stats.row_groups_pruned)
+        + " rows=" + str(res.table.row_count)
+    )
+
+    # Hive-partitioned Parquet dataset
+    nox.fs.create_dir_all(tmp + "/lake/year=2025")
+    _w2: int = write_parquet(rt, "lake/year=2025/part.parquet", ParquetWriteOptions(65536, 16384, "zstd", True, True, False, tmp))
+    ds_res: DatasetReadResult = read_dataset_frame_with_stats(
+        DatasetScanOptions(tmp + "/lake", "*.parquet", "parquet", True, 100, True, {"year": dtype_int64()}, {"year": "2025"}, ["id", "city", "year"], expr_gt(col("id"), lit_int(5)))
+    )
+    print("Parquet Hive dataset rows=" + str(ds_res.table.row_count) + " files_scanned=" + str(ds_res.stats.files_scanned))
+finally:
+    nox.fs.remove_dir_all(tmp)

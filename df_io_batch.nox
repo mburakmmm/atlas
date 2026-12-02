@@ -1,0 +1,2093 @@
+# df_io_batch.nox — Expansion II E2.8 Hosted Columnar Batch CSV/TSV/Delimited & NDJSON
+# Streaming Readers/Writers, Bounded Decompression, Path Confinement & Multi-Part Atomic Sinks.
+# Hosted-only module exported via atlas.nox (never imported by atlas_core.nox or freestanding core).
+
+__all__: list[str] = [
+    "canonicalize_confined_path", "read_compressed_bounded",
+    "CsvScanOptions", "CsvScanStats", "CsvReadResult", "ColumnarCsvReader",
+    "open_csv_batch_reader", "read_csv_frame", "read_csv_frame_with_stats",
+    "NdjsonScanOptions", "NdjsonScanStats", "NdjsonReadResult", "ColumnarNdjsonReader",
+    "open_ndjson_batch_reader", "read_ndjson_frame", "read_ndjson_frame_with_stats",
+    "CsvSinkOptions", "NdjsonSinkOptions", "SinkReport",
+    "CsvBatchWriter", "NdjsonBatchWriter",
+    "write_csv_frame", "write_ndjson_frame", "sink_csv_batches", "sink_ndjson_batches"
+]
+
+import nox.fs
+from nox.fs import FileReader, FileWriter, FsError
+import nox.path
+from nox.path import PathError
+import nox.bytes
+import nox.strings
+import nox.json
+from nox.json import JsonValue, JsonError
+import nox.gzip
+from nox.gzip import GzipError
+import nox.zstd
+from nox.zstd import ZstdError
+import nox.decimal
+from nox.decimal import Decimal
+import errors
+from errors import (
+    AtlasError, DTypeError, SchemaError, ColumnNotFoundError,
+    CsvImportError, JsonImportError, ShapeError, ResourceLimitError,
+    UnsupportedFeatureError, FormatError
+)
+import values
+from values import is_nan, is_inf
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, validate_utf8_bytes, utf8_str_from_bytes,
+    dtype_null, dtype_bool, dtype_int64, dtype_float64,
+    dtype_utf8, dtype_decimal, dtype_date, dtype_datetime, dtype_duration
+)
+import df_array
+from df_array import (
+    ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, DecimalColumnBuilder
+)
+import df_series
+from df_series import Series, series_from_chunked, series_all_null
+import df_expr
+from df_expr import ColExpr, eval_expr_columns
+import df_kernels
+from df_kernels import mask_to_selection_indices
+import df_groupby
+from df_groupby import RelTable
+import df_temporal
+from df_temporal import (
+    parse_iso_date_days, parse_iso_datetime_unit,
+    format_iso_date, format_iso_datetime_utc
+)
+import df_exec
+from df_exec import RecordBatch, BatchPullResult
+
+# --- 1. Path Confinement & Bounded Decompression Helpers ---
+
+def _validate_rel_no_nul(p: str, label: str) -> None:
+    if len(p) == 0:
+        raise CsvImportError(label + " path cannot be empty")
+    bs: list[int] = nox.bytes.list_from_str(p)
+    i: int = 0
+    while i < len(bs):
+        if bs[i] == 0:
+            raise CsvImportError(label + " path contains NUL byte")
+        i = i + 1
+
+def canonicalize_confined_path(root_dir: str, rel_or_path: str) -> str:
+    """Confines path strictly inside root_dir via POSIX canonicalization + safe_join (does not eliminate OS TOCTOU symlink races)."""
+    _validate_rel_no_nul(rel_or_path, "target")
+    if root_dir == "":
+        return rel_or_path
+    _validate_rel_no_nul(root_dir, "root_dir")
+    try:
+        return nox.path.safe_join(root_dir, rel_or_path)
+    except PathError as pe:
+        raise CsvImportError("path escapes root_dir '" + root_dir + "': " + str(pe)) from pe
+
+def _detect_compression_codec(path: str) -> str:
+    if nox.strings.ends_with(path, ".gz"):
+        return "gzip"
+    if nox.strings.ends_with(path, ".zst"):
+        return "zstd"
+    return "none"
+
+def read_compressed_bounded(
+    path: str,
+    codec: str = "auto",
+    max_decompressed_bytes: int = 134217728,
+    max_compression_ratio: float = 100.0
+) -> str:
+    """Reads and decompresses gzip/zstd data under strict compressed, decompressed byte & ratio caps."""
+    _validate_rel_no_nul(path, "compressed")
+    if max_decompressed_bytes <= 0:
+        raise ResourceLimitError("max_decompressed_bytes must be positive")
+    use_codec: str = _detect_compression_codec(path) if codec == "auto" else codec
+    if use_codec != "gzip" and use_codec != "zstd":
+        raise UnsupportedFeatureError("unsupported compression codec: '" + use_codec + "'")
+    try:
+        meta_sz: int = nox.fs.metadata(path).size
+        if meta_sz > max_decompressed_bytes:
+            raise ResourceLimitError(
+                "compressed file size " + str(meta_sz) + " exceeds max_decompressed_bytes=" + str(max_decompressed_bytes)
+            )
+        raw_str: str = nox.fs.read_to_string(path)
+    except FsError as fe:
+        raise CsvImportError("could not read compressed file '" + path + "': " + str(fe)) from fe
+
+    comp_len: int = nox.strings.byte_len(raw_str)
+    out_str: str = ""
+    if use_codec == "gzip":
+        try:
+            comp_bs: list[int] = nox.bytes.list_from_str(raw_str)
+            dec_bs: list[int] = nox.gzip.decompress_bytes(comp_bs)
+            dec_len: int = len(dec_bs)
+            if dec_len > max_decompressed_bytes:
+                raise ResourceLimitError(
+                    "decompressed gzip size " + str(dec_len) + " exceeds max_decompressed_bytes=" + str(max_decompressed_bytes)
+                )
+            if comp_len > 0 and max_compression_ratio > 0.0:
+                ratio: float = float(dec_len) / float(comp_len)
+                if ratio > max_compression_ratio:
+                    raise ResourceLimitError(
+                        "gzip compression ratio " + str(ratio) + " exceeds max_compression_ratio=" + str(max_compression_ratio)
+                    )
+            out_str = nox.bytes.str_from_list(dec_bs)
+        except GzipError as ge:
+            raise FormatError("gzip decompression failed for '" + path + "': " + str(ge)) from ge
+    else:
+        try:
+            out_str = nox.zstd.decompress(raw_str)
+            dec_len_z: int = nox.strings.byte_len(out_str)
+            if dec_len_z > max_decompressed_bytes:
+                raise ResourceLimitError(
+                    "decompressed zstd size " + str(dec_len_z) + " exceeds max_decompressed_bytes=" + str(max_decompressed_bytes)
+                )
+            if comp_len > 0 and max_compression_ratio > 0.0:
+                ratio_z: float = float(dec_len_z) / float(comp_len)
+                if ratio_z > max_compression_ratio:
+                    raise ResourceLimitError(
+                        "zstd compression ratio " + str(ratio_z) + " exceeds max_compression_ratio=" + str(max_compression_ratio)
+                    )
+        except ZstdError as ze:
+            raise FormatError("zstd decompression failed for '" + path + "': " + str(ze)) from ze
+    return out_str
+
+# --- 2. Type Parsing, Inference & Projection Helpers ---
+
+def _looks_like_leading_zero_id(s: str) -> bool:
+    if len(s) >= 2 and s[0] == "0" and s[1] >= "0" and s[1] <= "9":
+        return True
+    if len(s) >= 3 and s[0] == "-" and s[1] == "0" and s[2] >= "0" and s[2] <= "9":
+        return True
+    return False
+
+def _try_parse_int64_str(s: str) -> bool:
+    if s == "" or _looks_like_leading_zero_id(s):
+        return False
+    # Reject leading/trailing whitespace so " 42 " stays Utf8 unless trimmed explicitly
+    if s[0] == " " or s[len(s) - 1] == " " or s[0] == "\t" or s[len(s) - 1] == "\t":
+        return False
+    try:
+        _v: int = int(s)
+        return True
+    except ValueError:
+        return False
+
+def _try_parse_float64_str(s: str) -> bool:
+    if s == "" or _looks_like_leading_zero_id(s):
+        return False
+    if s[0] == " " or s[len(s) - 1] == " " or s[0] == "\t" or s[len(s) - 1] == "\t":
+        return False
+    if s == "nan" or s == "NaN" or s == "inf" or s == "Inf" or s == "-inf" or s == "-Inf" or s == "infinity" or s == "Infinity":
+        return False
+    try:
+        vf: float = float(s)
+        return (not is_nan(vf)) and (not is_inf(vf))
+    except ValueError:
+        return False
+
+def _try_parse_bool_str(s: str) -> bool:
+    return s == "true" or s == "True" or s == "TRUE" or s == "false" or s == "False" or s == "FALSE"
+
+def _parse_bool_val(s: str) -> bool:
+    return s == "true" or s == "True" or s == "TRUE"
+
+def _is_null_token(s: str, blank_is_missing: bool, null_values: list[str] | None) -> bool:
+    if s == "" and blank_is_missing:
+        return True
+    if null_values is not None:
+        i: int = 0
+        while i < len(null_values):
+            if s == null_values[i]:
+                return True
+            i = i + 1
+    elif blank_is_missing:
+        if s == "NA" or s == "N/A" or s == "null" or s == "NULL" or s == "NaN":
+            return True
+    return False
+
+def _infer_csv_schema(
+    headers: list[str],
+    sample_rows: list[list[str]],
+    blank_is_missing: bool,
+    null_values: list[str] | None
+) -> FrameSchema:
+    ncols: int = len(headers)
+    fields: list[FrameField] = []
+    c: int = 0
+    while c < ncols:
+        can_bool: bool = True
+        can_int: bool = True
+        can_float: bool = True
+        has_val: bool = False
+        r: int = 0
+        while r < len(sample_rows):
+            row: list[str] = sample_rows[r]
+            raw: str = row[c] if c < len(row) else ""
+            if not _is_null_token(raw, blank_is_missing, null_values):
+                has_val = True
+                if can_bool and (not _try_parse_bool_str(raw)):
+                    can_bool = False
+                if can_int and (not _try_parse_int64_str(raw)):
+                    can_int = False
+                if can_float and (not _try_parse_float64_str(raw)):
+                    can_float = False
+            r = r + 1
+        dt: DType = dtype_utf8()
+        if has_val:
+            if can_bool:
+                dt = dtype_bool()
+            elif can_int:
+                dt = dtype_int64()
+            elif can_float:
+                dt = dtype_float64()
+        fields.append(FrameField(headers[c], dt, True))
+        c = c + 1
+    return FrameSchema(fields)
+
+def _resolve_headers(
+    raw_headers: list[str],
+    dup_policy: str
+) -> list[str]:
+    if dup_policy != "error" and dup_policy != "rename":
+        raise SchemaError("duplicate_headers must be 'error' or 'rename', got: '" + dup_policy + "'")
+    seen: dict[str, int] = {}
+    out: list[str] = []
+    i: int = 0
+    while i < len(raw_headers):
+        nm: str = raw_headers[i]
+        if nm == "":
+            nm = "col_" + str(i)
+        if nm in seen:
+            if dup_policy == "error":
+                raise SchemaError("duplicate CSV header column: '" + nm + "'")
+            cnt: int = seen[nm] + 1
+            cand: str = nm + "_" + str(cnt)
+            while cand in seen:
+                cnt = cnt + 1
+                cand = nm + "_" + str(cnt)
+            seen[nm] = cnt
+            seen[cand] = 0
+            out.append(cand)
+        else:
+            seen[nm] = 0
+            out.append(nm)
+        i = i + 1
+    return out
+
+def _concat_rel_batches(batches: list[RelTable], expected_schema: FrameSchema) -> RelTable:
+    if len(batches) == 0:
+        cols: list[Series] = []
+        i: int = 0
+        while i < expected_schema.width():
+            f: FrameField = expected_schema.field_at(i)
+            cols.append(series_all_null(f.name(), f.dtype(), 0))
+            i = i + 1
+        return RelTable(expected_schema, cols, 0)
+    if len(batches) == 1:
+        return batches[0]
+    w: int = expected_schema.width()
+    out_cols: list[Series] = []
+    c: int = 0
+    while c < w:
+        f2: FrameField = expected_schema.field_at(c)
+        all_chunks: list[df_array.ColChunk] = []
+        bi: int = 0
+        while bi < len(batches):
+            ca: ChunkedArray = batches[bi].cols[c].chunked()
+            ci: int = 0
+            while ci < ca.num_chunks():
+                all_chunks.append(ca.chunk(ci))
+                ci = ci + 1
+            bi = bi + 1
+        out_cols.append(series_from_chunked(f2.name(), ChunkedArray(f2.dtype(), all_chunks).rechunk(default_chunk_rows())))
+        c = c + 1
+    tot_rows: int = 0
+    bj: int = 0
+    while bj < len(batches):
+        tot_rows = tot_rows + batches[bj].row_count
+        bj = bj + 1
+    return RelTable(expected_schema, out_cols, tot_rows)
+
+def _filter_rel_by_expr(rt: RelTable, pred: ColExpr | None) -> RelTable:
+    if pred is None or rt.row_count == 0:
+        return rt
+    mask: Series = eval_expr_columns(pred, rt.schema, rt.cols, rt.row_count, False)
+    keep: list[int] = mask_to_selection_indices(mask)
+    out_cols: list[Series] = []
+    c: int = 0
+    while c < len(rt.cols):
+        out_cols.append(rt.cols[c].take(keep))
+        c = c + 1
+    return RelTable(rt.schema, out_cols, len(keep))
+
+def _resolve_projected_indices(full_schema: FrameSchema, columns: list[str] | None) -> list[int]:
+    if columns is None or len(columns) == 0:
+        all_idx: list[int] = [0] * full_schema.width()
+        i: int = 0
+        while i < full_schema.width():
+            all_idx[i] = i
+            i = i + 1
+        return all_idx
+    seen: dict[str, bool] = {}
+    out: list[int] = []
+    ci: int = 0
+    while ci < len(columns):
+        nm: str = columns[ci]
+        if nm in seen:
+            raise SchemaError("duplicate column in projection pushdown: '" + nm + "'")
+        seen[nm] = True
+        idx: int = full_schema.index_of(nm)
+        if idx < 0:
+            raise ColumnNotFoundError("projected column not found in schema: '" + nm + "'")
+        out.append(idx)
+        ci = ci + 1
+    return out
+
+def _projected_schema(full_schema: FrameSchema, proj_idx: list[int]) -> FrameSchema:
+    fs: list[FrameField] = []
+    i: int = 0
+    while i < len(proj_idx):
+        fs.append(full_schema.field_at(proj_idx[i]))
+        i = i + 1
+    return FrameSchema(fs)
+
+# --- 3. Columnar Streaming CSV / Delimited Scanner (`E2.8.1`) ---
+
+class CsvScanOptions:
+    delimiter: str
+    has_header: bool
+    explicit_schema: FrameSchema | None
+    columns: list[str] | None
+    filter_expr: ColExpr | None
+    batch_rows: int
+    read_chunk_bytes: int
+    infer_schema_rows: int
+    blank_is_missing: bool
+    null_values: list[str] | None
+    skip_blank_lines: bool
+    strip_bom: bool
+    duplicate_headers: str
+    strict: bool
+    max_errors: int
+    max_line_bytes: int
+    max_decompressed_bytes: int
+    max_compression_ratio: float
+    root_dir: str
+
+    def __init__(
+        self: CsvScanOptions,
+        delimiter: str = ",",
+        has_header: bool = True,
+        explicit_schema: FrameSchema | None = None,
+        columns: list[str] | None = None,
+        filter_expr: ColExpr | None = None,
+        batch_rows: int = 8192,
+        read_chunk_bytes: int = 65536,
+        infer_schema_rows: int = 1000,
+        blank_is_missing: bool = True,
+        null_values: list[str] | None = None,
+        skip_blank_lines: bool = True,
+        strip_bom: bool = True,
+        duplicate_headers: str = "error",
+        strict: bool = True,
+        max_errors: int = 100,
+        max_line_bytes: int = 16777216,
+        max_decompressed_bytes: int = 134217728,
+        max_compression_ratio: float = 100.0,
+        root_dir: str = ""
+    ) -> None:
+        if len(delimiter) == 0:
+            raise CsvImportError("CsvScanOptions delimiter cannot be empty")
+        dbs: list[int] = nox.bytes.list_from_str(delimiter)
+        di: int = 0
+        while di < len(dbs):
+            b: int = dbs[di]
+            if b == 0 or b == 10 or b == 13 or b == 34:
+                raise CsvImportError("CsvScanOptions delimiter contains reserved byte")
+            di = di + 1
+        if batch_rows <= 0 or read_chunk_bytes <= 0 or max_line_bytes <= 0:
+            raise ShapeError("CsvScanOptions batch_rows/read_chunk_bytes/max_line_bytes must be positive")
+        self.delimiter = delimiter
+        self.has_header = has_header
+        self.explicit_schema = explicit_schema
+        self.columns = columns
+        self.filter_expr = filter_expr
+        self.batch_rows = batch_rows
+        self.read_chunk_bytes = read_chunk_bytes
+        self.infer_schema_rows = infer_schema_rows
+        self.blank_is_missing = blank_is_missing
+        self.null_values = null_values
+        self.skip_blank_lines = skip_blank_lines
+        self.strip_bom = strip_bom
+        self.duplicate_headers = duplicate_headers
+        self.strict = strict
+        self.max_errors = max_errors
+        self.max_line_bytes = max_line_bytes
+        self.max_decompressed_bytes = max_decompressed_bytes
+        self.max_compression_ratio = max_compression_ratio
+        self.root_dir = root_dir
+
+class CsvScanStats:
+    bytes_read: int
+    rows_read: int
+    batches_emitted: int
+    bad_rows: int
+    type_errors: int
+    columns_projected: int
+    columns_total: int
+
+    def __init__(self: CsvScanStats) -> None:
+        self.bytes_read = 0
+        self.rows_read = 0
+        self.batches_emitted = 0
+        self.bad_rows = 0
+        self.type_errors = 0
+        self.columns_projected = 0
+        self.columns_total = 0
+
+class CsvReadResult:
+    table: RelTable
+    stats: CsvScanStats
+
+    def __init__(self: CsvReadResult, table: RelTable, stats: CsvScanStats) -> None:
+        self.table = table
+        self.stats = stats
+
+def _decode_utf8_bytes(bs: list[int], strict: bool) -> str:
+    n: int = len(bs)
+    if n == 0:
+        return ""
+    u8s: list[u8] = [u8(0)] * n
+    i: int = 0
+    while i < n:
+        u8s[i] = u8(bs[i])
+        i = i + 1
+    if not strict:
+        checked: list[u8] = validate_utf8_bytes(u8s, 0, n, True)
+        return utf8_str_from_bytes(checked, 0, len(checked))
+    _ignored: list[u8] = validate_utf8_bytes(u8s, 0, n, False)
+    return utf8_str_from_bytes(u8s, 0, n)
+
+def _hex_from_u8s(bs: list[u8]) -> str:
+    hex_chars: str = "0123456789abcdef"
+    parts: list[str] = []
+    i: int = 0
+    while i < len(bs):
+        v: int = int(bs[i])
+        parts.append(hex_chars[v >> 4])
+        parts.append(hex_chars[v & 15])
+        i = i + 1
+    return nox.strings.join(parts, "")
+
+def _parse_csv_record_bytes(
+    rec: list[int],
+    dbytes: list[int],
+    strict_utf8: bool,
+    out_fields: list[str]
+) -> bool:
+    """Decodes one complete RFC-4180 record byte slice into out_fields. Returns False on malformed quote."""
+    n: int = len(rec)
+    dlen: int = len(dbytes)
+    pos: int = 0
+    while True:
+        cur: list[int] = []
+        in_quote: bool = False
+        quoted_field: bool = False
+        if pos < n and rec[pos] == 34:
+            in_quote = True
+            quoted_field = True
+            pos = pos + 1
+        while pos < n:
+            b: int = rec[pos]
+            if in_quote:
+                if b == 34:
+                    if pos + 1 < n and rec[pos + 1] == 34:
+                        cur.append(34)
+                        pos = pos + 2
+                        continue
+                    in_quote = False
+                    pos = pos + 1
+                    continue
+                cur.append(b)
+                pos = pos + 1
+            else:
+                # Check delimiter match
+                if pos + dlen <= n:
+                    matched: bool = True
+                    di: int = 0
+                    while di < dlen:
+                        if rec[pos + di] != dbytes[di]:
+                            matched = False
+                            break
+                        di = di + 1
+                    if matched:
+                        break
+                if quoted_field and b != 32 and b != 9:
+                    return False
+                cur.append(b)
+                pos = pos + 1
+        if in_quote:
+            return False
+        out_fields.append(_decode_utf8_bytes(cur, strict_utf8))
+        if pos >= n:
+            break
+        pos = pos + dlen
+    return True
+
+def _append_typed_csv_cell(
+    dt: DType,
+    raw: str,
+    blank_is_missing: bool,
+    null_values: list[str] | None,
+    strict: bool,
+    ib: IntColumnBuilder,
+    fb: FloatColumnBuilder,
+    bb: BoolColumnBuilder,
+    ub: Utf8ColumnBuilder,
+    db: DecimalColumnBuilder,
+    row_no: int,
+    col_name: str
+) -> bool:
+    """Appends one parsed CSV cell into its physical builder. Returns False on type conversion error (null appended in permissive mode)."""
+    if _is_null_token(raw, blank_is_missing, null_values):
+        c0: int = dt.id_code()
+        if c0 == 1:
+            bb.append_null()
+        elif c0 == 11:
+            fb.append_null()
+        elif c0 == 12 or c0 == 13:
+            ub.append_null()
+        elif c0 == 16:
+            db.append_null()
+        else:
+            ib.append_null()
+        return True
+
+    cid: int = dt.id_code()
+    if cid == 12:
+        ub.append_str(raw)
+        return True
+    if cid == 1:
+        if _try_parse_bool_str(raw):
+            bb.append_bool(_parse_bool_val(raw))
+            return True
+        if strict:
+            raise CsvImportError("row " + str(row_no) + " column '" + col_name + "' invalid Bool: '" + raw + "'")
+        bb.append_null()
+        return False
+    if cid == 11:
+        if _try_parse_float64_str(raw):
+            fb.append_float(float(raw))
+            return True
+        if strict:
+            raise CsvImportError("row " + str(row_no) + " column '" + col_name + "' invalid Float64: '" + raw + "'")
+        fb.append_null()
+        return False
+    if cid == 16:
+        try:
+            dv: Decimal = nox.decimal.parse(raw)
+            db.append_decimal(dv)
+            return True
+        except Exception as de:
+            if strict:
+                raise CsvImportError("row " + str(row_no) + " column '" + col_name + "' invalid Decimal: '" + raw + "'") from de
+            db.append_null()
+            return False
+    if cid == 14:
+        try:
+            days_v: int = parse_iso_date_days(raw)
+            ib.append_int(days_v)
+            return True
+        except Exception as pe:
+            if strict:
+                raise CsvImportError("row " + str(row_no) + " column '" + col_name + "' invalid Date: '" + raw + "'") from pe
+            ib.append_null()
+            return False
+    if cid == 15:
+        try:
+            tu_raw: str = dt.time_unit()
+            tu: str = tu_raw if tu_raw != "" else "ms"
+            dt_v: int = parse_iso_datetime_unit(raw, tu)
+            ib.append_int(dt_v)
+            return True
+        except Exception as pde:
+            if strict:
+                raise CsvImportError("row " + str(row_no) + " column '" + col_name + "' invalid DateTime: '" + raw + "'") from pde
+            ib.append_null()
+            return False
+    if dt.is_signed_int() or (dt.is_unsigned_int() and cid != 9) or cid == 18:
+        try:
+            iv: int = int(raw)
+            ib.append_int(iv)
+            return True
+        except ValueError as ve:
+            if strict:
+                raise CsvImportError("row " + str(row_no) + " column '" + col_name + "' invalid integer: '" + raw + "'") from ve
+            ib.append_null()
+            return False
+    raise UnsupportedFeatureError("CSV scan unsupported DType: " + dt.name())
+
+def _build_batch_from_raw_rows(
+    full_schema: FrameSchema,
+    proj_idx: list[int],
+    proj_schema: FrameSchema,
+    rows: list[list[str]],
+    blank_is_missing: bool,
+    null_values: list[str] | None,
+    strict: bool,
+    max_errors: int,
+    stats: CsvScanStats,
+    start_row_no: int,
+    batch_id: int
+) -> RecordBatch:
+    nrows: int = len(rows)
+    pcols: int = len(proj_idx)
+    ibs: list[IntColumnBuilder] = []
+    fbs: list[FloatColumnBuilder] = []
+    bbs: list[BoolColumnBuilder] = []
+    ubs: list[Utf8ColumnBuilder] = []
+    dbs: list[DecimalColumnBuilder] = []
+    pks: list[str] = []
+    dts: list[DType] = []
+
+    j: int = 0
+    while j < pcols:
+        f: FrameField = proj_schema.field_at(j)
+        dt: DType = f.dtype()
+        dts.append(dt)
+        pk: str = dt.physical_kind()
+        pks.append(pk)
+        ibs.append(IntColumnBuilder(dt if pk == "int64" else dtype_int64(), nrows if pk == "int64" else 0))
+        fbs.append(FloatColumnBuilder(nrows if pk == "float64" else 0))
+        bbs.append(BoolColumnBuilder(nrows if pk == "bitpack" else 0))
+        ubs.append(Utf8ColumnBuilder(nrows if pk == "utf8_offsets" else 0, False))
+        dbs.append(DecimalColumnBuilder(dt if pk == "decimal" else dtype_decimal(18, 0), nrows if pk == "decimal" else 0))
+        j = j + 1
+
+    expected_w: int = full_schema.width()
+    valid_rows: int = 0
+    r: int = 0
+    while r < nrows:
+        row: list[str] = rows[r]
+        if len(row) != expected_w:
+            if strict:
+                raise CsvImportError(
+                    "row " + str(start_row_no + r) + " has " + str(len(row)) +
+                    " fields, expected " + str(expected_w)
+                )
+            stats.bad_rows = stats.bad_rows + 1
+            if stats.bad_rows + stats.type_errors > max_errors:
+                raise ResourceLimitError("permissive CSV error count exceeded max_errors=" + str(max_errors))
+            r = r + 1
+            continue
+        c: int = 0
+        while c < pcols:
+            src_i: int = proj_idx[c]
+            ok_c: bool = _append_typed_csv_cell(
+                dts[c], row[src_i], blank_is_missing, null_values, strict,
+                ibs[c], fbs[c], bbs[c], ubs[c], dbs[c],
+                start_row_no + r, proj_schema.field_at(c).name()
+            )
+            if not ok_c:
+                stats.type_errors = stats.type_errors + 1
+                if stats.bad_rows + stats.type_errors > max_errors:
+                    raise ResourceLimitError("permissive CSV error count exceeded max_errors=" + str(max_errors))
+            c = c + 1
+        valid_rows = valid_rows + 1
+        r = r + 1
+
+    out_cols: list[Series] = []
+    k: int = 0
+    while k < pcols:
+        nm: str = proj_schema.field_at(k).name()
+        dtk: DType = dts[k]
+        pkk: str = pks[k]
+        if pkk == "int64":
+            out_cols.append(series_from_chunked(nm, ChunkedArray(dtk, [ibs[k].finish()]).rechunk(default_chunk_rows())))
+        elif pkk == "float64":
+            out_cols.append(series_from_chunked(nm, ChunkedArray(dtype_float64(), [fbs[k].finish()]).rechunk(default_chunk_rows())))
+        elif pkk == "bitpack":
+            out_cols.append(series_from_chunked(nm, ChunkedArray(dtk, [bbs[k].finish()]).rechunk(default_chunk_rows())))
+        elif pkk == "utf8_offsets":
+            out_cols.append(series_from_chunked(nm, ChunkedArray(dtype_utf8(), [ubs[k].finish()]).rechunk(default_chunk_rows())))
+        else:
+            out_cols.append(series_from_chunked(nm, ChunkedArray(dtk, [dbs[k].finish()]).rechunk(default_chunk_rows())))
+        k = k + 1
+    return RecordBatch(proj_schema, out_cols, valid_rows, batch_id)
+
+class ColumnarCsvReader:
+    _path: str
+    _opts: CsvScanOptions
+    _dbytes: list[int]
+    _fr: FileReader | None
+    _mem_bytes: list[int]
+    _mem_pos: int
+    _byte_buf: list[int]
+    _buf_pos: int
+    _eof: bool
+    _bom_checked: bool
+    _closed: bool
+    _full_schema: FrameSchema
+    _proj_idx: list[int]
+    _proj_schema: FrameSchema
+    _pending_rows: list[list[str]]
+    _pending_pos: int
+    _next_batch_id: int
+    _row_no: int
+    _stats: CsvScanStats
+
+    def __init__(self: ColumnarCsvReader, path: str, opts: CsvScanOptions) -> None:
+        safe_path: str = canonicalize_confined_path(opts.root_dir, path)
+        self._path = safe_path
+        self._opts = opts
+        self._dbytes = nox.bytes.list_from_str(opts.delimiter)
+        self._fr = None
+        self._mem_bytes = []
+        self._mem_pos = 0
+        self._byte_buf = []
+        self._buf_pos = 0
+        self._eof = False
+        self._bom_checked = False
+        self._closed = False
+        self._pending_rows = []
+        self._pending_pos = 0
+        self._next_batch_id = 0
+        self._row_no = 1
+        self._stats = CsvScanStats()
+
+        codec: str = _detect_compression_codec(safe_path)
+        if codec != "none":
+            text: str = read_compressed_bounded(
+                safe_path, codec, opts.max_decompressed_bytes, opts.max_compression_ratio
+            )
+            self._mem_bytes = nox.bytes.list_from_str(text)
+            if len(self._mem_bytes) == 0:
+                self._eof = True
+        else:
+            try:
+                self._fr = nox.fs.open_read(safe_path)
+            except FsError as fe:
+                raise CsvImportError("could not open CSV file '" + safe_path + "': " + str(fe)) from fe
+
+        # Determine schema cleanly while buffering at most infer_schema_rows records
+        header_row: list[str] = []
+        if opts.has_header:
+            hdr_res: list[str] = self._read_next_parsed_row()
+            if len(hdr_res) == 0:
+                # Empty file
+                if opts.explicit_schema is not None:
+                    self._full_schema = opts.explicit_schema
+                else:
+                    self._full_schema = FrameSchema([])
+                self._proj_idx = _resolve_projected_indices(self._full_schema, opts.columns)
+                self._proj_schema = _projected_schema(self._full_schema, self._proj_idx)
+                self._stats.columns_total = self._full_schema.width()
+                self._stats.columns_projected = len(self._proj_idx)
+                return
+            header_row = _resolve_headers(hdr_res, opts.duplicate_headers)
+
+        if opts.explicit_schema is not None:
+            exp_s: FrameSchema = opts.explicit_schema
+            if opts.has_header and len(header_row) != exp_s.width():
+                self.close()
+                raise SchemaError(
+                    "CSV header width " + str(len(header_row)) +
+                    " does not match explicit_schema width " + str(exp_s.width())
+                )
+            self._full_schema = exp_s
+        else:
+            sample_n: int = opts.infer_schema_rows if opts.infer_schema_rows > 0 else 100
+            while len(self._pending_rows) < sample_n:
+                r0: list[str] = self._read_next_parsed_row()
+                if len(r0) == 0:
+                    break
+                self._pending_rows.append(r0)
+            if not opts.has_header:
+                if len(self._pending_rows) == 0:
+                    self._full_schema = FrameSchema([])
+                else:
+                    gen_h: list[str] = []
+                    hi: int = 0
+                    while hi < len(self._pending_rows[0]):
+                        gen_h.append("column_" + str(hi))
+                        hi = hi + 1
+                    header_row = gen_h
+                    self._full_schema = _infer_csv_schema(header_row, self._pending_rows, opts.blank_is_missing, opts.null_values)
+            else:
+                self._full_schema = _infer_csv_schema(header_row, self._pending_rows, opts.blank_is_missing, opts.null_values)
+
+        try:
+            self._proj_idx = _resolve_projected_indices(self._full_schema, opts.columns)
+            self._proj_schema = _projected_schema(self._full_schema, self._proj_idx)
+        except AtlasError as ae:
+            self.close()
+            raise ae
+        self._stats.columns_total = self._full_schema.width()
+        self._stats.columns_projected = len(self._proj_idx)
+
+    def _fill_chunk(self: ColumnarCsvReader) -> bool:
+        if self._eof:
+            return False
+        if self._fr is not None:
+            fr_v: FileReader = self._fr
+            chunk: str = ""
+            try:
+                chunk = fr_v.read_chunk(self._opts.read_chunk_bytes)
+            except FsError as fe:
+                raise CsvImportError("CSV read error on '" + self._path + "': " + str(fe)) from fe
+            if nox.strings.byte_len(chunk) == 0:
+                self._eof = True
+                return False
+            bs: list[int] = nox.bytes.list_from_str(chunk)
+            self._stats.bytes_read = self._stats.bytes_read + len(bs)
+            i: int = 0
+            while i < len(bs):
+                self._byte_buf.append(bs[i])
+                i = i + 1
+            return True
+        if self._mem_pos >= len(self._mem_bytes):
+            self._eof = True
+            return False
+        take_end: int = self._mem_pos + self._opts.read_chunk_bytes
+        if take_end > len(self._mem_bytes):
+            take_end = len(self._mem_bytes)
+        self._stats.bytes_read = self._stats.bytes_read + (take_end - self._mem_pos)
+        j: int = self._mem_pos
+        while j < take_end:
+            self._byte_buf.append(self._mem_bytes[j])
+            j = j + 1
+        self._mem_pos = take_end
+        if self._mem_pos >= len(self._mem_bytes):
+            self._eof = True
+        return True
+
+    def _read_next_parsed_row(self: ColumnarCsvReader) -> list[str]:
+        while True:
+            if self._buf_pos >= 65536:
+                self._byte_buf = self._byte_buf[self._buf_pos:len(self._byte_buf)]
+                self._buf_pos = 0
+            # Ensure initial chunk / strip BOM at offset 0
+            if not self._bom_checked:
+                while len(self._byte_buf) - self._buf_pos < 3 and (not self._eof):
+                    _b: bool = self._fill_chunk()
+                if self._opts.strip_bom and len(self._byte_buf) - self._buf_pos >= 3:
+                    p0: int = self._buf_pos
+                    if self._byte_buf[p0] == 239 and self._byte_buf[p0 + 1] == 187 and self._byte_buf[p0 + 2] == 191:
+                        self._buf_pos = self._buf_pos + 3
+                self._bom_checked = True
+
+            # Scan for complete RFC-4180 record ending at unquoted '\n' or EOF
+            scan: int = self._buf_pos
+            in_q: bool = False
+            found_nl: bool = False
+            while True:
+                while scan < len(self._byte_buf):
+                    if (scan - self._buf_pos) > self._opts.max_line_bytes:
+                        self.close()
+                        raise ResourceLimitError(
+                            "CSV record exceeded max_line_bytes=" + str(self._opts.max_line_bytes)
+                        )
+                    b: int = self._byte_buf[scan]
+                    if b == 34:
+                        if in_q:
+                            if scan + 1 >= len(self._byte_buf) and (not self._eof):
+                                break
+                            if scan + 1 < len(self._byte_buf) and self._byte_buf[scan + 1] == 34:
+                                scan = scan + 2
+                                continue
+                            in_q = False
+                        else:
+                            # Enter quote if at field start (start of record, after delimiter)
+                            at_f_start: bool = (scan == self._buf_pos)
+                            if not at_f_start:
+                                dl: int = len(self._dbytes)
+                                if scan - self._buf_pos >= dl:
+                                    m: bool = True
+                                    di: int = 0
+                                    while di < dl:
+                                        if self._byte_buf[scan - dl + di] != self._dbytes[di]:
+                                            m = False
+                                            break
+                                        di = di + 1
+                                    at_f_start = m
+                            if at_f_start:
+                                in_q = True
+                    elif b == 10 and (not in_q):
+                        found_nl = True
+                        break
+                    scan = scan + 1
+                if found_nl:
+                    break
+                if scan < len(self._byte_buf) and self._byte_buf[scan] == 34:
+                    # Wait for lookahead byte after '"'
+                    if not self._fill_chunk():
+                        in_q = False
+                        scan = scan + 1
+                        continue
+                else:
+                    if not self._fill_chunk():
+                        break
+
+            if self._buf_pos >= len(self._byte_buf) and self._eof:
+                return []
+
+            rec_end: int = scan
+            next_pos: int = (scan + 1) if found_nl else scan
+            if rec_end > self._buf_pos and self._byte_buf[rec_end - 1] == 13:
+                rec_end = rec_end - 1
+            rec_slice: list[int] = self._byte_buf[self._buf_pos:rec_end]
+            self._buf_pos = next_pos
+
+            if len(rec_slice) == 0 and self._opts.skip_blank_lines:
+                if found_nl:
+                    continue
+                if self._eof:
+                    return []
+
+            parsed: list[str] = []
+            ok_q: bool = _parse_csv_record_bytes(rec_slice, self._dbytes, self._opts.strict, parsed)
+            if not ok_q:
+                if self._opts.strict:
+                    self.close()
+                    raise CsvImportError("malformed CSV quotes around row " + str(self._row_no))
+                self._stats.bad_rows = self._stats.bad_rows + 1
+                if self._stats.bad_rows + self._stats.type_errors > self._opts.max_errors:
+                    self.close()
+                    raise ResourceLimitError("permissive CSV error count exceeded max_errors")
+                self._row_no = self._row_no + 1
+                continue
+            return parsed
+        return []
+
+    def schema(self: ColumnarCsvReader) -> FrameSchema:
+        return self._proj_schema
+
+    def full_schema(self: ColumnarCsvReader) -> FrameSchema:
+        return self._full_schema
+
+    def stats(self: ColumnarCsvReader) -> CsvScanStats:
+        return self._stats
+
+    def close(self: ColumnarCsvReader) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._fr is not None:
+            fr_v: FileReader = self._fr
+            fr_v.close()
+        self._mem_bytes = []
+        self._byte_buf = []
+        self._pending_rows = []
+
+    def next_batch(self: ColumnarCsvReader) -> BatchPullResult:
+        if self._closed or self._full_schema.width() == 0:
+            self.close()
+            return BatchPullResult("eos", None)
+        while True:
+            raw_batch: list[list[str]] = []
+            target_n: int = self._opts.batch_rows
+            while len(raw_batch) < target_n and self._pending_pos < len(self._pending_rows):
+                raw_batch.append(self._pending_rows[self._pending_pos])
+                self._pending_pos = self._pending_pos + 1
+            if self._pending_pos >= len(self._pending_rows) and len(self._pending_rows) > 0:
+                self._pending_rows = []
+                self._pending_pos = 0
+            while len(raw_batch) < target_n:
+                r: list[str] = self._read_next_parsed_row()
+                if len(r) == 0:
+                    break
+                raw_batch.append(r)
+
+            if len(raw_batch) == 0:
+                self.close()
+                return BatchPullResult("eos", None)
+
+            bid: int = self._next_batch_id
+            self._next_batch_id = self._next_batch_id + 1
+            rb: RecordBatch = _build_batch_from_raw_rows(
+                self._full_schema, self._proj_idx, self._proj_schema, raw_batch,
+                self._opts.blank_is_missing, self._opts.null_values,
+                self._opts.strict, self._opts.max_errors, self._stats,
+                self._row_no, bid
+            )
+            self._row_no = self._row_no + len(raw_batch)
+            if rb.row_count == 0:
+                continue
+            rt_b: RelTable = rb.to_rel()
+            if self._opts.filter_expr is not None:
+                rt_b = _filter_rel_by_expr(rt_b, self._opts.filter_expr)
+                if rt_b.row_count == 0:
+                    continue
+                rb = RecordBatch(rt_b.schema, rt_b.cols, rt_b.row_count, bid)
+            self._stats.rows_read = self._stats.rows_read + rb.row_count
+            self._stats.batches_emitted = self._stats.batches_emitted + 1
+            return BatchPullResult("batch", rb)
+        return BatchPullResult("eos", None)
+
+def open_csv_batch_reader(path: str, opts: CsvScanOptions | None = None) -> ColumnarCsvReader:
+    use_opts: CsvScanOptions = CsvScanOptions() if opts is None else opts
+    return ColumnarCsvReader(path, use_opts)
+
+def read_csv_frame_with_stats(path: str, opts: CsvScanOptions | None = None) -> CsvReadResult:
+    use_opts: CsvScanOptions = CsvScanOptions() if opts is None else opts
+    rdr: ColumnarCsvReader = open_csv_batch_reader(path, use_opts)
+    chunks: list[RelTable] = []
+    try:
+        while True:
+            res: BatchPullResult = rdr.next_batch()
+            if res.is_eos():
+                break
+            if res.has_batch():
+                chunks.append(res.unwrap().to_rel())
+    finally:
+        rdr.close()
+    rt: RelTable = _concat_rel_batches(chunks, rdr.schema())
+    return CsvReadResult(rt, rdr.stats())
+
+def read_csv_frame(path: str, opts: CsvScanOptions | None = None) -> RelTable:
+    return read_csv_frame_with_stats(path, opts).table
+
+# --- 4. Columnar Streaming NDJSON Scanner (`E2.8.1`) ---
+
+class NdjsonScanOptions:
+    explicit_schema: FrameSchema | None
+    columns: list[str] | None
+    filter_expr: ColExpr | None
+    batch_rows: int
+    read_chunk_bytes: int
+    infer_schema_rows: int
+    skip_blank_lines: bool
+    strict: bool
+    max_errors: int
+    max_line_bytes: int
+    max_decompressed_bytes: int
+    max_compression_ratio: float
+    root_dir: str
+
+    def __init__(
+        self: NdjsonScanOptions,
+        explicit_schema: FrameSchema | None = None,
+        columns: list[str] | None = None,
+        filter_expr: ColExpr | None = None,
+        batch_rows: int = 8192,
+        read_chunk_bytes: int = 65536,
+        infer_schema_rows: int = 1000,
+        skip_blank_lines: bool = True,
+        strict: bool = True,
+        max_errors: int = 100,
+        max_line_bytes: int = 16777216,
+        max_decompressed_bytes: int = 134217728,
+        max_compression_ratio: float = 100.0,
+        root_dir: str = ""
+    ) -> None:
+        if batch_rows <= 0 or read_chunk_bytes <= 0 or max_line_bytes <= 0:
+            raise ShapeError("NdjsonScanOptions batch_rows/read_chunk_bytes/max_line_bytes must be positive")
+        self.explicit_schema = explicit_schema
+        self.columns = columns
+        self.filter_expr = filter_expr
+        self.batch_rows = batch_rows
+        self.read_chunk_bytes = read_chunk_bytes
+        self.infer_schema_rows = infer_schema_rows
+        self.skip_blank_lines = skip_blank_lines
+        self.strict = strict
+        self.max_errors = max_errors
+        self.max_line_bytes = max_line_bytes
+        self.max_decompressed_bytes = max_decompressed_bytes
+        self.max_compression_ratio = max_compression_ratio
+        self.root_dir = root_dir
+
+class NdjsonScanStats:
+    bytes_read: int
+    rows_read: int
+    batches_emitted: int
+    bad_rows: int
+    type_errors: int
+    columns_projected: int
+    columns_total: int
+
+    def __init__(self: NdjsonScanStats) -> None:
+        self.bytes_read = 0
+        self.rows_read = 0
+        self.batches_emitted = 0
+        self.bad_rows = 0
+        self.type_errors = 0
+        self.columns_projected = 0
+        self.columns_total = 0
+
+class NdjsonReadResult:
+    table: RelTable
+    stats: NdjsonScanStats
+
+    def __init__(self: NdjsonReadResult, table: RelTable, stats: NdjsonScanStats) -> None:
+        self.table = table
+        self.stats = stats
+
+def _is_json_exact_int(v: JsonValue) -> bool:
+    if v.kind != 2:
+        return False
+    if len(v.s) > 0 and (not ("." in v.s or "e" in v.s or "E" in v.s)):
+        try:
+            _iv: int = int(v.s)
+            return True
+        except ValueError:
+            return False
+    try:
+        iv2: int = nox.json.as_int(v)
+        return True
+    except JsonError:
+        return False
+
+def _infer_ndjson_schema(objs: list[JsonValue]) -> FrameSchema:
+    col_names: list[str] = []
+    # Track kind per column: 0=unknown/null, 1=bool, 2=int64, 3=float64, 4=utf8
+    col_kinds: dict[str, int] = {}
+    oi: int = 0
+    while oi < len(objs):
+        v: JsonValue = objs[oi]
+        nkeys: int = nox.json.object_len(v)
+        ki: int = 0
+        while ki < nkeys:
+            kn: str = nox.json.object_key(v, ki)
+            kv: JsonValue = nox.json.object_value(v, ki)
+            k_cur: int = 0
+            if kv.kind == 1:
+                k_cur = 1
+            elif kv.kind == 2:
+                k_cur = 2 if _is_json_exact_int(kv) else 3
+            elif kv.kind == 3 or kv.kind == 4 or kv.kind == 5:
+                k_cur = 4
+            if not (kn in col_kinds):
+                col_names.append(kn)
+                col_kinds[kn] = k_cur
+            elif k_cur != 0:
+                prev_k: int = col_kinds[kn]
+                if prev_k == 0:
+                    col_kinds[kn] = k_cur
+                elif prev_k != k_cur:
+                    if (prev_k == 2 and k_cur == 3) or (prev_k == 3 and k_cur == 2):
+                        col_kinds[kn] = 3
+                    else:
+                        col_kinds[kn] = 4
+            ki = ki + 1
+        oi = oi + 1
+
+    fields: list[FrameField] = []
+    ci: int = 0
+    while ci < len(col_names):
+        nm: str = col_names[ci]
+        kc: int = col_kinds[nm]
+        dt: DType = dtype_utf8()
+        if kc == 1:
+            dt = dtype_bool()
+        elif kc == 2:
+            dt = dtype_int64()
+        elif kc == 3:
+            dt = dtype_float64()
+        fields.append(FrameField(nm, dt, True))
+        ci = ci + 1
+    return FrameSchema(fields)
+
+def _append_ndjson_cell(
+    dt: DType,
+    jv: JsonValue,
+    strict: bool,
+    ib: IntColumnBuilder,
+    fb: FloatColumnBuilder,
+    bb: BoolColumnBuilder,
+    ub: Utf8ColumnBuilder,
+    db: DecimalColumnBuilder,
+    row_no: int,
+    col_name: str
+) -> bool:
+    cid: int = dt.id_code()
+    if jv.kind == 0:
+        if cid == 1:
+            bb.append_null()
+        elif cid == 11:
+            fb.append_null()
+        elif cid == 12 or cid == 13:
+            ub.append_null()
+        elif cid == 16:
+            db.append_null()
+        else:
+            ib.append_null()
+        return True
+
+    if cid == 12:
+        if jv.kind == 3:
+            ub.append_str(jv.s)
+        elif jv.kind == 2:
+            ub.append_str(nox.json.number_text(jv))
+        elif jv.kind == 1:
+            ub.append_str("true" if jv.b else "false")
+        else:
+            ub.append_str(nox.json.dump(jv))
+        return True
+
+    if cid == 1:
+        if jv.kind == 1:
+            bb.append_bool(jv.b)
+            return True
+        if strict:
+            raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' expected Bool")
+        bb.append_null()
+        return False
+
+    if cid == 11:
+        if jv.kind == 2:
+            fv: float = jv.n
+            if is_nan(fv) or is_inf(fv):
+                if strict:
+                    raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' non-finite float")
+                fb.append_null()
+                return False
+            fb.append_float(fv)
+            return True
+        if strict:
+            raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' expected number for Float64")
+        fb.append_null()
+        return False
+
+    if cid == 16:
+        try:
+            if jv.kind == 3:
+                db.append_decimal(nox.decimal.parse(jv.s))
+                return True
+            if jv.kind == 2:
+                db.append_decimal(nox.decimal.parse(nox.json.number_text(jv)))
+                return True
+        except Exception as de:
+            if strict:
+                raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' invalid Decimal") from de
+        if strict:
+            raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' expected Decimal string/number")
+        db.append_null()
+        return False
+
+    if cid == 14:
+        if jv.kind == 3:
+            try:
+                ib.append_int(parse_iso_date_days(jv.s))
+                return True
+            except Exception as de2:
+                if strict:
+                    raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' invalid Date: '" + jv.s + "'") from de2
+        if strict:
+            raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' expected Date string")
+        ib.append_null()
+        return False
+
+    if cid == 15:
+        if jv.kind == 3:
+            try:
+                tu_raw: str = dt.time_unit()
+                tu: str = tu_raw if tu_raw != "" else "ms"
+                ib.append_int(parse_iso_datetime_unit(jv.s, tu))
+                return True
+            except Exception as dte:
+                if strict:
+                    raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' invalid DateTime: '" + jv.s + "'") from dte
+        if strict:
+            raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' expected DateTime string")
+        ib.append_null()
+        return False
+
+    if dt.is_signed_int() or (dt.is_unsigned_int() and cid != 9) or cid == 18:
+        if jv.kind == 2:
+            try:
+                iv: int = nox.json.as_int(jv)
+                ib.append_int(iv)
+                return True
+            except JsonError as je:
+                if strict:
+                    raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' invalid exact Int64: " + str(je)) from je
+        if strict:
+            raise JsonImportError("NDJSON line " + str(row_no) + " '" + col_name + "' expected Int64")
+        ib.append_null()
+        return False
+
+    raise UnsupportedFeatureError("NDJSON scan unsupported DType: " + dt.name())
+
+class ColumnarNdjsonReader:
+    _path: str
+    _opts: NdjsonScanOptions
+    _fr: FileReader | None
+    _mem_bytes: list[int]
+    _mem_pos: int
+    _byte_buf: list[int]
+    _buf_pos: int
+    _eof: bool
+    _closed: bool
+    _full_schema: FrameSchema
+    _proj_idx: list[int]
+    _proj_schema: FrameSchema
+    _pending_objs: list[JsonValue]
+    _pending_pos: int
+    _next_batch_id: int
+    _row_no: int
+    _stats: NdjsonScanStats
+
+    def __init__(self: ColumnarNdjsonReader, path: str, opts: NdjsonScanOptions) -> None:
+        safe_path: str = canonicalize_confined_path(opts.root_dir, path)
+        self._path = safe_path
+        self._opts = opts
+        self._fr = None
+        self._mem_bytes = []
+        self._mem_pos = 0
+        self._byte_buf = []
+        self._buf_pos = 0
+        self._eof = False
+        self._closed = False
+        self._pending_objs = []
+        self._pending_pos = 0
+        self._next_batch_id = 0
+        self._row_no = 1
+        self._stats = NdjsonScanStats()
+
+        codec: str = _detect_compression_codec(safe_path)
+        if codec != "none":
+            txt: str = read_compressed_bounded(
+                safe_path, codec, opts.max_decompressed_bytes, opts.max_compression_ratio
+            )
+            self._mem_bytes = nox.bytes.list_from_str(txt)
+            if len(self._mem_bytes) == 0:
+                self._eof = True
+        else:
+            try:
+                self._fr = nox.fs.open_read(safe_path)
+            except FsError as fe:
+                raise JsonImportError("could not open NDJSON file '" + safe_path + "': " + str(fe)) from fe
+
+        if opts.explicit_schema is not None:
+            self._full_schema = opts.explicit_schema
+        else:
+            sample_n: int = opts.infer_schema_rows if opts.infer_schema_rows > 0 else 100
+            while len(self._pending_objs) < sample_n:
+                obj: JsonValue | None = self._read_next_json_obj()
+                if obj is None:
+                    break
+                self._pending_objs.append(obj)
+            self._full_schema = _infer_ndjson_schema(self._pending_objs)
+
+        try:
+            self._proj_idx = _resolve_projected_indices(self._full_schema, opts.columns)
+            self._proj_schema = _projected_schema(self._full_schema, self._proj_idx)
+        except AtlasError as ae:
+            self.close()
+            raise ae
+        self._stats.columns_total = self._full_schema.width()
+        self._stats.columns_projected = len(self._proj_idx)
+
+    def _fill_chunk(self: ColumnarNdjsonReader) -> bool:
+        if self._eof:
+            return False
+        if self._fr is not None:
+            fr_v: FileReader = self._fr
+            chunk: str = ""
+            try:
+                chunk = fr_v.read_chunk(self._opts.read_chunk_bytes)
+            except FsError as fe:
+                raise JsonImportError("NDJSON read error on '" + self._path + "': " + str(fe)) from fe
+            if nox.strings.byte_len(chunk) == 0:
+                self._eof = True
+                return False
+            bs: list[int] = nox.bytes.list_from_str(chunk)
+            self._stats.bytes_read = self._stats.bytes_read + len(bs)
+            i: int = 0
+            while i < len(bs):
+                self._byte_buf.append(bs[i])
+                i = i + 1
+            return True
+        if self._mem_pos >= len(self._mem_bytes):
+            self._eof = True
+            return False
+        take_end: int = self._mem_pos + self._opts.read_chunk_bytes
+        if take_end > len(self._mem_bytes):
+            take_end = len(self._mem_bytes)
+        self._stats.bytes_read = self._stats.bytes_read + (take_end - self._mem_pos)
+        j: int = self._mem_pos
+        while j < take_end:
+            self._byte_buf.append(self._mem_bytes[j])
+            j = j + 1
+        self._mem_pos = take_end
+        if self._mem_pos >= len(self._mem_bytes):
+            self._eof = True
+        return True
+
+    def _read_next_json_obj(self: ColumnarNdjsonReader) -> JsonValue | None:
+        while True:
+            if self._buf_pos >= 65536:
+                self._byte_buf = self._byte_buf[self._buf_pos:len(self._byte_buf)]
+                self._buf_pos = 0
+            scan: int = self._buf_pos
+            found_nl: bool = False
+            while True:
+                while scan < len(self._byte_buf):
+                    if (scan - self._buf_pos) > self._opts.max_line_bytes:
+                        self.close()
+                        raise ResourceLimitError("NDJSON line exceeded max_line_bytes=" + str(self._opts.max_line_bytes))
+                    if self._byte_buf[scan] == 10:
+                        found_nl = True
+                        break
+                    scan = scan + 1
+                if found_nl:
+                    break
+                if not self._fill_chunk():
+                    break
+
+            if self._buf_pos >= len(self._byte_buf) and self._eof:
+                return None
+
+            line_end: int = scan
+            next_pos: int = (scan + 1) if found_nl else scan
+            if line_end > self._buf_pos and self._byte_buf[line_end - 1] == 13:
+                line_end = line_end - 1
+            lbytes: list[int] = self._byte_buf[self._buf_pos:line_end]
+            self._buf_pos = next_pos
+
+            if len(lbytes) == 0 and self._opts.skip_blank_lines:
+                if found_nl or self._eof:
+                    continue
+
+            line_str: str = nox.strings.trim(_decode_utf8_bytes(lbytes, self._opts.strict))
+            if line_str == "" and self._opts.skip_blank_lines:
+                continue
+
+            cur_ln: int = self._row_no
+            self._row_no = self._row_no + 1
+            try:
+                jv: JsonValue = nox.json.parse(line_str)
+                if not nox.json.is_object(jv):
+                    raise JsonImportError("NDJSON line " + str(cur_ln) + " must be a JSON object")
+                return jv
+            except Exception as je:
+                if self._opts.strict:
+                    self.close()
+                    raise JsonImportError("invalid NDJSON at line " + str(cur_ln) + ": " + str(je)) from je
+                self._stats.bad_rows = self._stats.bad_rows + 1
+                if self._stats.bad_rows + self._stats.type_errors > self._opts.max_errors:
+                    self.close()
+                    raise ResourceLimitError("permissive NDJSON errors exceeded max_errors=" + str(self._opts.max_errors))
+                continue
+        return None
+
+    def schema(self: ColumnarNdjsonReader) -> FrameSchema:
+        return self._proj_schema
+
+    def full_schema(self: ColumnarNdjsonReader) -> FrameSchema:
+        return self._full_schema
+
+    def stats(self: ColumnarNdjsonReader) -> NdjsonScanStats:
+        return self._stats
+
+    def close(self: ColumnarNdjsonReader) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._fr is not None:
+            fr_v: FileReader = self._fr
+            fr_v.close()
+        self._mem_bytes = []
+        self._byte_buf = []
+        self._pending_objs = []
+
+    def next_batch(self: ColumnarNdjsonReader) -> BatchPullResult:
+        if self._closed or self._full_schema.width() == 0:
+            self.close()
+            return BatchPullResult("eos", None)
+        while True:
+            objs: list[JsonValue] = []
+            target_n: int = self._opts.batch_rows
+            while len(objs) < target_n and self._pending_pos < len(self._pending_objs):
+                objs.append(self._pending_objs[self._pending_pos])
+                self._pending_pos = self._pending_pos + 1
+            if self._pending_pos >= len(self._pending_objs) and len(self._pending_objs) > 0:
+                self._pending_objs = []
+                self._pending_pos = 0
+            while len(objs) < target_n:
+                ov: JsonValue | None = self._read_next_json_obj()
+                if ov is None:
+                    break
+                objs.append(ov)
+
+            if len(objs) == 0:
+                self.close()
+                return BatchPullResult("eos", None)
+
+            nrows: int = len(objs)
+            pcols: int = len(self._proj_idx)
+            ibs: list[IntColumnBuilder] = []
+            fbs: list[FloatColumnBuilder] = []
+            bbs: list[BoolColumnBuilder] = []
+            ubs: list[Utf8ColumnBuilder] = []
+            dbs: list[DecimalColumnBuilder] = []
+            pks: list[str] = []
+            dts: list[DType] = []
+
+            j: int = 0
+            while j < pcols:
+                f: FrameField = self._proj_schema.field_at(j)
+                dt: DType = f.dtype()
+                dts.append(dt)
+                pk: str = dt.physical_kind()
+                pks.append(pk)
+                ibs.append(IntColumnBuilder(dt if pk == "int64" else dtype_int64(), nrows if pk == "int64" else 0))
+                fbs.append(FloatColumnBuilder(nrows if pk == "float64" else 0))
+                bbs.append(BoolColumnBuilder(nrows if pk == "bitpack" else 0))
+                ubs.append(Utf8ColumnBuilder(nrows if pk == "utf8_offsets" else 0, False))
+                dbs.append(DecimalColumnBuilder(dt if pk == "decimal" else dtype_decimal(18, 0), nrows if pk == "decimal" else 0))
+                j = j + 1
+
+            r: int = 0
+            while r < nrows:
+                ov2: JsonValue = objs[r]
+                c: int = 0
+                while c < pcols:
+                    cname: str = self._proj_schema.field_at(c).name()
+                    kv: JsonValue = nox.json.get_or_null(ov2, cname)
+                    ok_j: bool = _append_ndjson_cell(
+                        dts[c], kv, self._opts.strict,
+                        ibs[c], fbs[c], bbs[c], ubs[c], dbs[c],
+                        r + 1, cname
+                    )
+                    if not ok_j:
+                        self._stats.type_errors = self._stats.type_errors + 1
+                        if self._stats.bad_rows + self._stats.type_errors > self._opts.max_errors:
+                            self.close()
+                            raise ResourceLimitError("permissive NDJSON errors exceeded max_errors")
+                    c = c + 1
+                r = r + 1
+
+            out_cols: list[Series] = []
+            k: int = 0
+            while k < pcols:
+                nm: str = self._proj_schema.field_at(k).name()
+                dtk: DType = dts[k]
+                pkk: str = pks[k]
+                if pkk == "int64":
+                    out_cols.append(series_from_chunked(nm, ChunkedArray(dtk, [ibs[k].finish()]).rechunk(default_chunk_rows())))
+                elif pkk == "float64":
+                    out_cols.append(series_from_chunked(nm, ChunkedArray(dtype_float64(), [fbs[k].finish()]).rechunk(default_chunk_rows())))
+                elif pkk == "bitpack":
+                    out_cols.append(series_from_chunked(nm, ChunkedArray(dtk, [bbs[k].finish()]).rechunk(default_chunk_rows())))
+                elif pkk == "utf8_offsets":
+                    out_cols.append(series_from_chunked(nm, ChunkedArray(dtype_utf8(), [ubs[k].finish()]).rechunk(default_chunk_rows())))
+                else:
+                    out_cols.append(series_from_chunked(nm, ChunkedArray(dtk, [dbs[k].finish()]).rechunk(default_chunk_rows())))
+                k = k + 1
+
+            bid: int = self._next_batch_id
+            self._next_batch_id = self._next_batch_id + 1
+            rt_b: RelTable = RelTable(self._proj_schema, out_cols, nrows)
+            if self._opts.filter_expr is not None:
+                rt_b = _filter_rel_by_expr(rt_b, self._opts.filter_expr)
+                if rt_b.row_count == 0:
+                    continue
+            rb: RecordBatch = RecordBatch(rt_b.schema, rt_b.cols, rt_b.row_count, bid)
+            self._stats.rows_read = self._stats.rows_read + rb.row_count
+            self._stats.batches_emitted = self._stats.batches_emitted + 1
+            return BatchPullResult("batch", rb)
+        return BatchPullResult("eos", None)
+
+def open_ndjson_batch_reader(path: str, opts: NdjsonScanOptions | None = None) -> ColumnarNdjsonReader:
+    use_opts: NdjsonScanOptions = NdjsonScanOptions() if opts is None else opts
+    return ColumnarNdjsonReader(path, use_opts)
+
+def read_ndjson_frame_with_stats(path: str, opts: NdjsonScanOptions | None = None) -> NdjsonReadResult:
+    use_opts: NdjsonScanOptions = NdjsonScanOptions() if opts is None else opts
+    rdr: ColumnarNdjsonReader = open_ndjson_batch_reader(path, use_opts)
+    chunks: list[RelTable] = []
+    try:
+        while True:
+            res: BatchPullResult = rdr.next_batch()
+            if res.is_eos():
+                break
+            if res.has_batch():
+                chunks.append(res.unwrap().to_rel())
+    finally:
+        rdr.close()
+    rt: RelTable = _concat_rel_batches(chunks, rdr.schema())
+    return NdjsonReadResult(rt, rdr.stats())
+
+def read_ndjson_frame(path: str, opts: NdjsonScanOptions | None = None) -> RelTable:
+    return read_ndjson_frame_with_stats(path, opts).table
+
+# --- 5. Streaming Batched Sinks (`E2.8.3` — temp + rename, overwrite opt-in, multi-part) ---
+
+class CsvSinkOptions:
+    delimiter: str
+    include_header: bool
+    null_value: str
+    safe_spreadsheet: bool
+    overwrite: bool
+    max_rows_per_file: int
+    root_dir: str
+
+    def __init__(
+        self: CsvSinkOptions,
+        delimiter: str = ",",
+        include_header: bool = True,
+        null_value: str = "",
+        safe_spreadsheet: bool = False,
+        overwrite: bool = False,
+        max_rows_per_file: int = 0,
+        root_dir: str = ""
+    ) -> None:
+        if len(delimiter) == 0:
+            raise CsvImportError("CsvSinkOptions delimiter cannot be empty")
+        if max_rows_per_file < 0:
+            raise ShapeError("max_rows_per_file cannot be negative")
+        self.delimiter = delimiter
+        self.include_header = include_header
+        self.null_value = null_value
+        self.safe_spreadsheet = safe_spreadsheet
+        self.overwrite = overwrite
+        self.max_rows_per_file = max_rows_per_file
+        self.root_dir = root_dir
+
+class NdjsonSinkOptions:
+    nan_policy: str          # "error" | "null"
+    decimal_as_string: bool
+    omit_nulls: bool
+    overwrite: bool
+    max_rows_per_file: int
+    root_dir: str
+
+    def __init__(
+        self: NdjsonSinkOptions,
+        nan_policy: str = "error",
+        decimal_as_string: bool = True,
+        omit_nulls: bool = False,
+        overwrite: bool = False,
+        max_rows_per_file: int = 0,
+        root_dir: str = ""
+    ) -> None:
+        if nan_policy != "error" and nan_policy != "null":
+            raise JsonImportError("NdjsonSinkOptions nan_policy must be 'error' or 'null'")
+        if max_rows_per_file < 0:
+            raise ShapeError("max_rows_per_file cannot be negative")
+        self.nan_policy = nan_policy
+        self.decimal_as_string = decimal_as_string
+        self.omit_nulls = omit_nulls
+        self.overwrite = overwrite
+        self.max_rows_per_file = max_rows_per_file
+        self.root_dir = root_dir
+
+class SinkReport:
+    files_written: list[str]
+    rows_written: int
+    bytes_written: int
+    batches_written: int
+    used_full_collect_fallback: bool
+
+    def __init__(self: SinkReport) -> None:
+        self.files_written = []
+        self.rows_written = 0
+        self.bytes_written = 0
+        self.batches_written = 0
+        self.used_full_collect_fallback = False
+
+def _escape_spreadsheet_cell(val: str) -> str:
+    if len(val) == 0:
+        return val
+    c0: str = val[0]
+    cr: str = nox.strings.char_from_byte(13)
+    if c0 == "=" or c0 == "+" or c0 == "-" or c0 == "@" or c0 == "\t" or c0 == cr:
+        return "'" + val
+    return val
+
+def _format_csv_field(val: str, delim: str, safe_spreadsheet: bool) -> str:
+    s: str = _escape_spreadsheet_cell(val) if safe_spreadsheet else val
+    cr: str = nox.strings.char_from_byte(13)
+    needs_q: bool = nox.strings.contains(s, delim) or nox.strings.contains(s, "\"") or nox.strings.contains(s, "\n") or nox.strings.contains(s, cr)
+    if not needs_q:
+        return s
+    escaped: str = s.replace("\"", "\"\"")
+    return "\"" + escaped + "\""
+
+def _format_cell_text(s: Series, row: int, null_token: str) -> str:
+    if s.is_null(row):
+        return null_token
+    dt: DType = s.dtype()
+    cid: int = dt.id_code()
+    if cid == 1:
+        return "true" if s.get_bool(row) else "false"
+    if cid == 11:
+        return str(s.get_float(row))
+    if cid == 12:
+        return s.get_str(row)
+    if cid == 13:
+        return _hex_from_u8s(s.get_bytes(row))
+    if cid == 14:
+        return format_iso_date(s.get_int(row))
+    if cid == 15:
+        tu_raw: str = dt.time_unit()
+        tu: str = tu_raw if tu_raw != "" else "ms"
+        return format_iso_datetime_utc(s.get_int(row), tu)
+    if cid == 16:
+        return str(s.get_decimal(row))
+    return str(s.get_int(row))
+
+def _part_file_path(base_path: str, part_idx: int, ext: str, multi_part: bool) -> str:
+    if not multi_part:
+        return base_path
+    # Zero-padded 5-digit index: part-00000.<ext>
+    num_s: str = str(part_idx)
+    while len(num_s) < 5:
+        num_s = "0" + num_s
+    stem: str = base_path
+    if ext != "" and nox.strings.ends_with(base_path, ext):
+        stem = base_path[0:len(base_path) - len(ext)]
+    return stem + ".part-" + num_s + ext
+
+class CsvBatchWriter:
+    _base_path: str
+    _opts: CsvSinkOptions
+    _multi_part: bool
+    _part_idx: int
+    _cur_target: str
+    _cur_tmp: str
+    _fw: FileWriter | None
+    _rows_in_part: int
+    _schema: FrameSchema | None
+    _finished: bool
+    _aborted: bool
+    _report: SinkReport
+
+    def __init__(self: CsvBatchWriter, path: str, opts: CsvSinkOptions | None = None) -> None:
+        use_opts: CsvSinkOptions = CsvSinkOptions() if opts is None else opts
+        self._base_path = canonicalize_confined_path(use_opts.root_dir, path)
+        self._opts = use_opts
+        self._multi_part = use_opts.max_rows_per_file > 0
+        self._part_idx = 0
+        self._cur_target = ""
+        self._cur_tmp = ""
+        self._fw = None
+        self._rows_in_part = 0
+        self._schema = None
+        self._finished = False
+        self._aborted = False
+        self._report = SinkReport()
+
+    def _open_part(self: CsvBatchWriter, schema: FrameSchema) -> None:
+        target: str = _part_file_path(self._base_path, self._part_idx, ".csv", self._multi_part)
+        if (not self._opts.overwrite) and nox.fs.exists(target):
+            raise CsvImportError("destination file already exists (overwrite=False): '" + target + "'")
+        tmp: str = target + ".atlas-tmp"
+        fw: FileWriter = nox.fs.open_write(tmp)
+        self._cur_target = target
+        self._cur_tmp = tmp
+        self._fw = fw
+        self._rows_in_part = 0
+        if self._opts.include_header and schema.width() > 0:
+            hdr_parts: list[str] = []
+            i: int = 0
+            while i < schema.width():
+                hdr_parts.append(_format_csv_field(schema.field_at(i).name(), self._opts.delimiter, self._opts.safe_spreadsheet))
+                i = i + 1
+            line: str = nox.strings.join(hdr_parts, self._opts.delimiter) + "\n"
+            fw.write(line)
+            self._report.bytes_written = self._report.bytes_written + nox.strings.byte_len(line)
+
+    def _commit_part(self: CsvBatchWriter) -> None:
+        if self._fw is None:
+            return
+        fw: FileWriter = self._fw
+        fw.close()
+        self._fw = None
+        nox.fs.rename(self._cur_tmp, self._cur_target)
+        self._report.files_written.append(self._cur_target)
+        self._cur_target = ""
+        self._cur_tmp = ""
+        self._part_idx = self._part_idx + 1
+
+    def write_batch(self: CsvBatchWriter, batch: RecordBatch) -> None:
+        if self._finished or self._aborted:
+            raise CsvImportError("cannot write to finished/aborted CsvBatchWriter")
+        cur_s: FrameSchema | None = self._schema
+        if cur_s == None:
+            self._schema = batch.schema
+        else:
+            if not cur_s.equals(batch.schema):
+                raise SchemaError("CsvBatchWriter batch schema mismatch")
+
+        if self._fw is None:
+            self._open_part(batch.schema)
+
+        ncols: int = len(batch.cols)
+        delim: str = self._opts.delimiter
+        null_tok: str = self._opts.null_value
+        safe_s: bool = self._opts.safe_spreadsheet
+        max_r: int = self._opts.max_rows_per_file
+
+        lines: list[str] = []
+        r: int = 0
+        while r < batch.row_count:
+            if max_r > 0 and self._rows_in_part >= max_r:
+                if len(lines) > 0:
+                    fw_a: FileWriter | None = self._fw
+                    if fw_a != None:
+                        chunk_txt: str = nox.strings.join(lines, "")
+                        fw_a.write(chunk_txt)
+                        self._report.bytes_written = self._report.bytes_written + nox.strings.byte_len(chunk_txt)
+                        lines = []
+                self._commit_part()
+                self._open_part(batch.schema)
+            row_fields: list[str] = []
+            c: int = 0
+            while c < ncols:
+                cell_t: str = _format_cell_text(batch.cols[c], r, null_tok)
+                row_fields.append(_format_csv_field(cell_t, delim, safe_s))
+                c = c + 1
+            lines.append(nox.strings.join(row_fields, delim) + "\n")
+            self._rows_in_part = self._rows_in_part + 1
+            self._report.rows_written = self._report.rows_written + 1
+            if len(lines) >= 256:
+                fw_b: FileWriter | None = self._fw
+                if fw_b != None:
+                    chunk_txt2: str = nox.strings.join(lines, "")
+                    fw_b.write(chunk_txt2)
+                    self._report.bytes_written = self._report.bytes_written + nox.strings.byte_len(chunk_txt2)
+                    lines = []
+            r = r + 1
+
+        if len(lines) > 0:
+            fw_c: FileWriter | None = self._fw
+            if fw_c != None:
+                chunk_txt3: str = nox.strings.join(lines, "")
+                fw_c.write(chunk_txt3)
+                self._report.bytes_written = self._report.bytes_written + nox.strings.byte_len(chunk_txt3)
+        self._report.batches_written = self._report.batches_written + 1
+
+    def finish(self: CsvBatchWriter) -> SinkReport:
+        if self._aborted:
+            raise CsvImportError("cannot finish aborted CsvBatchWriter")
+        if self._finished:
+            return self._report
+        if self._fw is None and self._schema is not None:
+            self._open_part(self._schema)
+        self._commit_part()
+        self._finished = True
+        return self._report
+
+    def abort(self: CsvBatchWriter) -> None:
+        if self._aborted or self._finished:
+            return
+        self._aborted = True
+        if self._fw is not None:
+            self._fw.close()
+            self._fw = None
+        if self._cur_tmp != "" and nox.fs.exists(self._cur_tmp):
+            nox.fs.remove_file(self._cur_tmp)
+        self._cur_tmp = ""
+        self._cur_target = ""
+
+def _format_ndjson_scalar(s: Series, row: int, opts: NdjsonSinkOptions) -> str:
+    if s.is_null(row):
+        return "null"
+    dt: DType = s.dtype()
+    cid: int = dt.id_code()
+    if cid == 1:
+        return "true" if s.get_bool(row) else "false"
+    if cid == 11:
+        fv: float = s.get_float(row)
+        if is_nan(fv) or is_inf(fv):
+            if opts.nan_policy == "null":
+                return "null"
+            raise JsonImportError("NDJSON sink cannot encode non-finite float with nan_policy='error'")
+        return nox.json.dump_number(fv)
+    if cid == 12:
+        return nox.json.dump_string(s.get_str(row))
+    if cid == 13:
+        return nox.json.dump_string(_hex_from_u8s(s.get_bytes(row)))
+    if cid == 14:
+        return nox.json.dump_string(format_iso_date(s.get_int(row)))
+    if cid == 15:
+        tu_raw: str = dt.time_unit()
+        tu: str = tu_raw if tu_raw != "" else "ms"
+        return nox.json.dump_string(format_iso_datetime_utc(s.get_int(row), tu))
+    if cid == 16:
+        ds: str = str(s.get_decimal(row))
+        return nox.json.dump_string(ds) if opts.decimal_as_string else ds
+    # Int8..64 / UInt8..64 / Duration exact integer literal (preserves > 2^53)
+    return str(s.get_int(row))
+
+class NdjsonBatchWriter:
+    _base_path: str
+    _opts: NdjsonSinkOptions
+    _multi_part: bool
+    _part_idx: int
+    _cur_target: str
+    _cur_tmp: str
+    _fw: FileWriter | None
+    _rows_in_part: int
+    _schema: FrameSchema | None
+    _finished: bool
+    _aborted: bool
+    _report: SinkReport
+
+    def __init__(self: NdjsonBatchWriter, path: str, opts: NdjsonSinkOptions | None = None) -> None:
+        use_opts: NdjsonSinkOptions = NdjsonSinkOptions() if opts is None else opts
+        self._base_path = canonicalize_confined_path(use_opts.root_dir, path)
+        self._opts = use_opts
+        self._multi_part = use_opts.max_rows_per_file > 0
+        self._part_idx = 0
+        self._cur_target = ""
+        self._cur_tmp = ""
+        self._fw = None
+        self._rows_in_part = 0
+        self._schema = None
+        self._finished = False
+        self._aborted = False
+        self._report = SinkReport()
+
+    def _open_part(self: NdjsonBatchWriter) -> None:
+        target: str = _part_file_path(self._base_path, self._part_idx, ".ndjson", self._multi_part)
+        if (not self._opts.overwrite) and nox.fs.exists(target):
+            raise JsonImportError("destination file already exists (overwrite=False): '" + target + "'")
+        tmp: str = target + ".atlas-tmp"
+        fw: FileWriter = nox.fs.open_write(tmp)
+        self._cur_target = target
+        self._cur_tmp = tmp
+        self._fw = fw
+        self._rows_in_part = 0
+
+    def _commit_part(self: NdjsonBatchWriter) -> None:
+        if self._fw is None:
+            return
+        fw: FileWriter = self._fw
+        fw.close()
+        self._fw = None
+        nox.fs.rename(self._cur_tmp, self._cur_target)
+        self._report.files_written.append(self._cur_target)
+        self._cur_target = ""
+        self._cur_tmp = ""
+        self._part_idx = self._part_idx + 1
+
+    def write_batch(self: NdjsonBatchWriter, batch: RecordBatch) -> None:
+        if self._finished or self._aborted:
+            raise JsonImportError("cannot write to finished/aborted NdjsonBatchWriter")
+        cur_s: FrameSchema | None = self._schema
+        if cur_s == None:
+            self._schema = batch.schema
+        else:
+            if not cur_s.equals(batch.schema):
+                raise SchemaError("NdjsonBatchWriter batch schema mismatch")
+        if self._fw is None:
+            self._open_part()
+
+        ncols: int = len(batch.cols)
+        qkeys: list[str] = []
+        k: int = 0
+        while k < ncols:
+            qkeys.append(nox.json.dump_string(batch.schema.field_at(k).name()) + ":")
+            k = k + 1
+
+        max_r: int = self._opts.max_rows_per_file
+        lines: list[str] = []
+        r: int = 0
+        while r < batch.row_count:
+            if max_r > 0 and self._rows_in_part >= max_r:
+                if len(lines) > 0:
+                    fw_a: FileWriter | None = self._fw
+                    if fw_a != None:
+                        chunk_txt: str = nox.strings.join(lines, "")
+                        fw_a.write(chunk_txt)
+                        self._report.bytes_written = self._report.bytes_written + nox.strings.byte_len(chunk_txt)
+                        lines = []
+                self._commit_part()
+                self._open_part()
+            kv_parts: list[str] = []
+            c: int = 0
+            while c < ncols:
+                col_c: Series = batch.cols[c]
+                if not (self._opts.omit_nulls and col_c.is_null(r)):
+                    kv_parts.append(qkeys[c] + _format_ndjson_scalar(col_c, r, self._opts))
+                c = c + 1
+            lines.append("{" + nox.strings.join(kv_parts, ",") + "}\n")
+            self._rows_in_part = self._rows_in_part + 1
+            self._report.rows_written = self._report.rows_written + 1
+            if len(lines) >= 256:
+                fw_b: FileWriter | None = self._fw
+                if fw_b != None:
+                    chunk_txt2: str = nox.strings.join(lines, "")
+                    fw_b.write(chunk_txt2)
+                    self._report.bytes_written = self._report.bytes_written + nox.strings.byte_len(chunk_txt2)
+                    lines = []
+            r = r + 1
+
+        if len(lines) > 0:
+            fw_c: FileWriter | None = self._fw
+            if fw_c != None:
+                chunk_txt3: str = nox.strings.join(lines, "")
+                fw_c.write(chunk_txt3)
+                self._report.bytes_written = self._report.bytes_written + nox.strings.byte_len(chunk_txt3)
+        self._report.batches_written = self._report.batches_written + 1
+
+    def finish(self: NdjsonBatchWriter) -> SinkReport:
+        if self._aborted:
+            raise JsonImportError("cannot finish aborted NdjsonBatchWriter")
+        if self._finished:
+            return self._report
+        if self._fw is None:
+            self._open_part()
+        self._commit_part()
+        self._finished = True
+        return self._report
+
+    def abort(self: NdjsonBatchWriter) -> None:
+        if self._aborted or self._finished:
+            return
+        self._aborted = True
+        if self._fw is not None:
+            self._fw.close()
+            self._fw = None
+        if self._cur_tmp != "" and nox.fs.exists(self._cur_tmp):
+            nox.fs.remove_file(self._cur_tmp)
+        self._cur_tmp = ""
+        self._cur_target = ""
+
+def write_csv_frame(rt: RelTable, path: str, opts: CsvSinkOptions | None = None) -> SinkReport:
+    w: CsvBatchWriter = CsvBatchWriter(path, opts)
+    try:
+        w.write_batch(RecordBatch(rt.schema, rt.cols, rt.row_count, 0))
+        return w.finish()
+    except Exception as e:
+        w.abort()
+        raise e
+
+def write_ndjson_frame(rt: RelTable, path: str, opts: NdjsonSinkOptions | None = None) -> SinkReport:
+    w: NdjsonBatchWriter = NdjsonBatchWriter(path, opts)
+    try:
+        w.write_batch(RecordBatch(rt.schema, rt.cols, rt.row_count, 0))
+        return w.finish()
+    except Exception as e:
+        w.abort()
+        raise e
+
+def sink_csv_batches(batches: list[RecordBatch], path: str, opts: CsvSinkOptions | None = None) -> SinkReport:
+    w: CsvBatchWriter = CsvBatchWriter(path, opts)
+    try:
+        i: int = 0
+        while i < len(batches):
+            w.write_batch(batches[i])
+            i = i + 1
+        return w.finish()
+    except Exception as e:
+        w.abort()
+        raise e
+
+def sink_ndjson_batches(batches: list[RecordBatch], path: str, opts: NdjsonSinkOptions | None = None) -> SinkReport:
+    w: NdjsonBatchWriter = NdjsonBatchWriter(path, opts)
+    try:
+        i: int = 0
+        while i < len(batches):
+            w.write_batch(batches[i])
+            i = i + 1
+        return w.finish()
+    except Exception as e:
+        w.abort()
+        raise e

@@ -22,6 +22,7 @@ from stats import stat_mean, stat_median, stat_variance, stat_std, stat_sum, sta
 import join
 import window
 import reshape
+import df_frame
 
 class Table:
     schema: Schema
@@ -578,6 +579,9 @@ class Table:
     def pivot_table(self: Table, index_col: str, columns_col: str, values_col: str,
                     agg_func: str = "mean") -> Table:
         return reshape.pivot_table(self, index_col, columns_col, values_col, agg_func)
+
+    def to_frame(self: Table) -> df_frame.DataFrame:
+        return df_frame.dataframe_from_table(self)
 
 def create_table(s: Schema, rows: list[list[Cell]]) -> Table:
     return Table(s, rows)

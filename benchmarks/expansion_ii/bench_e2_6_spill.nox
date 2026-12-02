@@ -1,0 +1,218 @@
+# benchmarks/expansion_ii/bench_e2_6_spill.nox
+# E2.6 Out-of-Core Spill Benchmark:
+# Compares In-Memory baseline vs Out-of-Core Spill (input > 2x logical budget) across:
+# 1) External Sort
+# 2) Partitioned GroupBy (uniform + 95% single hot-key skew)
+# 3) Partitioned Grace Hash Join
+# Records elapsed_ns, peak_tracked_bytes, spill_bytes, spill_files, logical_in_bytes, and checksum parity.
+
+import nox.os
+import nox.fs
+import nox.path
+import nox.tempfile
+import nox.time
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8,
+    FrameField, FrameSchema, Series, RelTable, GroupAggSpec,
+    series_ints, series_floats, series_strs,
+    df_kernels, df_groupby, df_relational,
+    ExecutionOptions, QueryContext, BatchSink,
+    SpillConfig,
+    external_sort_rel, external_group_by_rel, external_join_rel
+)
+
+def _rm_dir_b(p: str) -> None:
+    if not nox.fs.exists(p):
+        return
+    if nox.fs.is_dir(p):
+        ents: list[str] = nox.fs.read_dir(p)
+        i: int = 0
+        while i < len(ents):
+            _rm_dir_b(nox.path.safe_join(p, ents[i]))
+            i = i + 1
+        nox.fs.remove_dir(p)
+    else:
+        nox.fs.remove_file(p)
+
+def _rel_logical_bytes(rt: RelTable) -> int:
+    tot: int = 0
+    i: int = 0
+    while i < len(rt.cols):
+        tot = tot + rt.cols[i].logical_bytes()
+        i = i + 1
+    return tot
+
+def _mk_sort_gb_rel(n: int, skew: bool) -> RelTable:
+    grps: list[str] = [""] * n
+    vals: list[int] = [0] * n
+    scores: list[float] = [0.0] * n
+    ids: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        if skew and (i % 20) != 0:
+            grps[i] = "HOT_PARTITION_KEY_01"
+        else:
+            grps[i] = "K_" + str((i * 13) % 64) + "_payload"
+        vals[i] = ((i * 29) % 1000) + 1
+        scores[i] = float((i * 17) % 250) * 0.5
+        ids[i] = i
+        i = i + 1
+    fs: FrameSchema = FrameSchema([
+        FrameField("grp", dtype_utf8(), False),
+        FrameField("val", dtype_int64(), False),
+        FrameField("score", dtype_float64(), False),
+        FrameField("id", dtype_int64(), False)
+    ])
+    return RelTable(
+        fs,
+        [series_strs("grp", grps), series_ints("val", vals), series_floats("score", scores), series_ints("id", ids)],
+        n
+    )
+
+def _checksum_sort(rt: RelTable) -> int:
+    s_id: Series = rt.cols[3]
+    s_v: Series = rt.cols[1]
+    h: int = 17
+    i: int = 0
+    while i < rt.row_count:
+        h = (h * 131 + s_id.get_int(i) + s_v.get_int(i) * 7) % 1000000007
+        i = i + 1
+    return h
+
+def _checksum_gb(rt: RelTable) -> int:
+    s_cnt: Series = rt.cols[1]
+    s_sum: Series = rt.cols[2]
+    tot: int = 0
+    i: int = 0
+    while i < rt.row_count:
+        tot = (tot * 131 + s_cnt.get_int(i) + s_sum.get_int(i)) % 1000000007
+        i = i + 1
+    return tot
+
+def _run_sort(n: int, spill: bool) -> None:
+    rt: RelTable = _mk_sort_gb_rel(n, False)
+    in_b: int = _rel_logical_bytes(rt)
+    root: str = nox.tempfile.mkdtemp("atlas_b_srt_", "")
+    try:
+        scfg: SpillConfig = SpillConfig(root, 536870912, 512, 64, 8, False)
+        bgt: int = (in_b // 3) if spill else (in_b * 4 + 1048576)
+        opts: ExecutionOptions = ExecutionOptions(bgt, 0, 0, 0, 0, 1, 2048)
+        mode: str = "sort_spill" if spill else "sort_inmem"
+
+        r: int = 0
+        while r < 4:
+            ctx: QueryContext = QueryContext(opts, 100 + r)
+            t0: int = nox.time.monotonic_ns()
+            res: RelTable = external_sort_rel(rt, ["grp", "val"], [True, False], False, ctx, scfg, 4)
+            t1: int = nox.time.monotonic_ns()
+            chk: int = _checksum_sort(res)
+            if r >= 1:
+                print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(in_b) + "|" + str(bgt) + "|" + str(ctx.metrics.peak_memory_bytes) + "|" + str(ctx.metrics.spill_bytes) + "|" + str(ctx.metrics.spill_files) + "|" + str(chk))
+            ctx.close()
+            r = r + 1
+    finally:
+        _rm_dir_b(root)
+
+def _run_gb(n: int, skew: bool, spill: bool) -> None:
+    rt: RelTable = _mk_sort_gb_rel(n, skew)
+    in_b: int = _rel_logical_bytes(rt)
+    root: str = nox.tempfile.mkdtemp("atlas_b_gb_", "")
+    specs: list[GroupAggSpec] = [
+        GroupAggSpec("count", "", "cnt"),
+        GroupAggSpec("sum", "val", "val_sum"),
+        GroupAggSpec("mean", "score", "score_mean")
+    ]
+    try:
+        scfg: SpillConfig = SpillConfig(root, 536870912, 512, 64, 8, False)
+        bgt: int = (in_b // 3) if spill else (in_b * 4 + 1048576)
+        opts: ExecutionOptions = ExecutionOptions(bgt, 0, 0, 0, 0, 1, 2048)
+        mode: str = ("gb_skew" if skew else "gb") + ("_spill" if spill else "_inmem")
+
+        r: int = 0
+        while r < 4:
+            ctx: QueryContext = QueryContext(opts, 200 + r)
+            t0: int = nox.time.monotonic_ns()
+            res: RelTable = external_group_by_rel(rt, ["grp"], specs, False, True, 0, "exact", ctx, scfg)
+            t1: int = nox.time.monotonic_ns()
+            chk: int = _checksum_gb(res)
+            if r >= 1:
+                print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(in_b) + "|" + str(bgt) + "|" + str(ctx.metrics.peak_memory_bytes) + "|" + str(ctx.metrics.spill_bytes) + "|" + str(ctx.metrics.spill_files) + "|" + str(chk))
+            ctx.close()
+            r = r + 1
+    finally:
+        _rm_dir_b(root)
+
+def _run_join(n: int, spill: bool) -> None:
+    lk: list[int] = [0] * n
+    lv: list[str] = [""] * n
+    rk: list[int] = [0] * n
+    rv: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        lk[i] = i
+        lv[i] = "left_row_" + str(i % 100) + "_pad"
+        rk[i] = (i * 7 + 3) % n
+        rv[i] = (i * 11) % 1000
+        i = i + 1
+    left: RelTable = RelTable(
+        FrameSchema([FrameField("id", dtype_int64(), False), FrameField("l_s", dtype_utf8(), False)]),
+        [series_ints("id", lk), series_strs("l_s", lv)],
+        n
+    )
+    right: RelTable = RelTable(
+        FrameSchema([FrameField("id", dtype_int64(), False), FrameField("r_v", dtype_int64(), False)]),
+        [series_ints("id", rk), series_ints("r_v", rv)],
+        n
+    )
+    in_b: int = _rel_logical_bytes(left) + _rel_logical_bytes(right)
+    root: str = nox.tempfile.mkdtemp("atlas_b_jn_", "")
+    try:
+        scfg: SpillConfig = SpillConfig(root, 536870912, 512, 64, 8, False)
+        bgt: int = (in_b // 3) if spill else (in_b * 4 + 1048576)
+        opts: ExecutionOptions = ExecutionOptions(bgt, 0, 0, 0, 0, 1, 2048)
+        mode: str = "join_spill" if spill else "join_inmem"
+
+        r: int = 0
+        while r < 4:
+            ctx: QueryContext = QueryContext(opts, 300 + r)
+            t0: int = nox.time.monotonic_ns()
+            res: RelTable = external_join_rel(left, right, ["id"], ["id"], "inner", "_r", False, "many_to_many", 0, False, ctx, scfg, None)
+            t1: int = nox.time.monotonic_ns()
+            chk: int = (res.row_count * 1000003 + res.cols[2].sum_int()) % 1000000007
+            if r >= 1:
+                print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(in_b) + "|" + str(bgt) + "|" + str(ctx.metrics.peak_memory_bytes) + "|" + str(ctx.metrics.spill_bytes) + "|" + str(ctx.metrics.spill_files) + "|" + str(chk))
+            ctx.close()
+            r = r + 1
+    finally:
+        _rm_dir_b(root)
+
+def _parse_int_arg_b(idx: int, default_v: int) -> int:
+    if nox.os.arg_count() > idx:
+        return int(nox.os.arg(idx))
+    return default_v
+
+def run_e2_6() -> None:
+    mode: str = "sort_spill"
+    if nox.os.arg_count() >= 2:
+        mode = nox.os.arg(1)
+    n: int = _parse_int_arg_b(2, 20000)
+
+    if mode == "sort_inmem":
+        _run_sort(n, False)
+    elif mode == "sort_spill":
+        _run_sort(n, True)
+    elif mode == "gb_inmem":
+        _run_gb(n, False, False)
+    elif mode == "gb_spill":
+        _run_gb(n, False, True)
+    elif mode == "gb_skew_inmem":
+        _run_gb(n, True, False)
+    elif mode == "gb_skew_spill":
+        _run_gb(n, True, True)
+    elif mode == "join_inmem":
+        _run_join(n, False)
+    elif mode == "join_spill":
+        _run_join(n, True)
+
+run_e2_6()

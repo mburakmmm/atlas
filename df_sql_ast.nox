@@ -1,0 +1,1097 @@
+# df_sql_ast.nox — Expansion II E2.11 Pure-Nox SQL Tokenizer & Recursive-Descent Parser (atlas_sql_v1).
+# 100% --profile freestanding & wasm32-wasi portable (zero eval, zero I/O, zero native deps).
+
+__all__: list[str] = [
+    "SqlLimits", "SqlToken", "SqlExpr", "SqlSelectItem", "SqlTableRef",
+    "SqlJoin", "SqlOrderItem", "SqlCte", "SqlSelect", "SqlQuery",
+    "tokenize_sql", "parse_sql_query"
+]
+
+import nox.strings
+import errors
+from errors import SqlError, ResourceLimitError
+
+class SqlLimits:
+    max_sql_bytes: int
+    max_tokens: int
+    max_depth: int
+    max_params: int
+    max_ctes: int
+    max_joins: int
+    max_in_items: int
+
+    def __init__(
+        self: SqlLimits,
+        max_sql_bytes: int = 65536,
+        max_tokens: int = 4096,
+        max_depth: int = 32,
+        max_params: int = 256,
+        max_ctes: int = 16,
+        max_joins: int = 16,
+        max_in_items: int = 256
+    ) -> None:
+        if max_sql_bytes <= 0 or max_tokens <= 0 or max_depth <= 0 or max_params <= 0:
+            raise SqlError("SqlLimits bounds must be positive")
+        self.max_sql_bytes = max_sql_bytes
+        self.max_tokens = max_tokens
+        self.max_depth = max_depth
+        self.max_params = max_params
+        self.max_ctes = max_ctes
+        self.max_joins = max_joins
+        self.max_in_items = max_in_items
+
+class SqlToken:
+    kind: str    # "IDENT" | "QIDENT" | "KW" | "INT" | "FLOAT" | "STR" | "PARAM_POS" | "PARAM_NAME" | "OP" | "PUNCT" | "EOF"
+    text: str
+    line: int
+    col: int
+
+    def __init__(self: SqlToken, kind: str, text: str, line: int, col: int) -> None:
+        self.kind = kind
+        self.text = text
+        self.line = line
+        self.col = col
+
+def _is_alpha_or_us(ch: str) -> bool:
+    return (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ch == "_"
+
+def _is_digit(ch: str) -> bool:
+    return ch >= "0" and ch <= "9"
+
+def _is_alnum_or_us(ch: str) -> bool:
+    return _is_alpha_or_us(ch) or _is_digit(ch)
+
+def _is_ws(ch: str) -> bool:
+    return ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
+
+def _is_keyword(up: str) -> bool:
+    return (
+        up == "SELECT" or up == "FROM" or up == "WHERE" or up == "GROUP" or up == "BY"
+        or up == "HAVING" or up == "ORDER" or up == "ASC" or up == "DESC"
+        or up == "NULLS" or up == "FIRST" or up == "LAST" or up == "LIMIT" or up == "OFFSET"
+        or up == "AS" or up == "DISTINCT" or up == "ALL" or up == "UNION"
+        or up == "WITH" or up == "RECURSIVE"
+        or up == "JOIN" or up == "INNER" or up == "LEFT" or up == "RIGHT" or up == "FULL"
+        or up == "OUTER" or up == "CROSS" or up == "SEMI" or up == "ANTI" or up == "ON" or up == "USING"
+        or up == "AND" or up == "OR" or up == "NOT" or up == "IS" or up == "NULL"
+        or up == "TRUE" or up == "FALSE" or up == "IN" or up == "BETWEEN" or up == "LIKE" or up == "ILIKE"
+        or up == "CASE" or up == "WHEN" or up == "THEN" or up == "ELSE" or up == "END"
+        or up == "CAST" or up == "OVER" or up == "PARTITION"
+    )
+
+def _is_forbidden_stmt_kw(up: str) -> bool:
+    return (
+        up == "INSERT" or up == "UPDATE" or up == "DELETE" or up == "DROP"
+        or up == "CREATE" or up == "ALTER" or up == "TRUNCATE"
+        or up == "BEGIN" or up == "COMMIT" or up == "ROLLBACK" or up == "SAVEPOINT"
+        or up == "PRAGMA" or up == "ATTACH" or up == "DETACH" or up == "COPY"
+        or up == "EXEC" or up == "EXECUTE" or up == "CALL" or up == "LOAD"
+        or up == "SET" or up == "GRANT" or up == "REVOKE" or up == "MERGE" or up == "REPLACE"
+        or up == "VACUUM" or up == "ANALYZE" or up == "EXPLAIN"
+    )
+
+def _is_forbidden_fn(low: str) -> bool:
+    return (
+        low == "read_csv" or low == "read_csv_auto" or low == "read_parquet"
+        or low == "read_json" or low == "read_ndjson" or low == "read_ipc"
+        or low == "read_text" or low == "scan_csv" or low == "scan_parquet"
+        or low == "glob" or low == "http_get" or low == "fetch"
+        or low == "eval" or low == "exec" or low == "system" or low == "shell"
+        or low == "load_extension" or low == "install_extension"
+    )
+
+def _tok_err(msg: str, line: int, col: int) -> SqlError:
+    return SqlError(msg + " (at line " + str(line) + ", col " + str(col) + ")")
+
+def tokenize_sql(sql: str, limits: SqlLimits | None = None) -> list[SqlToken]:
+    lim: SqlLimits = SqlLimits() if limits == None else limits
+    if nox.strings.byte_len(sql) > lim.max_sql_bytes:
+        raise ResourceLimitError("SQL query exceeds max_sql_bytes=" + str(lim.max_sql_bytes))
+    n: int = len(sql)
+    toks: list[SqlToken] = []
+    i: int = 0
+    line: int = 1
+    col: int = 1
+    pos_idx: int = 1
+
+    while i < n:
+        ch: str = sql[i]
+        if _is_ws(ch):
+            if ch == "\n":
+                line = line + 1
+                col = 1
+            else:
+                col = col + 1
+            i = i + 1
+            continue
+
+        # Line comment -- ...
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i = i + 2
+            col = col + 2
+            while i < n and sql[i] != "\n":
+                i = i + 1
+                col = col + 1
+            continue
+
+        # Block comment /* ... */
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            sl: int = line
+            sc: int = col
+            i = i + 2
+            col = col + 2
+            closed: bool = False
+            while i + 1 < n:
+                if sql[i] == "*" and sql[i + 1] == "/":
+                    i = i + 2
+                    col = col + 2
+                    closed = True
+                    break
+                if sql[i] == "\n":
+                    line = line + 1
+                    col = 1
+                else:
+                    col = col + 1
+                i = i + 1
+            if not closed:
+                raise _tok_err("unterminated block comment", sl, sc)
+            continue
+
+        if len(toks) >= lim.max_tokens:
+            raise ResourceLimitError("SQL token count exceeds max_tokens=" + str(lim.max_tokens))
+
+        # Single-quoted string literal ('...' with '' escape)
+        if ch == "'":
+            sl2: int = line
+            sc2: int = col
+            i = i + 1
+            col = col + 1
+            parts: list[str] = []
+            closed2: bool = False
+            while i < n:
+                c2: str = sql[i]
+                if c2 == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        parts.append("'")
+                        i = i + 2
+                        col = col + 2
+                        continue
+                    i = i + 1
+                    col = col + 1
+                    closed2 = True
+                    break
+                parts.append(c2)
+                if c2 == "\n":
+                    line = line + 1
+                    col = 1
+                else:
+                    col = col + 1
+                i = i + 1
+            if not closed2:
+                raise _tok_err("unterminated string literal", sl2, sc2)
+            toks.append(SqlToken("STR", nox.strings.join(parts, ""), sl2, sc2))
+            continue
+
+        # Double-quoted or backtick identifier
+        if ch == "\"" or ch == "`":
+            qchar: str = ch
+            sl3: int = line
+            sc3: int = col
+            i = i + 1
+            col = col + 1
+            qparts: list[str] = []
+            qclosed: bool = False
+            while i < n:
+                c3: str = sql[i]
+                if c3 == qchar:
+                    if i + 1 < n and sql[i + 1] == qchar:
+                        qparts.append(qchar)
+                        i = i + 2
+                        col = col + 2
+                        continue
+                    i = i + 1
+                    col = col + 1
+                    qclosed = True
+                    break
+                qparts.append(c3)
+                col = col + 1
+                i = i + 1
+            if not qclosed:
+                raise _tok_err("unterminated quoted identifier", sl3, sc3)
+            qname: str = nox.strings.join(qparts, "")
+            if qname == "":
+                raise _tok_err("empty quoted identifier", sl3, sc3)
+            toks.append(SqlToken("QIDENT", qname, sl3, sc3))
+            continue
+
+        # Positional parameter ? or $N
+        if ch == "?":
+            toks.append(SqlToken("PARAM_POS", str(pos_idx), line, col))
+            pos_idx = pos_idx + 1
+            i = i + 1
+            col = col + 1
+            continue
+        if ch == "$":
+            sc4: int = col
+            i = i + 1
+            col = col + 1
+            dstart: int = i
+            while i < n and _is_digit(sql[i]):
+                i = i + 1
+                col = col + 1
+            if i == dstart:
+                raise _tok_err("invalid positional parameter '$'", line, sc4)
+            pnum: int = int(sql[dstart:i])
+            if pnum <= 0:
+                raise _tok_err("positional parameter index must be >= 1", line, sc4)
+            toks.append(SqlToken("PARAM_POS", str(pnum), line, sc4))
+            continue
+
+        # Named parameter :name
+        if ch == ":":
+            sc5: int = col
+            i = i + 1
+            col = col + 1
+            if i >= n or (not _is_alpha_or_us(sql[i])):
+                raise _tok_err("invalid named parameter ':'", line, sc5)
+            nstart: int = i
+            while i < n and _is_alnum_or_us(sql[i]):
+                i = i + 1
+                col = col + 1
+            toks.append(SqlToken("PARAM_NAME", sql[nstart:i], line, sc5))
+            continue
+
+        # Numeric literal (INT / FLOAT)
+        if _is_digit(ch):
+            sc6: int = col
+            num_start: int = i
+            is_flt: bool = False
+            while i < n and _is_digit(sql[i]):
+                i = i + 1
+                col = col + 1
+            if i < n and sql[i] == "." and i + 1 < n and _is_digit(sql[i + 1]):
+                is_flt = True
+                i = i + 1
+                col = col + 1
+                while i < n and _is_digit(sql[i]):
+                    i = i + 1
+                    col = col + 1
+            if i < n and (sql[i] == "e" or sql[i] == "E"):
+                is_flt = True
+                i = i + 1
+                col = col + 1
+                if i < n and (sql[i] == "+" or sql[i] == "-"):
+                    i = i + 1
+                    col = col + 1
+                if i >= n or (not _is_digit(sql[i])):
+                    raise _tok_err("invalid numeric exponent", line, sc6)
+                while i < n and _is_digit(sql[i]):
+                    i = i + 1
+                    col = col + 1
+            toks.append(SqlToken("FLOAT" if is_flt else "INT", sql[num_start:i], line, sc6))
+            continue
+
+        # Identifier or keyword
+        if _is_alpha_or_us(ch):
+            sc7: int = col
+            id_start: int = i
+            while i < n and _is_alnum_or_us(sql[i]):
+                i = i + 1
+                col = col + 1
+            raw_id: str = sql[id_start:i]
+            up_id: str = nox.strings.upper(raw_id)
+            if _is_keyword(up_id):
+                toks.append(SqlToken("KW", up_id, line, sc7))
+            else:
+                toks.append(SqlToken("IDENT", raw_id, line, sc7))
+            continue
+
+        # Two-char operators
+        if i + 1 < n:
+            two: str = sql[i:i + 2]
+            if two == "!=" or two == "<>" or two == "<=" or two == ">=" or two == "||":
+                toks.append(SqlToken("OP", two, line, col))
+                i = i + 2
+                col = col + 2
+                continue
+
+        # Single-char operators & punctuation
+        if ch == "=" or ch == "<" or ch == ">" or ch == "+" or ch == "-" or ch == "*" or ch == "/" or ch == "%":
+            toks.append(SqlToken("OP", ch, line, col))
+            i = i + 1
+            col = col + 1
+            continue
+        if ch == "(" or ch == ")" or ch == "," or ch == "." or ch == ";":
+            toks.append(SqlToken("PUNCT", ch, line, col))
+            i = i + 1
+            col = col + 1
+            continue
+
+        raise _tok_err("unexpected character '" + ch + "'", line, col)
+
+    toks.append(SqlToken("EOF", "", line, col))
+    return toks
+
+# --- AST Data Structures ---
+
+class SqlExpr:
+    kind: str       # "col" | "int" | "float" | "bool" | "str" | "null" | "param_pos" | "param_name" | "bin" | "unary" | "call" | "cast" | "case" | "in_list" | "in_subq" | "between" | "window" | "star"
+    op: str
+    name: str
+    table_ref: str
+    lit_i: int
+    lit_f: float
+    lit_b: bool
+    lit_s: str
+    args: list[SqlExpr]
+    negated: bool
+    distinct: bool
+    part_by: list[SqlExpr]
+    order_by: list[SqlOrderItem]
+    subquery: SqlQuery | None
+    line: int
+    col: int
+
+    def __init__(self: SqlExpr, kind: str, line: int = 1, col: int = 1) -> None:
+        self.kind = kind
+        self.op = ""
+        self.name = ""
+        self.table_ref = ""
+        self.lit_i = 0
+        self.lit_f = 0.0
+        self.lit_b = False
+        self.lit_s = ""
+        self.args = []
+        self.negated = False
+        self.distinct = False
+        self.part_by = []
+        self.order_by = []
+        self.subquery = None
+        self.line = line
+        self.col = col
+
+class SqlSelectItem:
+    expr: SqlExpr
+    alias: str
+
+    def __init__(self: SqlSelectItem, expr: SqlExpr, alias: str = "") -> None:
+        self.expr = expr
+        self.alias = alias
+
+class SqlTableRef:
+    kind: str    # "table" | "subquery"
+    name: str
+    alias: str
+    subquery: SqlQuery | None
+    line: int
+    col: int
+
+    def __init__(self: SqlTableRef, kind: str, name: str, alias: str, subq: SqlQuery | None, line: int, col: int) -> None:
+        self.kind = kind
+        self.name = name
+        self.alias = alias
+        self.subquery = subq
+        self.line = line
+        self.col = col
+
+class SqlJoin:
+    how: str     # "inner" | "left" | "right" | "full" | "cross" | "semi" | "anti"
+    right: SqlTableRef
+    on_expr: SqlExpr | None
+    using_cols: list[str]
+
+    def __init__(self: SqlJoin, how: str, right: SqlTableRef, on_expr: SqlExpr | None, using_cols: list[str]) -> None:
+        self.how = how
+        self.right = right
+        self.on_expr = on_expr
+        self.using_cols = using_cols
+
+class SqlOrderItem:
+    expr: SqlExpr
+    ascending: bool
+    nulls_first: bool
+    has_nulls_spec: bool
+
+    def __init__(self: SqlOrderItem, expr: SqlExpr, ascending: bool, nulls_first: bool, has_nulls_spec: bool) -> None:
+        self.expr = expr
+        self.ascending = ascending
+        self.nulls_first = nulls_first
+        self.has_nulls_spec = has_nulls_spec
+
+class SqlCte:
+    name: str
+    query: SqlQuery
+
+    def __init__(self: SqlCte, name: str, query: SqlQuery) -> None:
+        self.name = name
+        self.query = query
+
+class SqlSelect:
+    distinct: bool
+    items: list[SqlSelectItem]
+    from_ref: SqlTableRef | None
+    joins: list[SqlJoin]
+    where_expr: SqlExpr | None
+    group_by: list[SqlExpr]
+    having_expr: SqlExpr | None
+    order_by: list[SqlOrderItem]
+    limit_val: int
+    offset_val: int
+
+    def __init__(self: SqlSelect) -> None:
+        self.distinct = False
+        self.items = []
+        self.from_ref = None
+        self.joins = []
+        self.where_expr = None
+        self.group_by = []
+        self.having_expr = None
+        self.order_by = []
+        self.limit_val = -1
+        self.offset_val = 0
+
+class SqlQuery:
+    ctes: list[SqlCte]
+    branches: list[SqlSelect]
+    union_all: list[bool]       # len == len(branches) - 1
+    order_by: list[SqlOrderItem]
+    limit_val: int
+    offset_val: int
+
+    def __init__(self: SqlQuery) -> None:
+        self.ctes = []
+        self.branches = []
+        self.union_all = []
+        self.order_by = []
+        self.limit_val = -1
+        self.offset_val = 0
+
+# --- Recursive-Descent Parser ---
+
+class _SqlParser:
+    toks: list[SqlToken]
+    pos: int
+    limits: SqlLimits
+    depth: int
+
+    def __init__(self: _SqlParser, toks: list[SqlToken], limits: SqlLimits) -> None:
+        self.toks = toks
+        self.pos = 0
+        self.limits = limits
+        self.depth = 0
+
+    def cur(self: _SqlParser) -> SqlToken:
+        return self.toks[self.pos]
+
+    def peek_at(self: _SqlParser, offset: int) -> SqlToken:
+        idx: int = self.pos + offset
+        if idx >= len(self.toks):
+            return self.toks[len(self.toks) - 1]
+        return self.toks[idx]
+
+    def advance(self: _SqlParser) -> SqlToken:
+        t: SqlToken = self.toks[self.pos]
+        if t.kind != "EOF":
+            self.pos = self.pos + 1
+        return t
+
+    def err(self: _SqlParser, msg: str) -> SqlError:
+        t: SqlToken = self.cur()
+        return SqlError(msg + " near '" + t.text + "' (at line " + str(t.line) + ", col " + str(t.col) + ")")
+
+    def match_kw(self: _SqlParser, kw: str) -> bool:
+        t: SqlToken = self.cur()
+        if t.kind == "KW" and t.text == kw:
+            self.pos = self.pos + 1
+            return True
+        return False
+
+    def match_op(self: _SqlParser, op: str) -> bool:
+        t: SqlToken = self.cur()
+        if t.kind == "OP" and t.text == op:
+            self.pos = self.pos + 1
+            return True
+        return False
+
+    def match_punct(self: _SqlParser, p: str) -> bool:
+        t: SqlToken = self.cur()
+        if t.kind == "PUNCT" and t.text == p:
+            self.pos = self.pos + 1
+            return True
+        return False
+
+    def expect_kw(self: _SqlParser, kw: str) -> SqlToken:
+        t: SqlToken = self.cur()
+        if t.kind == "KW" and t.text == kw:
+            self.pos = self.pos + 1
+            return t
+        raise self.err("expected keyword " + kw)
+
+    def expect_punct(self: _SqlParser, p: str) -> SqlToken:
+        t: SqlToken = self.cur()
+        if t.kind == "PUNCT" and t.text == p:
+            self.pos = self.pos + 1
+            return t
+        raise self.err("expected '" + p + "'")
+
+    def expect_ident(self: _SqlParser) -> str:
+        t: SqlToken = self.cur()
+        if t.kind == "IDENT" or t.kind == "QIDENT":
+            self.pos = self.pos + 1
+            return t.text
+        raise self.err("expected identifier")
+
+    def _enter_depth(self: _SqlParser) -> None:
+        self.depth = self.depth + 1
+        if self.depth > self.limits.max_depth:
+            raise ResourceLimitError("SQL expression/query nesting exceeds max_depth=" + str(self.limits.max_depth))
+
+    def _exit_depth(self: _SqlParser) -> None:
+        self.depth = self.depth - 1
+
+    def parse_query(self: _SqlParser) -> SqlQuery:
+        self._enter_depth()
+        q: SqlQuery = SqlQuery()
+        t0: SqlToken = self.cur()
+        if t0.kind == "IDENT" or t0.kind == "KW":
+            up0: str = nox.strings.upper(t0.text)
+            if _is_forbidden_stmt_kw(up0):
+                raise self.err("unauthorized/read-only violation: statement '" + up0 + "' is forbidden")
+
+        if self.match_kw("WITH"):
+            if self.match_kw("RECURSIVE"):
+                raise self.err("WITH RECURSIVE is not supported in atlas_sql_v1")
+            while True:
+                if len(q.ctes) >= self.limits.max_ctes:
+                    raise ResourceLimitError("CTE count exceeds max_ctes")
+                cname: str = self.expect_ident()
+                self.expect_kw("AS")
+                self.expect_punct("(")
+                cq: SqlQuery = self.parse_query()
+                self.expect_punct(")")
+                q.ctes.append(SqlCte(cname, cq))
+                if not self.match_punct(","):
+                    break
+
+        q.branches.append(self.parse_select())
+        while self.match_kw("UNION"):
+            is_all: bool = False
+            if self.match_kw("ALL"):
+                is_all = True
+            elif self.match_kw("DISTINCT"):
+                is_all = False
+            q.union_all.append(is_all)
+            q.branches.append(self.parse_select())
+
+        # Trailing ORDER BY / LIMIT / OFFSET on UNION query (belongs to UNION, not last branch)
+        if len(q.branches) > 1:
+            last_b: SqlSelect = q.branches[len(q.branches) - 1]
+            if len(last_b.order_by) > 0:
+                q.order_by = last_b.order_by
+                last_b.order_by = []
+            if last_b.limit_val >= 0:
+                q.limit_val = last_b.limit_val
+                last_b.limit_val = -1
+            if last_b.offset_val > 0:
+                q.offset_val = last_b.offset_val
+                last_b.offset_val = 0
+            if self.match_kw("ORDER"):
+                self.expect_kw("BY")
+                q.order_by = self.parse_order_list()
+            if self.match_kw("LIMIT"):
+                q.limit_val = self.parse_nonneg_int()
+            if self.match_kw("OFFSET"):
+                q.offset_val = self.parse_nonneg_int()
+        self._exit_depth()
+        return q
+
+    def parse_nonneg_int(self: _SqlParser) -> int:
+        t: SqlToken = self.cur()
+        if t.kind != "INT":
+            raise self.err("expected non-negative integer")
+        self.pos = self.pos + 1
+        return int(t.text)
+
+    def parse_select(self: _SqlParser) -> SqlSelect:
+        self.expect_kw("SELECT")
+        sel: SqlSelect = SqlSelect()
+        if self.match_kw("DISTINCT"):
+            sel.distinct = True
+        elif self.match_kw("ALL"):
+            sel.distinct = False
+
+        # Select list
+        while True:
+            sel.items.append(self.parse_select_item())
+            if not self.match_punct(","):
+                break
+
+        if self.match_kw("FROM"):
+            sel.from_ref = self.parse_table_ref()
+            while self._starts_join():
+                if len(sel.joins) >= self.limits.max_joins:
+                    raise ResourceLimitError("JOIN count exceeds max_joins")
+                sel.joins.append(self.parse_join())
+
+        if self.match_kw("WHERE"):
+            sel.where_expr = self.parse_expr()
+
+        if self.match_kw("GROUP"):
+            self.expect_kw("BY")
+            while True:
+                sel.group_by.append(self.parse_expr())
+                if not self.match_punct(","):
+                    break
+
+        if self.match_kw("HAVING"):
+            sel.having_expr = self.parse_expr()
+
+        # Branch-level ORDER BY / LIMIT / OFFSET (if not immediately followed by UNION)
+        if not (self.cur().kind == "KW" and self.cur().text == "UNION"):
+            if self.match_kw("ORDER"):
+                self.expect_kw("BY")
+                sel.order_by = self.parse_order_list()
+            if self.match_kw("LIMIT"):
+                sel.limit_val = self.parse_nonneg_int()
+            if self.match_kw("OFFSET"):
+                sel.offset_val = self.parse_nonneg_int()
+        return sel
+
+    def parse_select_item(self: _SqlParser) -> SqlSelectItem:
+        if self.match_op("*"):
+            st: SqlExpr = SqlExpr("star", self.cur().line, self.cur().col)
+            return SqlSelectItem(st, "")
+        e: SqlExpr = self.parse_expr()
+        alias: str = ""
+        if self.match_kw("AS"):
+            alias = self.expect_ident()
+        elif self.cur().kind == "IDENT" or self.cur().kind == "QIDENT":
+            alias = self.expect_ident()
+        return SqlSelectItem(e, alias)
+
+    def parse_table_ref(self: _SqlParser) -> SqlTableRef:
+        t: SqlToken = self.cur()
+        if self.match_punct("("):
+            sub: SqlQuery = self.parse_query()
+            self.expect_punct(")")
+            alias: str = ""
+            if self.match_kw("AS"):
+                alias = self.expect_ident()
+            elif self.cur().kind == "IDENT" or self.cur().kind == "QIDENT":
+                alias = self.expect_ident()
+            if alias == "":
+                alias = "__subq"
+            return SqlTableRef("subquery", alias, alias, sub, t.line, t.col)
+        tname: str = self.expect_ident()
+        if self.match_punct("("):
+            raise self.err("table-valued / file functions are forbidden in SQL: '" + tname + "'")
+        alias2: str = tname
+        if self.match_kw("AS"):
+            alias2 = self.expect_ident()
+        elif self.cur().kind == "IDENT" or self.cur().kind == "QIDENT":
+            alias2 = self.expect_ident()
+        return SqlTableRef("table", tname, alias2, None, t.line, t.col)
+
+    def _starts_join(self: _SqlParser) -> bool:
+        t: SqlToken = self.cur()
+        if t.kind != "KW":
+            return False
+        return (
+            t.text == "JOIN" or t.text == "INNER" or t.text == "LEFT"
+            or t.text == "RIGHT" or t.text == "FULL" or t.text == "CROSS"
+            or t.text == "SEMI" or t.text == "ANTI"
+        )
+
+    def parse_join(self: _SqlParser) -> SqlJoin:
+        how: str = "inner"
+        if self.match_kw("INNER"):
+            self.expect_kw("JOIN")
+            how = "inner"
+        elif self.match_kw("CROSS"):
+            self.expect_kw("JOIN")
+            how = "cross"
+        elif self.match_kw("LEFT"):
+            if self.match_kw("SEMI"):
+                self.expect_kw("JOIN")
+                how = "semi"
+            elif self.match_kw("ANTI"):
+                self.expect_kw("JOIN")
+                how = "anti"
+            else:
+                _o: bool = self.match_kw("OUTER")
+                self.expect_kw("JOIN")
+                how = "left"
+        elif self.match_kw("RIGHT"):
+            _o2: bool = self.match_kw("OUTER")
+            self.expect_kw("JOIN")
+            how = "right"
+        elif self.match_kw("FULL"):
+            _o3: bool = self.match_kw("OUTER")
+            self.expect_kw("JOIN")
+            how = "full"
+        elif self.match_kw("SEMI"):
+            self.expect_kw("JOIN")
+            how = "semi"
+        elif self.match_kw("ANTI"):
+            self.expect_kw("JOIN")
+            how = "anti"
+        else:
+            self.expect_kw("JOIN")
+            how = "inner"
+
+        rhs: SqlTableRef = self.parse_table_ref()
+        on_e: SqlExpr | None = None
+        ucols: list[str] = []
+        if how != "cross":
+            if self.match_kw("ON"):
+                on_e = self.parse_expr()
+            elif self.match_kw("USING"):
+                self.expect_punct("(")
+                while True:
+                    ucols.append(self.expect_ident())
+                    if not self.match_punct(","):
+                        break
+                self.expect_punct(")")
+            else:
+                raise self.err("JOIN requires ON or USING clause")
+        return SqlJoin(how, rhs, on_e, ucols)
+
+    def parse_order_list(self: _SqlParser) -> list[SqlOrderItem]:
+        out: list[SqlOrderItem] = []
+        while True:
+            e: SqlExpr = self.parse_expr()
+            asc: bool = True
+            if self.match_kw("ASC"):
+                asc = True
+            elif self.match_kw("DESC"):
+                asc = False
+            nf: bool = False
+            hns: bool = False
+            if self.match_kw("NULLS"):
+                hns = True
+                if self.match_kw("FIRST"):
+                    nf = True
+                elif self.match_kw("LAST"):
+                    nf = False
+                else:
+                    raise self.err("expected FIRST or LAST after NULLS")
+            out.append(SqlOrderItem(e, asc, nf, hns))
+            if not self.match_punct(","):
+                break
+        return out
+
+    def parse_expr(self: _SqlParser) -> SqlExpr:
+        self._enter_depth()
+        res: SqlExpr = self.parse_or()
+        self._exit_depth()
+        return res
+
+    def parse_or(self: _SqlParser) -> SqlExpr:
+        left: SqlExpr = self.parse_and()
+        while self.match_kw("OR"):
+            right: SqlExpr = self.parse_and()
+            b: SqlExpr = SqlExpr("bin", left.line, left.col)
+            b.op = "OR"
+            b.args = [left, right]
+            left = b
+        return left
+
+    def parse_and(self: _SqlParser) -> SqlExpr:
+        left: SqlExpr = self.parse_not()
+        while self.match_kw("AND"):
+            right: SqlExpr = self.parse_not()
+            b: SqlExpr = SqlExpr("bin", left.line, left.col)
+            b.op = "AND"
+            b.args = [left, right]
+            left = b
+        return left
+
+    def parse_not(self: _SqlParser) -> SqlExpr:
+        if self.match_kw("NOT"):
+            t: SqlToken = self.cur()
+            ch: SqlExpr = self.parse_not()
+            u: SqlExpr = SqlExpr("unary", t.line, t.col)
+            u.op = "NOT"
+            u.args = [ch]
+            return u
+        return self.parse_cmp()
+
+    def parse_cmp(self: _SqlParser) -> SqlExpr:
+        left: SqlExpr = self.parse_add()
+        # IS [NOT] NULL
+        if self.match_kw("IS"):
+            neg: bool = self.match_kw("NOT")
+            self.expect_kw("NULL")
+            u: SqlExpr = SqlExpr("unary", left.line, left.col)
+            u.op = "IS_NOT_NULL" if neg else "IS_NULL"
+            u.args = [left]
+            return u
+
+        # [NOT] IN / BETWEEN / LIKE / ILIKE
+        neg2: bool = False
+        if self.cur().kind == "KW" and self.cur().text == "NOT":
+            nxt: SqlToken = self.peek_at(1)
+            if nxt.kind == "KW" and (nxt.text == "IN" or nxt.text == "BETWEEN" or nxt.text == "LIKE" or nxt.text == "ILIKE"):
+                _n: SqlToken = self.advance()
+                neg2 = True
+
+        if self.match_kw("IN"):
+            self.expect_punct("(")
+            if self.cur().kind == "KW" and (self.cur().text == "SELECT" or self.cur().text == "WITH"):
+                subq: SqlQuery = self.parse_query()
+                self.expect_punct(")")
+                ins: SqlExpr = SqlExpr("in_subq", left.line, left.col)
+                ins.args = [left]
+                ins.subquery = subq
+                ins.negated = neg2
+                return ins
+            items: list[SqlExpr] = [left]
+            while True:
+                if len(items) - 1 >= self.limits.max_in_items:
+                    raise ResourceLimitError("IN list exceeds max_in_items")
+                items.append(self.parse_expr())
+                if not self.match_punct(","):
+                    break
+            self.expect_punct(")")
+            inl: SqlExpr = SqlExpr("in_list", left.line, left.col)
+            inl.args = items
+            inl.negated = neg2
+            return inl
+
+        if self.match_kw("BETWEEN"):
+            lo: SqlExpr = self.parse_add()
+            self.expect_kw("AND")
+            hi: SqlExpr = self.parse_add()
+            bw: SqlExpr = SqlExpr("between", left.line, left.col)
+            bw.args = [left, lo, hi]
+            bw.negated = neg2
+            return bw
+
+        if self.match_kw("LIKE"):
+            pat: SqlExpr = self.parse_add()
+            lk: SqlExpr = SqlExpr("bin", left.line, left.col)
+            lk.op = "LIKE"
+            lk.args = [left, pat]
+            lk.negated = neg2
+            return lk
+
+        if self.match_kw("ILIKE"):
+            pat2: SqlExpr = self.parse_add()
+            ilk: SqlExpr = SqlExpr("bin", left.line, left.col)
+            ilk.op = "ILIKE"
+            ilk.args = [left, pat2]
+            ilk.negated = neg2
+            return ilk
+
+        t: SqlToken = self.cur()
+        if t.kind == "OP" and (t.text == "=" or t.text == "!=" or t.text == "<>" or t.text == "<" or t.text == "<=" or t.text == ">" or t.text == ">="):
+            self.pos = self.pos + 1
+            right: SqlExpr = self.parse_add()
+            cmp_e: SqlExpr = SqlExpr("bin", left.line, left.col)
+            cmp_e.op = "!=" if t.text == "<>" else t.text
+            cmp_e.args = [left, right]
+            return cmp_e
+        return left
+
+    def parse_add(self: _SqlParser) -> SqlExpr:
+        left: SqlExpr = self.parse_mul()
+        while True:
+            t: SqlToken = self.cur()
+            if t.kind == "OP" and (t.text == "+" or t.text == "-" or t.text == "||"):
+                self.pos = self.pos + 1
+                right: SqlExpr = self.parse_mul()
+                b: SqlExpr = SqlExpr("bin", left.line, left.col)
+                b.op = t.text
+                b.args = [left, right]
+                left = b
+            else:
+                break
+        return left
+
+    def parse_mul(self: _SqlParser) -> SqlExpr:
+        left: SqlExpr = self.parse_unary()
+        while True:
+            t: SqlToken = self.cur()
+            if t.kind == "OP" and (t.text == "*" or t.text == "/" or t.text == "%"):
+                self.pos = self.pos + 1
+                right: SqlExpr = self.parse_unary()
+                b: SqlExpr = SqlExpr("bin", left.line, left.col)
+                b.op = t.text
+                b.args = [left, right]
+                left = b
+            else:
+                break
+        return left
+
+    def parse_unary(self: _SqlParser) -> SqlExpr:
+        t: SqlToken = self.cur()
+        if self.match_op("-"):
+            ch: SqlExpr = self.parse_unary()
+            u: SqlExpr = SqlExpr("unary", t.line, t.col)
+            u.op = "-"
+            u.args = [ch]
+            return u
+        if self.match_op("+"):
+            return self.parse_unary()
+        return self.parse_primary()
+
+    def parse_primary(self: _SqlParser) -> SqlExpr:
+        t: SqlToken = self.cur()
+        if t.kind == "INT":
+            self.pos = self.pos + 1
+            e: SqlExpr = SqlExpr("int", t.line, t.col)
+            e.lit_i = int(t.text)
+            return e
+        if t.kind == "FLOAT":
+            self.pos = self.pos + 1
+            ef: SqlExpr = SqlExpr("float", t.line, t.col)
+            ef.lit_f = float(t.text)
+            return ef
+        if t.kind == "STR":
+            self.pos = self.pos + 1
+            es: SqlExpr = SqlExpr("str", t.line, t.col)
+            es.lit_s = t.text
+            return es
+        if self.match_kw("TRUE"):
+            eb: SqlExpr = SqlExpr("bool", t.line, t.col)
+            eb.lit_b = True
+            return eb
+        if self.match_kw("FALSE"):
+            eb2: SqlExpr = SqlExpr("bool", t.line, t.col)
+            eb2.lit_b = False
+            return eb2
+        if self.match_kw("NULL"):
+            return SqlExpr("null", t.line, t.col)
+        if t.kind == "PARAM_POS":
+            self.pos = self.pos + 1
+            ep: SqlExpr = SqlExpr("param_pos", t.line, t.col)
+            ep.lit_i = int(t.text)
+            return ep
+        if t.kind == "PARAM_NAME":
+            self.pos = self.pos + 1
+            en: SqlExpr = SqlExpr("param_name", t.line, t.col)
+            en.name = t.text
+            return en
+        if self.match_kw("CAST"):
+            self.expect_punct("(")
+            inner: SqlExpr = self.parse_expr()
+            self.expect_kw("AS")
+            tname: str = nox.strings.upper(self.expect_ident())
+            if self.match_punct("("):
+                # Optional precision/scale like DECIMAL(18, 2)
+                _p1: int = self.parse_nonneg_int()
+                tname = tname + "(" + str(_p1)
+                if self.match_punct(","):
+                    _p2: int = self.parse_nonneg_int()
+                    tname = tname + "," + str(_p2)
+                tname = tname + ")"
+                self.expect_punct(")")
+            self.expect_punct(")")
+            ec: SqlExpr = SqlExpr("cast", t.line, t.col)
+            ec.name = tname
+            ec.args = [inner]
+            return ec
+        if self.match_kw("CASE"):
+            return self.parse_case(t.line, t.col)
+        if self.match_punct("("):
+            inner2: SqlExpr = self.parse_expr()
+            self.expect_punct(")")
+            return inner2
+        if t.kind == "IDENT" or t.kind == "QIDENT":
+            self.pos = self.pos + 1
+            # Function call?
+            if self.match_punct("("):
+                return self.parse_call(t.text, t.line, t.col)
+            # Qualified table.col or table.*?
+            if self.match_punct("."):
+                if self.match_op("*"):
+                    st: SqlExpr = SqlExpr("star", t.line, t.col)
+                    st.table_ref = t.text
+                    return st
+                cname: str = self.expect_ident()
+                ecol: SqlExpr = SqlExpr("col", t.line, t.col)
+                ecol.table_ref = t.text
+                ecol.name = cname
+                return ecol
+            ecol2: SqlExpr = SqlExpr("col", t.line, t.col)
+            ecol2.name = t.text
+            return ecol2
+        raise self.err("unexpected token in SQL expression")
+
+    def parse_case(self: _SqlParser, line: int, col: int) -> SqlExpr:
+        c_args: list[SqlExpr] = []
+        base_e: SqlExpr | None = None
+        if not (self.cur().kind == "KW" and self.cur().text == "WHEN"):
+            base_e = self.parse_expr()
+        while self.match_kw("WHEN"):
+            w_e: SqlExpr = self.parse_expr()
+            if base_e != None:
+                eq_e: SqlExpr = SqlExpr("bin", w_e.line, w_e.col)
+                eq_e.op = "="
+                eq_e.args = [base_e, w_e]
+                w_e = eq_e
+            self.expect_kw("THEN")
+            th_e: SqlExpr = self.parse_expr()
+            c_args.append(w_e)
+            c_args.append(th_e)
+        if len(c_args) == 0:
+            raise self.err("CASE requires at least one WHEN ... THEN branch")
+        if self.match_kw("ELSE"):
+            c_args.append(self.parse_expr())
+        else:
+            c_args.append(SqlExpr("null", line, col))
+        self.expect_kw("END")
+        ce: SqlExpr = SqlExpr("case", line, col)
+        ce.args = c_args
+        return ce
+
+    def parse_call(self: _SqlParser, fname: str, line: int, col: int) -> SqlExpr:
+        low: str = nox.strings.lower(fname)
+        if _is_forbidden_fn(low):
+            raise SqlError("unauthorized/read-only violation: function '" + fname + "' is forbidden (at line " + str(line) + ", col " + str(col) + ")")
+        is_dist: bool = self.match_kw("DISTINCT")
+        args: list[SqlExpr] = []
+        if not self.match_punct(")"):
+            if self.match_op("*"):
+                args.append(SqlExpr("star", line, col))
+                self.expect_punct(")")
+            else:
+                while True:
+                    args.append(self.parse_expr())
+                    if not self.match_punct(","):
+                        break
+                self.expect_punct(")")
+        call_e: SqlExpr = SqlExpr("call", line, col)
+        call_e.name = low
+        call_e.args = args
+        call_e.distinct = is_dist
+
+        # Window OVER (...) clause
+        if self.match_kw("OVER"):
+            self.expect_punct("(")
+            win_e: SqlExpr = SqlExpr("window", line, col)
+            win_e.name = low
+            win_e.args = args
+            if self.match_kw("PARTITION"):
+                self.expect_kw("BY")
+                while True:
+                    win_e.part_by.append(self.parse_expr())
+                    if not self.match_punct(","):
+                        break
+            if self.match_kw("ORDER"):
+                self.expect_kw("BY")
+                win_e.order_by = self.parse_order_list()
+            self.expect_punct(")")
+            return win_e
+        return call_e
+
+def parse_sql_query(sql: str, limits: SqlLimits | None = None) -> SqlQuery:
+    lim: SqlLimits = SqlLimits() if limits == None else limits
+    toks: list[SqlToken] = tokenize_sql(sql, lim)
+    p: _SqlParser = _SqlParser(toks, lim)
+    q: SqlQuery = p.parse_query()
+    # Allow at most one trailing semicolon before EOF
+    _semi: bool = p.match_punct(";")
+    if p.cur().kind != "EOF":
+        raise p.err("unexpected trailing tokens / multi-statement SQL is forbidden")
+    return q

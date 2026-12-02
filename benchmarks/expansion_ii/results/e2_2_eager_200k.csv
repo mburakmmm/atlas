@@ -1,0 +1,3 @@
+mode,rows,min_ms,median_ms,p95_ms,max_ms,logical_bytes,peak_rss_bytes,wall_total_ms,checksum
+legacy,200000,29.344,29.881,30.539,30.539,4800000,74072064,341.777,11433000
+expr,200000,1.745,1.788,1.818,1.818,4875000,56655872,25.086,11433000

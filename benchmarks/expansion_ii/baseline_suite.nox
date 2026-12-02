@@ -1,0 +1,235 @@
+# benchmarks/expansion_ii/baseline_suite.nox
+# Deterministic Atlas v1.2.0 Expansion II Baseline Benchmark & Fixture Generator.
+# Pure Nox. Accepts argv: <mode: check|numeric|groupby|window|csv|json|parallel|rss_numeric> <iters>
+# Reports checksum BEFORE timing loops; uses nox.time.monotonic_ns() for timing.
+
+import nox.os
+import nox.time
+import nox.strings
+import values
+from values import Cell, TYPE_INT, TYPE_FLOAT, TYPE_STR, cell_int, cell_float, cell_str
+import schema
+from schema import Schema, ColumnDef
+import table
+from table import Table, create_table
+import expr
+from expr import col_gt_int, expr_and, col_eq_str
+import groupby
+from groupby import group_by, GroupedTable, agg_count, agg_sum, agg_mean, agg_min, agg_max
+import window
+from window import WindowContext
+import csv_adapter
+from csv_adapter import read_csv, to_csv
+import json_adapter
+from json_adapter import table_from_json, table_to_json
+
+def build_numeric_table(n: int) -> Table:
+    s: Schema = Schema([
+        ColumnDef("id", TYPE_INT, False),
+        ColumnDef("grp", TYPE_STR, False),
+        ColumnDef("val_i", TYPE_INT, False),
+        ColumnDef("val_f", TYPE_FLOAT, False)
+    ])
+    groups: list[str] = ["G0", "G1", "G2", "G3", "G4", "G5", "G6", "G7", "G8", "G9"]
+    rows: list[list[Cell]] = []
+    i: int = 0
+    while i < n:
+        g: str = groups[i % 10]
+        vi: int = (i * 17 + 3) % 1000
+        vf: float = float((i * 13) % 500) + 0.5
+        rows.append([cell_int(i), cell_str(g), cell_int(vi), cell_float(vf)])
+        i = i + 1
+    return create_table(s, rows)
+
+def run_numeric_once(t: Table) -> int:
+    sub: Table = t.filter(col_gt_int("val_i", 250), False).select(["id", "val_i", "val_f"])
+    s_i: float = sub.sum_val("val_i")
+    s_f: float = sub.sum_val("val_f")
+    return int(s_i) + int(s_f) + sub.row_count()
+
+def run_parallel_once(t: Table) -> int:
+    sub: Table = t.filter(col_gt_int("val_i", 250), True)
+    gb: GroupedTable = group_by(sub, ["grp"])
+    agg_t: Table = gb.aggregate([agg_count("cnt"), agg_sum("val_i", "sum_i"), agg_mean("val_f", "mean_f")], True)
+    return int(agg_t.sum_val("sum_i")) + agg_t.row_count()
+
+def run_groupby_once(t: Table) -> int:
+    gb: GroupedTable = group_by(t, ["grp"])
+    agg_t: Table = gb.aggregate([
+        agg_count("cnt"),
+        agg_sum("val_i", "sum_i"),
+        agg_mean("val_f", "mean_f"),
+        agg_min("val_i", "min_i"),
+        agg_max("val_f", "max_f")
+    ])
+    return int(agg_t.sum_val("sum_i")) + agg_t.row_count()
+
+def run_window_once(t: Table) -> int:
+    wc: WindowContext = t.window(["grp"], ["id"], True)
+    res: Table = wc.with_row_number("rn").with_rank("id", "rk").with_cumulative_sum("val_i", "csum").with_moving_average("val_f", 5, "mavg").to_table()
+    return res.row_count() + int(res.sum_val("csum"))
+
+def gen_csv_text(n: int) -> str:
+    lines: list[str] = ["id,grp,val_i,val_f"]
+    groups: list[str] = ["G0", "G1", "G2", "G3", "G4"]
+    i: int = 0
+    while i < n:
+        lines.append(str(i) + "," + groups[i % 5] + "," + str((i * 17) % 1000) + "," + str((i * 13) % 500) + ".5")
+        i = i + 1
+    return nox.strings.join(lines, "\n")
+
+def gen_json_text(n: int) -> str:
+    parts: list[str] = ["["]
+    i: int = 0
+    while i < n:
+        if i > 0:
+            parts.append(",")
+        parts.append("{\"id\":" + str(i) + ",\"grp\":\"G" + str(i % 10) + "\",\"val_i\":" + str((i * 17) % 1000) + ",\"val_f\":" + str((i * 13) % 500) + ".5}")
+        i = i + 1
+    parts.append("]")
+    return nox.strings.join(parts, "")
+
+def run_csv_once(csv_txt: str, exp_schema: Schema) -> int:
+    parsed: Table = read_csv(csv_txt, True, exp_schema, True)
+    dumped: str = to_csv(parsed)
+    return parsed.row_count() + nox.strings.byte_len(dumped)
+
+def run_json_once(json_txt: str, exp_schema: Schema) -> int:
+    parsed: Table = table_from_json(json_txt, exp_schema)
+    dumped: str = table_to_json(parsed)
+    return parsed.row_count() + nox.strings.byte_len(dumped)
+
+def bench_loop_table(name: str, t: Table, mode: str, warmup: int, iters: int) -> None:
+    expected: int = 0
+    if mode == "numeric":
+        expected = run_numeric_once(t)
+    elif mode == "groupby":
+        expected = run_groupby_once(t)
+    elif mode == "window":
+        expected = run_window_once(t)
+    elif mode == "parallel":
+        expected = run_parallel_once(t)
+
+    w: int = 0
+    while w < warmup:
+        chk: int = 0
+        if mode == "numeric":
+            chk = run_numeric_once(t)
+        elif mode == "groupby":
+            chk = run_groupby_once(t)
+        elif mode == "window":
+            chk = run_window_once(t)
+        elif mode == "parallel":
+            chk = run_parallel_once(t)
+        assert chk == expected, "warmup checksum mismatch on " + name
+        w = w + 1
+
+    r: int = 0
+    while r < iters:
+        t0: int = nox.time.monotonic_ns()
+        chk2: int = 0
+        if mode == "numeric":
+            chk2 = run_numeric_once(t)
+        elif mode == "groupby":
+            chk2 = run_groupby_once(t)
+        elif mode == "window":
+            chk2 = run_window_once(t)
+        elif mode == "parallel":
+            chk2 = run_parallel_once(t)
+        t1: int = nox.time.monotonic_ns()
+        assert chk2 == expected, "iter checksum mismatch on " + name
+        print("SAMPLE|" + name + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk2))
+        r = r + 1
+
+def main_bench() -> None:
+    argc: int = nox.os.arg_count()
+    mode: str = "check"
+    warmup: int = 2
+    iters: int = 7
+    if argc >= 2:
+        mode = nox.os.arg(1)
+    if argc >= 3:
+        iters = int(nox.os.arg(2))
+
+    exp_schema: Schema = Schema([
+        ColumnDef("id", TYPE_INT, False),
+        ColumnDef("grp", TYPE_STR, False),
+        ColumnDef("val_i", TYPE_INT, False),
+        ColumnDef("val_f", TYPE_FLOAT, False)
+    ])
+
+    if mode == "check":
+        t_chk: Table = build_numeric_table(1000)
+        c_txt: str = gen_csv_text(500)
+        j_txt: str = gen_json_text(500)
+        c_num: int = run_numeric_once(t_chk)
+        c_grp: int = run_groupby_once(t_chk)
+        c_win: int = run_window_once(t_chk)
+        c_par: int = run_parallel_once(t_chk)
+        c_csv: int = run_csv_once(c_txt, exp_schema)
+        c_jsn: int = run_json_once(j_txt, exp_schema)
+        # Parallel equivalence check vs sequential
+        sub_s: Table = t_chk.filter(col_gt_int("val_i", 250), False)
+        agg_s: Table = group_by(sub_s, ["grp"]).aggregate([agg_count("cnt"), agg_sum("val_i", "sum_i"), agg_mean("val_f", "mean_f")], False)
+        c_seq_par: int = int(agg_s.sum_val("sum_i")) + agg_s.row_count()
+        assert c_par == c_seq_par, "parallel mismatch vs sequential"
+        print("FIXTURE_CHECKSUM|numeric_1k|" + str(c_num))
+        print("FIXTURE_CHECKSUM|groupby_1k|" + str(c_grp))
+        print("FIXTURE_CHECKSUM|window_1k|" + str(c_win))
+        print("FIXTURE_CHECKSUM|parallel_1k|" + str(c_par))
+        print("FIXTURE_CHECKSUM|csv_500|" + str(c_csv))
+        print("FIXTURE_CHECKSUM|json_500|" + str(c_jsn))
+        return
+
+    if mode == "numeric":
+        t100k: Table = build_numeric_table(100000)
+        bench_loop_table("numeric_100k", t100k, "numeric", warmup, iters)
+    elif mode == "parallel":
+        t100k_p: Table = build_numeric_table(100000)
+        bench_loop_table("parallel_100k", t100k_p, "parallel", warmup, iters)
+    elif mode == "groupby":
+        t50k_g: Table = build_numeric_table(50000)
+        bench_loop_table("groupby_50k", t50k_g, "groupby", warmup, iters)
+    elif mode == "window":
+        t50k_w: Table = build_numeric_table(50000)
+        bench_loop_table("window_50k", t50k_w, "window", warmup, iters)
+    elif mode == "csv":
+        c25k: str = gen_csv_text(25000)
+        exp_c: int = run_csv_once(c25k, exp_schema)
+        w: int = 0
+        while w < warmup:
+            assert run_csv_once(c25k, exp_schema) == exp_c
+            w = w + 1
+        r: int = 0
+        while r < iters:
+            t0: int = nox.time.monotonic_ns()
+            chk: int = run_csv_once(c25k, exp_schema)
+            t1: int = nox.time.monotonic_ns()
+            assert chk == exp_c
+            print("SAMPLE|csv_25k|" + str(r) + "|" + str(t1 - t0) + "|" + str(chk))
+            r = r + 1
+    elif mode == "json":
+        j20k: str = gen_json_text(20000)
+        exp_j: int = run_json_once(j20k, exp_schema)
+        w2: int = 0
+        while w2 < warmup:
+            assert run_json_once(j20k, exp_schema) == exp_j
+            w2 = w2 + 1
+        r2: int = 0
+        while r2 < iters:
+            t0: int = nox.time.monotonic_ns()
+            chk: int = run_json_once(j20k, exp_schema)
+            t1: int = nox.time.monotonic_ns()
+            assert chk == exp_j
+            print("SAMPLE|json_20k|" + str(r2) + "|" + str(t1 - t0) + "|" + str(chk))
+            r2 = r2 + 1
+    elif mode == "rss_100k":
+        # Cold standalone RSS test: allocate 100k Table + run filter+sum+groupby once cleanly
+        t0: int = nox.time.monotonic_ns()
+        t_rss: Table = build_numeric_table(100000)
+        c1: int = run_numeric_once(t_rss)
+        c2: int = run_groupby_once(t_rss)
+        t1: int = nox.time.monotonic_ns()
+        print("COLD_RSS_100K|" + str(t1 - t0) + "|" + str(c1 + c2))
+
+main_bench()

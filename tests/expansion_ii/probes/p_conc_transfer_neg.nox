@@ -1,0 +1,13 @@
+# Negative probe: --strict-spawn-shared mutation detection & QBE vs LLVM list transfer
+import nox.thread
+
+async def bad_mutator(xs: list[int]) -> int:
+    xs.append(99)
+    return len(xs)
+
+async def run_neg() -> None:
+    shared: list[int] = [1, 2]
+    h: ThreadHandle[int] = nox.thread.start(bad_mutator, shared)
+    print(await h.join())
+
+await spawn run_neg()

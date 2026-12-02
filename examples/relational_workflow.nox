@@ -1,0 +1,59 @@
+# examples/relational_workflow.nox — Worked E2.3 Relational Engine, Reshape, Nested & Window example.
+# Run with: noxc run examples/relational_workflow.nox
+
+import atlas
+from atlas import (
+    DataFrame, Series, ListColumn, StructColumn, GroupAggSpec,
+    series_ints, series_floats, series_strs, bitmap_from_bools,
+    dataframe_from_series, concat_frames, col, expr_sum, expr_mean
+)
+
+# 1. Sales & Department dimension tables
+sales: DataFrame = dataframe_from_series([
+    series_ints("dept_id", [10, 20, 10, 30, 20]),
+    series_strs("quarter", ["Q1", "Q1", "Q2", "Q1", "Q2"]),
+    series_floats("amount", [100.0, 250.0, 150.0, 80.0, 300.0])
+])
+depts: DataFrame = dataframe_from_series([
+    series_ints("dept_id", [10, 20]),
+    series_strs("dept_name", ["Engineering", "Sales"])
+])
+
+# 2. Left join with preflight validation (many_to_one)
+enriched: DataFrame = sales.join(depts, ["dept_id"], None, None, "left", "_right", False, "many_to_one")
+print("Enriched rows=" + str(enriched.height()))
+
+# 3. GroupBy + Aggregation
+summary: DataFrame = enriched.group_by(["dept_name"]).agg([
+    expr_sum(col("amount")).alias("total_rev"),
+    expr_mean(col("amount")).alias("avg_rev")
+])
+print("GroupBy rows=" + str(summary.height()))
+
+# 4. Pivot & Unpivot round-trip
+pivoted: DataFrame = sales.pivot("dept_id", "quarter", "amount", "sum")
+print("Pivoted width=" + str(pivoted.width()) + ", height=" + str(pivoted.height()))
+
+unpivoted: DataFrame = pivoted.unpivot(["dept_id"], ["Q1", "Q2"], "quarter", "amount")
+print("Unpivoted height=" + str(unpivoted.height()))
+
+# 5. Window functions preserving original row order
+windowed: DataFrame = (
+    sales.window(["dept_id"], ["amount"], False)
+    .with_rank("dept_rank")
+    .with_cumulative_sum("amount", "dept_running_total")
+    .to_frame()
+)
+print("Windowed height=" + str(windowed.height()))
+
+# 6. Nested ListColumn explode & StructColumn unnest
+orders: DataFrame = dataframe_from_series([series_ints("order_id", [101, 102])])
+tags: ListColumn = ListColumn("tag", [0, 2, 2], series_strs("c", ["urgent", "vip"]), bitmap_from_bools([True, False]))
+exploded: DataFrame = orders.explode_list(tags)
+print("Exploded rows=" + str(exploded.height()))
+
+# 7. Diagonal concat
+extra: DataFrame = dataframe_from_series([series_ints("order_id", [201]), series_strs("region", ["EU"])])
+combined: DataFrame = concat_frames([orders, extra], "diagonal")
+print("Concat diagonal rows=" + str(combined.height()) + ", cols=" + str(combined.width()))
+print("relational_workflow complete")

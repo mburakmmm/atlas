@@ -1,0 +1,514 @@
+# df_db.nox — Expansion II E2.8 Hosted Parameterized Database Bridge (nox.db + nox.sqlite).
+# Uses structural DbConnection protocol (sqlite/postgres/mysql compatible) and lazy std.DynLib sqlite3
+# (zero compile-time native library dependency). Supports dialect quoting, URL secret redaction,
+# explicit transactions with rollback on batch errors, and opt-in DDL (no silent DDL).
+
+__all__: list[str] = [
+    "DbParam", "db_param_null", "db_param_int", "db_param_float", "db_param_str",
+    "quote_db_identifier", "db_placeholder", "redact_db_url",
+    "DbReadOptions", "DbWriteOptions", "DbWriteReport",
+    "read_db_query", "write_db_table", "read_sqlite_query", "write_sqlite_table"
+]
+
+import nox.db
+from nox.db import Row, Statement, DbConnection
+import nox.sqlite
+import nox.strings
+import nox.bytes
+import errors
+from errors import (
+    AtlasError, DTypeError, SchemaError, ShapeError,
+    ResourceLimitError, UnsupportedFeatureError
+)
+import values
+from values import is_nan, is_inf
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema,
+    dtype_int64, dtype_float64, dtype_utf8
+)
+import df_array
+from df_array import (
+    ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, DecimalColumnBuilder
+)
+import df_series
+from df_series import Series, series_from_chunked, series_all_null
+import df_groupby
+from df_groupby import RelTable
+import df_temporal
+from df_temporal import (
+    format_iso_date, format_iso_datetime_utc,
+    parse_iso_date_days, parse_iso_datetime_unit
+)
+
+class DbParam:
+    kind: str    # "null" | "int" | "float" | "str"
+    i_val: int
+    f_val: float
+    s_val: str
+
+    def __init__(self: DbParam, kind: str, i_val: int = 0, f_val: float = 0.0, s_val: str = "") -> None:
+        self.kind = kind
+        self.i_val = i_val
+        self.f_val = f_val
+        self.s_val = s_val
+
+def db_param_null() -> DbParam:
+    return DbParam("null")
+
+def db_param_int(v: int) -> DbParam:
+    return DbParam("int", v, 0.0, "")
+
+def db_param_float(v: float) -> DbParam:
+    return DbParam("float", 0, v, "")
+
+def db_param_str(v: str) -> DbParam:
+    return DbParam("str", 0, 0.0, v)
+
+def _check_valid_dialect(dialect: str) -> None:
+    if dialect != "sqlite" and dialect != "postgres" and dialect != "mysql":
+        raise UnsupportedFeatureError("unsupported SQL dialect: '" + dialect + "'")
+
+def quote_db_identifier(name: str, dialect: str = "sqlite") -> str:
+    """Safely quotes a SQL identifier according to dialect (never accepts NUL bytes or empty strings)."""
+    _check_valid_dialect(dialect)
+    if len(name) == 0:
+        raise SchemaError("SQL identifier cannot be empty")
+    bs: list[int] = nox.bytes.list_from_str(name)
+    i: int = 0
+    while i < len(bs):
+        if bs[i] == 0:
+            raise SchemaError("SQL identifier cannot contain NUL byte")
+        i = i + 1
+    if dialect == "mysql":
+        return "`" + name.replace("`", "``") + "`"
+    return "\"" + name.replace("\"", "\"\"") + "\""
+
+def db_placeholder(idx: int, dialect: str = "sqlite") -> str:
+    """Returns 0-based parameter placeholder syntax for dialect ('?' vs '$1')."""
+    _check_valid_dialect(dialect)
+    if idx < 0:
+        raise ShapeError("placeholder index cannot be negative")
+    if dialect == "postgres":
+        return "$" + str(idx + 1)
+    return "?"
+
+def redact_db_url(conn_str: str) -> str:
+    """Masks password segments in URI (`scheme://user:secret@host`) or key-value (`password=...`) strings."""
+    if conn_str == "":
+        return ""
+    scheme_pos: int = conn_str.find("://")
+    if scheme_pos >= 0:
+        auth_start: int = scheme_pos + 3
+        at_pos: int = conn_str.find("@")
+        if at_pos > auth_start:
+            creds: str = conn_str[auth_start:at_pos]
+            colon: int = creds.find(":")
+            if colon >= 0:
+                user_part: str = creds[0:colon]
+                return conn_str[0:auth_start] + user_part + ":***" + conn_str[at_pos:len(conn_str)]
+        return conn_str
+
+    # Key-value form ("host=... user=... password=secret dbname=...")
+    tokens: list[str] = conn_str.split(" ")
+    out_toks: list[str] = []
+    ti: int = 0
+    while ti < len(tokens):
+        tok: str = tokens[ti]
+        eq_p: int = tok.find("=")
+        if eq_p > 0:
+            k_low: str = tok[0:eq_p].lower()
+            if k_low == "password" or k_low == "passwd" or k_low == "pwd":
+                out_toks.append(tok[0:eq_p + 1] + "***")
+                ti = ti + 1
+                continue
+        out_toks.append(tok)
+        ti = ti + 1
+    return nox.strings.join(out_toks, " ")
+
+class DbReadOptions:
+    max_rows: int
+    dialect: str
+
+    def __init__(self: DbReadOptions, max_rows: int = 1000000, dialect: str = "sqlite") -> None:
+        _check_valid_dialect(dialect)
+        if max_rows <= 0:
+            raise ShapeError("DbReadOptions max_rows must be positive")
+        self.max_rows = max_rows
+        self.dialect = dialect
+
+class DbWriteOptions:
+    dialect: str
+    batch_size: int
+    max_rows: int
+    use_transaction: bool
+    create_table_if_missing: bool
+
+    def __init__(
+        self: DbWriteOptions,
+        dialect: str = "sqlite",
+        batch_size: int = 1000,
+        max_rows: int = 1000000,
+        use_transaction: bool = True,
+        create_table_if_missing: bool = False
+    ) -> None:
+        _check_valid_dialect(dialect)
+        if batch_size <= 0 or max_rows <= 0:
+            raise ShapeError("DbWriteOptions batch_size and max_rows must be positive")
+        self.dialect = dialect
+        self.batch_size = batch_size
+        self.max_rows = max_rows
+        self.use_transaction = use_transaction
+        self.create_table_if_missing = create_table_if_missing
+
+class DbWriteReport:
+    rows_written: int
+    batches_committed: int
+    rolled_back: bool
+
+    def __init__(self: DbWriteReport, rows_written: int, batches_committed: int, rolled_back: bool) -> None:
+        self.rows_written = rows_written
+        self.batches_committed = batches_committed
+        self.rolled_back = rolled_back
+
+def _bind_params(stmt: Statement, params: list[DbParam] | None) -> None:
+    if params is None:
+        return
+    i: int = 0
+    while i < len(params):
+        p: DbParam = params[i]
+        if p.kind == "null":
+            stmt.bind_null(i)
+        elif p.kind == "int":
+            stmt.bind_int(i, p.i_val)
+        elif p.kind == "float":
+            stmt.bind_float(i, p.f_val)
+        elif p.kind == "str":
+            stmt.bind_str(i, p.s_val)
+        else:
+            raise DTypeError("invalid DbParam kind: '" + p.kind + "'")
+        i = i + 1
+
+def _looks_like_lzero_int(s: str) -> bool:
+    if len(s) >= 2 and s[0] == "0" and s[1] >= "0" and s[1] <= "9":
+        return True
+    if len(s) >= 3 and s[0] == "-" and s[1] == "0" and s[2] >= "0" and s[2] <= "9":
+        return True
+    return False
+
+def _can_int(s: str) -> bool:
+    if s == "" or _looks_like_lzero_int(s):
+        return False
+    try:
+        _v: int = int(s)
+        return True
+    except ValueError:
+        return False
+
+def _can_float(s: str) -> bool:
+    if s == "" or _looks_like_lzero_int(s):
+        return False
+    try:
+        vf: float = float(s)
+        return (not is_nan(vf)) and (not is_inf(vf))
+    except ValueError:
+        return False
+
+def _infer_db_schema(rows: list[Row]) -> FrameSchema:
+    if len(rows) == 0:
+        return FrameSchema([])
+    r0: Row = rows[0]
+    ncols: int = r0.column_count()
+    fields: list[FrameField] = []
+    c: int = 0
+    while c < ncols:
+        nm: str = r0.column_name(c)
+        if nm == "":
+            nm = "col_" + str(c)
+        can_i: bool = True
+        can_f: bool = True
+        has_v: bool = False
+        r: int = 0
+        while r < len(rows):
+            rw: Row = rows[r]
+            if not rw.is_null(c):
+                has_v = True
+                sv: str = rw.get_str(c)
+                if can_i and (not _can_int(sv)):
+                    can_i = False
+                if can_f and (not _can_float(sv)):
+                    can_f = False
+            r = r + 1
+        dt: DType = dtype_utf8()
+        if has_v:
+            if can_i:
+                dt = dtype_int64()
+            elif can_f:
+                dt = dtype_float64()
+        fields.append(FrameField(nm, dt, True))
+        c = c + 1
+    return FrameSchema(fields)
+
+def read_db_query(
+    conn: DbConnection,
+    sql: str,
+    params: list[DbParam] | None = None,
+    explicit_schema: FrameSchema | None = None,
+    opts: DbReadOptions | None = None
+) -> RelTable:
+    """Executes a read-only parameterized SQL query into a columnar RelTable with explicit row cap."""
+    use_opts: DbReadOptions = DbReadOptions() if opts is None else opts
+    if nox.strings.trim(sql) == "":
+        raise ShapeError("SQL query cannot be empty")
+    rows: list[Row] = []
+    if params is not None and len(params) > 0:
+        stmt: Statement = conn.prepare(sql)
+        _bind_params(stmt, params)
+        rows = stmt.query()
+    else:
+        rows = conn.query(sql)
+
+    nrows: int = len(rows)
+    if nrows > use_opts.max_rows:
+        raise ResourceLimitError("DB query result rows " + str(nrows) + " exceeds max_rows=" + str(use_opts.max_rows))
+
+    sch: FrameSchema = explicit_schema if explicit_schema != None else _infer_db_schema(rows)
+    if nrows == 0:
+        ecols: list[Series] = []
+        i: int = 0
+        while i < sch.width():
+            f0: FrameField = sch.field_at(i)
+            ecols.append(series_all_null(f0.name(), f0.dtype(), 0))
+            i = i + 1
+        return RelTable(sch, ecols, 0)
+
+    w: int = sch.width()
+    if w != rows[0].column_count():
+        raise SchemaError("DB query returned " + str(rows[0].column_count()) + " columns, expected " + str(w))
+
+    out_cols: list[Series] = []
+    c: int = 0
+    while c < w:
+        f: FrameField = sch.field_at(c)
+        dt: DType = f.dtype()
+        cid: int = dt.id_code()
+        if cid == 1:
+            bb: BoolColumnBuilder = BoolColumnBuilder(nrows)
+            r1: int = 0
+            while r1 < nrows:
+                if rows[r1].is_null(c):
+                    bb.append_null()
+                else:
+                    s1: str = rows[r1].get_str(c)
+                    bb.append_bool(s1 == "1" or s1 == "true" or s1 == "True" or s1 == "t")
+                r1 = r1 + 1
+            out_cols.append(series_from_chunked(f.name(), ChunkedArray(dt, [bb.finish()]).rechunk(default_chunk_rows())))
+        elif cid == 11:
+            fb: FloatColumnBuilder = FloatColumnBuilder(nrows)
+            r2: int = 0
+            while r2 < nrows:
+                if rows[r2].is_null(c):
+                    fb.append_null()
+                else:
+                    fb.append_float(rows[r2].get_float(c))
+                r2 = r2 + 1
+            out_cols.append(series_from_chunked(f.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows())))
+        elif cid == 12:
+            ub: Utf8ColumnBuilder = Utf8ColumnBuilder(nrows, False)
+            r3: int = 0
+            while r3 < nrows:
+                if rows[r3].is_null(c):
+                    ub.append_null()
+                else:
+                    ub.append_str(rows[r3].get_str(c))
+                r3 = r3 + 1
+            out_cols.append(series_from_chunked(f.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows())))
+        elif cid == 16:
+            db: DecimalColumnBuilder = DecimalColumnBuilder(dt, nrows)
+            r4: int = 0
+            while r4 < nrows:
+                if rows[r4].is_null(c):
+                    db.append_null()
+                else:
+                    db.append_decimal(nox.decimal.parse(rows[r4].get_str(c)))
+                r4 = r4 + 1
+            out_cols.append(series_from_chunked(f.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows())))
+        elif cid == 14:
+            ib_d: IntColumnBuilder = IntColumnBuilder(dt, nrows)
+            r5: int = 0
+            while r5 < nrows:
+                if rows[r5].is_null(c):
+                    ib_d.append_null()
+                else:
+                    ib_d.append_int(parse_iso_date_days(rows[r5].get_str(c)))
+                r5 = r5 + 1
+            out_cols.append(series_from_chunked(f.name(), ChunkedArray(dt, [ib_d.finish()]).rechunk(default_chunk_rows())))
+        elif cid == 15:
+            ib_dt: IntColumnBuilder = IntColumnBuilder(dt, nrows)
+            tu_raw: str = dt.time_unit()
+            tu: str = tu_raw if tu_raw != "" else "ms"
+            r6: int = 0
+            while r6 < nrows:
+                if rows[r6].is_null(c):
+                    ib_dt.append_null()
+                else:
+                    ib_dt.append_int(parse_iso_datetime_unit(rows[r6].get_str(c), tu))
+                r6 = r6 + 1
+            out_cols.append(series_from_chunked(f.name(), ChunkedArray(dt, [ib_dt.finish()]).rechunk(default_chunk_rows())))
+        elif dt.is_signed_int() or (dt.is_unsigned_int() and cid != 9) or cid == 18:
+            ib: IntColumnBuilder = IntColumnBuilder(dt, nrows)
+            r7: int = 0
+            while r7 < nrows:
+                if rows[r7].is_null(c):
+                    ib.append_null()
+                else:
+                    ib.append_int(rows[r7].get_int(c))
+                r7 = r7 + 1
+            out_cols.append(series_from_chunked(f.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows())))
+        else:
+            raise UnsupportedFeatureError("DB read unsupported DType: " + dt.name())
+        c = c + 1
+    return RelTable(sch, out_cols, nrows)
+
+def _sql_col_type_for_dialect(dt: DType, dialect: str) -> str:
+    cid: int = dt.id_code()
+    if cid == 11:
+        return "DOUBLE PRECISION" if dialect == "postgres" else "REAL"
+    if cid == 1:
+        return "BOOLEAN" if dialect == "postgres" else "INTEGER"
+    if cid == 16:
+        return "TEXT" if dialect == "sqlite" else "NUMERIC"
+    if cid == 12 or cid == 14 or cid == 15:
+        return "TEXT"
+    if dt.is_signed_int() or (dt.is_unsigned_int() and cid != 9) or cid == 18:
+        return "BIGINT" if dialect != "sqlite" else "INTEGER"
+    raise UnsupportedFeatureError("DB DDL unsupported DType: " + dt.name())
+
+def _bind_cell_to_stmt(stmt: Statement, param_idx: int, s: Series, row: int) -> None:
+    if s.is_null(row):
+        stmt.bind_null(param_idx)
+        return
+    dt: DType = s.dtype()
+    cid: int = dt.id_code()
+    if cid == 1:
+        stmt.bind_int(param_idx, 1 if s.get_bool(row) else 0)
+        return
+    if cid == 11:
+        fv: float = s.get_float(row)
+        if is_nan(fv) or is_inf(fv):
+            stmt.bind_null(param_idx)
+        else:
+            stmt.bind_float(param_idx, fv)
+        return
+    if cid == 12:
+        stmt.bind_str(param_idx, s.get_str(row))
+        return
+    if cid == 14:
+        stmt.bind_str(param_idx, format_iso_date(s.get_int(row)))
+        return
+    if cid == 15:
+        tu_raw: str = dt.time_unit()
+        tu: str = tu_raw if tu_raw != "" else "ms"
+        stmt.bind_str(param_idx, format_iso_datetime_utc(s.get_int(row), tu))
+        return
+    if cid == 16:
+        stmt.bind_str(param_idx, str(s.get_decimal(row)))
+        return
+    stmt.bind_int(param_idx, s.get_int(row))
+
+def write_db_table(
+    conn: DbConnection,
+    table_name: str,
+    rt: RelTable,
+    opts: DbWriteOptions | None = None
+) -> DbWriteReport:
+    """Writes RelTable via parameterized INSERT batches inside an explicit transaction (zero silent DDL)."""
+    use_opts: DbWriteOptions = DbWriteOptions() if opts is None else opts
+    if rt.row_count > use_opts.max_rows:
+        raise ResourceLimitError("DB write row_count " + str(rt.row_count) + " exceeds max_rows=" + str(use_opts.max_rows))
+    if rt.schema.width() == 0:
+        raise SchemaError("cannot write zero-column table to database")
+
+    q_table: str = quote_db_identifier(table_name, use_opts.dialect)
+    q_cols: list[str] = []
+    ph_list: list[str] = []
+    ddl_cols: list[str] = []
+    ci: int = 0
+    while ci < rt.schema.width():
+        f: FrameField = rt.schema.field_at(ci)
+        qc: str = quote_db_identifier(f.name(), use_opts.dialect)
+        q_cols.append(qc)
+        ph_list.append(db_placeholder(ci, use_opts.dialect))
+        ddl_cols.append(qc + " " + _sql_col_type_for_dialect(f.dtype(), use_opts.dialect))
+        ci = ci + 1
+
+    if use_opts.create_table_if_missing:
+        ddl_sql: str = "CREATE TABLE IF NOT EXISTS " + q_table + " (" + nox.strings.join(ddl_cols, ", ") + ")"
+        conn.execute(ddl_sql)
+
+    ins_sql: str = "INSERT INTO " + q_table + " (" + nox.strings.join(q_cols, ", ") + ") VALUES (" + nox.strings.join(ph_list, ", ") + ")"
+    if rt.row_count == 0:
+        return DbWriteReport(0, 0, False)
+
+    in_tx: bool = False
+    written: int = 0
+    batches_done: int = 0
+    try:
+        if use_opts.use_transaction:
+            conn.execute("BEGIN")
+            in_tx = True
+        r: int = 0
+        while r < rt.row_count:
+            end_r: int = r + use_opts.batch_size
+            if end_r > rt.row_count:
+                end_r = rt.row_count
+            while r < end_r:
+                stmt: Statement = conn.prepare(ins_sql)
+                cj: int = 0
+                while cj < len(rt.cols):
+                    _bind_cell_to_stmt(stmt, cj, rt.cols[cj], r)
+                    cj = cj + 1
+                _chg: int = stmt.execute()
+                written = written + 1
+                r = r + 1
+            batches_done = batches_done + 1
+        if use_opts.use_transaction and in_tx:
+            conn.execute("COMMIT")
+            in_tx = False
+    except Exception as e:
+        if use_opts.use_transaction and in_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+        raise e
+    return DbWriteReport(written, batches_done, False)
+
+def read_sqlite_query(
+    db_path: str,
+    sql: str,
+    params: list[DbParam] | None = None,
+    explicit_schema: FrameSchema | None = None,
+    opts: DbReadOptions | None = None
+) -> RelTable:
+    """Opens SQLite connection (lazy libsqlite3), executes parameterized query, and always closes handle."""
+    conn: nox.sqlite.Connection = nox.sqlite.open(db_path)
+    try:
+        return read_db_query(conn, sql, params, explicit_schema, opts)
+    finally:
+        conn.close()
+
+def write_sqlite_table(
+    db_path: str,
+    table_name: str,
+    rt: RelTable,
+    opts: DbWriteOptions | None = None
+) -> DbWriteReport:
+    """Opens SQLite connection (lazy libsqlite3), executes transactional write, and always closes handle."""
+    conn: nox.sqlite.Connection = nox.sqlite.open(db_path)
+    try:
+        return write_db_table(conn, table_name, rt, opts)
+    finally:
+        conn.close()

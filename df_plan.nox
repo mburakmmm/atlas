@@ -1,0 +1,1471 @@
+# df_plan.nox — Expansion II E2.4 Immutable Logical Query Plan DAG, Bounded Schema Inference, Explain & Versioned Serialization.
+# Pure Nox, zero filesystem I/O at plan build time, freestanding & wasm32-wasi portable.
+
+__all__: list[str] = [
+    "ScanSourceSpec", "PlanNode", "LogicalPlan",
+    "make_scan_spec", "plan_from_rel", "plan_from_scan",
+    "plan_add_projection", "plan_add_with_columns", "plan_add_filter",
+    "plan_add_aggregate", "plan_add_join", "plan_add_sort",
+    "plan_add_limit", "plan_add_slice", "plan_add_distinct",
+    "plan_add_union", "plan_add_window", "plan_add_explode",
+    "plan_add_sink", "plan_add_materialize", "plan_add_udf_barrier",
+    "expr_fingerprint", "expr_references_col", "expr_collect_deps",
+    "expr_is_error_safe", "expr_contains_udf_or_nondet",
+    "plan_to_json", "plan_validate_serialized_json"
+]
+
+import nox.decimal
+from nox.decimal import Decimal
+import nox.strings
+import nox.json
+from nox.json import (
+    JsonValue, JsonWriter, JsonError,
+    pos_root, pos_kind, pos_len, pos_at, pos_find, pos_bool, pos_str
+)
+import errors
+from errors import (
+    PlanError, SchemaError, ColumnNotFoundError, DTypeError,
+    ShapeError, ResourceLimitError, UnsupportedFeatureError
+)
+import values
+from values import is_nan, is_inf
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, checked_mul_nonneg, checked_add_nonneg,
+    dtype_null, dtype_bool, dtype_int64, dtype_float64, dtype_utf8
+)
+import df_series
+from df_series import Series
+import df_expr
+from df_expr import (
+    ColExpr, BoundExpr, UdfSpec, bind_expr, col
+)
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec
+import df_relational
+from df_relational import ListColumn, WindowOpSpec
+
+_MAX_PLAN_NODES: int = 4096
+
+# --- 1. Pure ColExpr Inspection Helpers ---
+
+def expr_fingerprint(e: ColExpr) -> str:
+    base: str = e.kind + ":" + e.op + ":" + e.col_name + ":" + e.alias_name + ":"
+    if e.kind == "lit_int":
+        base = base + str(e.lit_i)
+    elif e.kind == "lit_float":
+        base = base + str(e.lit_f)
+    elif e.kind == "lit_bool":
+        base = base + ("1" if e.lit_b else "0")
+    elif e.kind == "lit_str":
+        base = base + str(len(e.lit_s)) + ":" + e.lit_s
+    elif e.kind == "lit_decimal":
+        base = base + str(e.lit_d)
+    elif e.kind == "lit_datetime":
+        base = base + str(e.lit_i) + ":" + e.arg_s1
+    elif e.kind == "lit_null":
+        base = base + "null:" + e.target_dtype.name()
+    elif e.kind == "cast" or e.kind == "try_cast":
+        base = base + e.target_dtype.name()
+    elif e.kind == "udf":
+        if e.udf is not None:
+            u: UdfSpec = e.udf
+            base = base + u.name + ":" + ("1" if u.deterministic else "0") + ":" + ("1" if u.optimizer_barrier else "0")
+    if len(e.args) > 0:
+        base = base + "("
+        i: int = 0
+        while i < len(e.args):
+            if i > 0:
+                base = base + ","
+            base = base + expr_fingerprint(e.args[i])
+            i = i + 1
+        base = base + ")"
+    return base
+
+def expr_references_col(e: ColExpr, target: str) -> bool:
+    if e.kind == "col":
+        return e.col_name == target
+    i: int = 0
+    while i < len(e.args):
+        if expr_references_col(e.args[i], target):
+            return True
+        i = i + 1
+    return False
+
+def expr_collect_deps(e: ColExpr, out: list[str], seen: dict[str, bool]) -> None:
+    if e.kind == "col":
+        if not (e.col_name in seen):
+            seen[e.col_name] = True
+            out.append(e.col_name)
+        return
+    i: int = 0
+    while i < len(e.args):
+        expr_collect_deps(e.args[i], out, seen)
+        i = i + 1
+
+def expr_is_error_safe(e: ColExpr) -> bool:
+    """True only when evaluating `e` cannot raise runtime errors (no div/mod, strict cast, udf, or non-finite lit traps)."""
+    if e.kind.startswith("lit_"):
+        return True
+    if e.kind == "col":
+        return True
+    if e.kind == "cast" or e.kind == "udf" or e.kind == "agg":
+        return False
+    if e.kind == "bin_arith":
+        if e.op == "div" or e.op == "floordiv" or e.op == "mod" or e.op == "add" or e.op == "sub" or e.op == "mul" or e.op == "pow":
+            # Division can divide by zero; integer add/sub/mul can overflow INT64
+            return False
+    if e.kind == "unary_math":
+        if e.op == "sqrt" or e.op == "log":
+            return False
+    i: int = 0
+    while i < len(e.args):
+        if not expr_is_error_safe(e.args[i]):
+            return False
+        i = i + 1
+    return True
+
+def expr_contains_udf_or_nondet(e: ColExpr) -> bool:
+    if e.kind == "udf":
+        return True
+    i: int = 0
+    while i < len(e.args):
+        if expr_contains_udf_or_nondet(e.args[i]):
+            return True
+        i = i + 1
+    return False
+
+# --- 2. Lazy Scan Source Descriptor ---
+
+class ScanSourceSpec:
+    source_kind: str
+    source_name: str
+    path: str
+    base_schema: FrameSchema
+    est_rows: int
+    est_bytes: int
+    supports_projection_pushdown: bool
+    supports_predicate_pushdown: bool
+    supports_limit_pushdown: bool
+    pushed_columns: list[str]
+    pushed_predicate: ColExpr | None
+    pushed_limit: int
+    has_header: bool
+    in_memory_rel: RelTable | None
+
+    def __init__(
+        self: ScanSourceSpec,
+        source_kind: str,
+        source_name: str,
+        path: str,
+        base_schema: FrameSchema,
+        est_rows: int,
+        est_bytes: int,
+        supports_projection_pushdown: bool = True,
+        supports_predicate_pushdown: bool = True,
+        supports_limit_pushdown: bool = True,
+        pushed_columns: list[str] | None = None,
+        pushed_predicate: ColExpr | None = None,
+        pushed_limit: int = -1,
+        has_header: bool = True,
+        in_memory_rel: RelTable | None = None
+    ) -> None:
+        if source_kind != "memory" and source_kind != "csv_lazy" and source_kind != "ndjson_lazy" and source_kind != "ipc_lazy" and source_kind != "parquet_lazy":
+            raise PlanError("unsupported Scan source_kind: '" + source_kind + "'")
+        self.source_kind = source_kind
+        self.source_name = source_name
+        self.path = path
+        self.base_schema = base_schema
+        self.est_rows = est_rows if est_rows >= 0 else 0
+        self.est_bytes = est_bytes if est_bytes >= 0 else 0
+        self.supports_projection_pushdown = supports_projection_pushdown
+        self.supports_predicate_pushdown = supports_predicate_pushdown
+        self.supports_limit_pushdown = supports_limit_pushdown
+        self.pushed_columns = []
+        if pushed_columns is not None:
+            i: int = 0
+            while i < len(pushed_columns):
+                self.pushed_columns.append(pushed_columns[i])
+                i = i + 1
+        self.pushed_predicate = pushed_predicate
+        self.pushed_limit = pushed_limit
+        self.has_header = has_header
+        self.in_memory_rel = in_memory_rel
+
+    def effective_schema(self: ScanSourceSpec) -> FrameSchema:
+        if len(self.pushed_columns) == 0:
+            return self.base_schema
+        fields: list[FrameField] = []
+        i: int = 0
+        while i < len(self.pushed_columns):
+            fields.append(self.base_schema.field(self.pushed_columns[i]))
+            i = i + 1
+        return FrameSchema(fields)
+
+    def with_pushed(self: ScanSourceSpec, cols: list[str], pred: ColExpr | None, lim: int) -> ScanSourceSpec:
+        return ScanSourceSpec(
+            self.source_kind, self.source_name, self.path, self.base_schema,
+            self.est_rows, self.est_bytes,
+            self.supports_projection_pushdown, self.supports_predicate_pushdown, self.supports_limit_pushdown,
+            cols, pred, lim, self.has_header, self.in_memory_rel
+        )
+
+def make_scan_spec(
+    source_kind: str,
+    source_name: str,
+    path: str,
+    base_schema: FrameSchema,
+    est_rows: int = 1000,
+    est_bytes: int = 65536,
+    supports_projection_pushdown: bool = True,
+    supports_predicate_pushdown: bool = True,
+    supports_limit_pushdown: bool = True,
+    has_header: bool = True,
+    in_memory_rel: RelTable | None = None
+) -> ScanSourceSpec:
+    return ScanSourceSpec(
+        source_kind, source_name, path, base_schema, est_rows, est_bytes,
+        supports_projection_pushdown, supports_predicate_pushdown, supports_limit_pushdown,
+        None, None, -1, has_header, in_memory_rel
+    )
+
+# --- 3. Immutable Logical Plan Node (17 Canonical Node Kinds + Traits) ---
+
+class PlanNode:
+    node_id: int
+    kind: str
+    inputs: list[int]
+    output_schema: FrameSchema
+    input_refs: list[str]
+    est_rows: int
+    est_bytes: int
+    ordering: list[str]
+    ordering_asc: list[bool]
+    partitioning: str
+    streaming_eligible: bool
+    blocking: bool
+    side_effects: bool
+    cost_class: str
+    top_k_fused: bool
+
+    # Typed payloads
+    scan_spec: ScanSourceSpec | None
+    rel_source: RelTable | None
+    pushed_source_cols: list[str]
+    pushed_source_limit: int
+    exprs: list[ColExpr]
+    pred: ColExpr | None
+    agg_keys: list[str]
+    agg_specs: list[GroupAggSpec]
+    drop_nulls: bool
+    maintain_order: bool
+    max_groups: int
+    join_how: str
+    join_left_on: list[str]
+    join_right_on: list[str]
+    join_suffix: str
+    join_nulls_equal: bool
+    join_validate: str
+    join_max_rows: int
+    join_coerce: bool
+    join_build_side: str
+    sort_by: list[str]
+    sort_asc: list[bool]
+    sort_nulls_first: bool
+    limit_n: int
+    slice_offset: int
+    slice_length: int
+    distinct_subset: list[str] | None
+    distinct_keep: str
+    union_how: str
+    win_part: list[str] | None
+    win_order: list[str] | None
+    win_asc: bool
+    win_ops: list[WindowOpSpec]
+    list_col: ListColumn | None
+    list_col_name: str
+    sink_kind: str
+    sink_path: str
+    materialize_reason: str
+    udf_spec: UdfSpec | None
+    udf_nondeterministic: bool
+
+    def __init__(
+        self: PlanNode,
+        node_id: int,
+        kind: str,
+        inputs: list[int],
+        output_schema: FrameSchema,
+        input_refs: list[str],
+        est_rows: int,
+        est_bytes: int,
+        ordering: list[str],
+        ordering_asc: list[bool],
+        partitioning: str,
+        streaming_eligible: bool,
+        blocking: bool,
+        side_effects: bool,
+        cost_class: str
+    ) -> None:
+        self.node_id = node_id
+        self.kind = kind
+        self.inputs = inputs
+        self.output_schema = output_schema
+        self.input_refs = input_refs
+        self.est_rows = est_rows
+        self.est_bytes = est_bytes
+        self.ordering = ordering
+        self.ordering_asc = ordering_asc
+        self.partitioning = partitioning
+        self.streaming_eligible = streaming_eligible
+        self.blocking = blocking
+        self.side_effects = side_effects
+        self.cost_class = cost_class
+        self.top_k_fused = False
+
+        self.scan_spec = None
+        self.rel_source = None
+        self.pushed_source_cols = []
+        self.pushed_source_limit = -1
+        self.exprs = []
+        self.pred = None
+        self.agg_keys = []
+        self.agg_specs = []
+        self.drop_nulls = False
+        self.maintain_order = True
+        self.max_groups = 0
+        self.join_how = "inner"
+        self.join_left_on = []
+        self.join_right_on = []
+        self.join_suffix = "_right"
+        self.join_nulls_equal = False
+        self.join_validate = "many_to_many"
+        self.join_max_rows = 0
+        self.join_coerce = False
+        self.join_build_side = "right"
+        self.sort_by = []
+        self.sort_asc = []
+        self.sort_nulls_first = False
+        self.limit_n = 0
+        self.slice_offset = 0
+        self.slice_length = 0
+        self.distinct_subset = None
+        self.distinct_keep = "first"
+        self.union_how = "vertical"
+        self.win_part = None
+        self.win_order = None
+        self.win_asc = True
+        self.win_ops = []
+        self.list_col = None
+        self.list_col_name = ""
+        self.sink_kind = ""
+        self.sink_path = ""
+        self.materialize_reason = ""
+        self.udf_spec = None
+        self.udf_nondeterministic = False
+
+    def clone(self: PlanNode) -> PlanNode:
+        cp: PlanNode = PlanNode(
+            self.node_id, self.kind, self.inputs[:], self.output_schema,
+            self.input_refs[:], self.est_rows, self.est_bytes,
+            self.ordering[:], self.ordering_asc[:], self.partitioning,
+            self.streaming_eligible, self.blocking, self.side_effects, self.cost_class
+        )
+        cp.top_k_fused = self.top_k_fused
+        cp.scan_spec = self.scan_spec
+        cp.rel_source = self.rel_source
+        cp.pushed_source_cols = self.pushed_source_cols[:]
+        cp.pushed_source_limit = self.pushed_source_limit
+        cp.exprs = self.exprs[:]
+        cp.pred = self.pred
+        cp.agg_keys = self.agg_keys[:]
+        cp.agg_specs = self.agg_specs[:]
+        cp.drop_nulls = self.drop_nulls
+        cp.maintain_order = self.maintain_order
+        cp.max_groups = self.max_groups
+        cp.join_how = self.join_how
+        cp.join_left_on = self.join_left_on[:]
+        cp.join_right_on = self.join_right_on[:]
+        cp.join_suffix = self.join_suffix
+        cp.join_nulls_equal = self.join_nulls_equal
+        cp.join_validate = self.join_validate
+        cp.join_max_rows = self.join_max_rows
+        cp.join_coerce = self.join_coerce
+        cp.join_build_side = self.join_build_side
+        cp.sort_by = self.sort_by[:]
+        cp.sort_asc = self.sort_asc[:]
+        cp.sort_nulls_first = self.sort_nulls_first
+        cp.limit_n = self.limit_n
+        cp.slice_offset = self.slice_offset
+        cp.slice_length = self.slice_length
+        cp.distinct_subset = self.distinct_subset
+        cp.distinct_keep = self.distinct_keep
+        cp.union_how = self.union_how
+        cp.win_part = self.win_part
+        cp.win_order = self.win_order
+        cp.win_asc = self.win_asc
+        cp.win_ops = self.win_ops[:]
+        cp.list_col = self.list_col
+        cp.list_col_name = self.list_col_name
+        cp.sink_kind = self.sink_kind
+        cp.sink_path = self.sink_path
+        cp.materialize_reason = self.materialize_reason
+        cp.udf_spec = self.udf_spec
+        cp.udf_nondeterministic = self.udf_nondeterministic
+        return cp
+
+    def structural_key(self: PlanNode) -> str:
+        """Canonical structural signature (excluding node_id) for rewrite-cycle & duplicate-scan detection."""
+        s: str = self.kind + "|in="
+        i: int = 0
+        while i < len(self.inputs):
+            s = s + str(self.inputs[i]) + ","
+            i = i + 1
+        s = s + "|cols=" + nox.strings.join(self.output_schema.names(), ",")
+        if len(self.pushed_source_cols) > 0:
+            s = s + "|pcols=" + nox.strings.join(self.pushed_source_cols, ",")
+        if self.pushed_source_limit >= 0:
+            s = s + "|plim=" + str(self.pushed_source_limit)
+        if self.scan_spec is not None:
+            sp: ScanSourceSpec = self.scan_spec
+            s = s + "|scan=" + sp.source_kind + ":" + sp.source_name + ":" + sp.path
+            s = s + "|spcols=" + nox.strings.join(sp.pushed_columns, ",") + "|slim=" + str(sp.pushed_limit)
+            sp_p_sk: ColExpr | None = sp.pushed_predicate
+            if sp_p_sk != None:
+                s = s + "|spred=" + expr_fingerprint(sp_p_sk)
+        if self.rel_source is not None:
+            rt: RelTable = self.rel_source
+            s = s + "|rel=" + str(rt.row_count) + "x" + str(rt.schema.width()) + ":" + nox.strings.join(rt.schema.names(), ",")
+        if len(self.exprs) > 0:
+            s = s + "|exprs="
+            j: int = 0
+            while j < len(self.exprs):
+                s = s + expr_fingerprint(self.exprs[j]) + ";"
+                j = j + 1
+        if self.pred is not None:
+            s = s + "|pred=" + expr_fingerprint(self.pred)
+        if self.kind == "Join":
+            s = s + "|j=" + self.join_how + ":" + nox.strings.join(self.join_left_on, ",") + "=" + nox.strings.join(self.join_right_on, ",") + "|b=" + self.join_build_side
+        elif self.kind == "Sort":
+            s = s + "|sort=" + nox.strings.join(self.sort_by, ",") + "|tk=" + ("1" if self.top_k_fused else "0")
+        elif self.kind == "Limit":
+            s = s + "|lim=" + str(self.limit_n)
+        elif self.kind == "Slice":
+            s = s + "|sl=" + str(self.slice_offset) + ":" + str(self.slice_length)
+        elif self.kind == "Aggregate":
+            s = s + "|agg=" + nox.strings.join(self.agg_keys, ",") + ":" + str(len(self.agg_specs))
+        return s
+
+# --- 4. Immutable LogicalPlan Container ---
+
+class LogicalPlan:
+    nodes: list[PlanNode]
+    root_id: int
+    opt_trace: list[str]
+    passes_executed: int
+    optimized: bool
+    physical_mode: str
+    physical_batch_rows: int
+    physical_workers: int
+    cse_reused_nodes: int
+
+    def __init__(
+        self: LogicalPlan,
+        nodes: list[PlanNode],
+        root_id: int,
+        opt_trace: list[str] | None = None,
+        passes_executed: int = 0,
+        optimized: bool = False,
+        physical_mode: str = "memory",
+        physical_batch_rows: int = 65536,
+        physical_workers: int = 1,
+        cse_reused_nodes: int = 0
+    ) -> None:
+        if len(nodes) > _MAX_PLAN_NODES:
+            raise ResourceLimitError("LogicalPlan exceeds max node count=" + str(_MAX_PLAN_NODES))
+        if root_id < 0:
+            raise PlanError("LogicalPlan root_id cannot be negative")
+        self.nodes = nodes
+        self.root_id = root_id
+        self.opt_trace = []
+        if opt_trace is not None:
+            i: int = 0
+            while i < len(opt_trace):
+                self.opt_trace.append(opt_trace[i])
+                i = i + 1
+        self.passes_executed = passes_executed
+        self.optimized = optimized
+        self.physical_mode = physical_mode
+        self.physical_batch_rows = physical_batch_rows
+        self.physical_workers = physical_workers
+        self.cse_reused_nodes = cse_reused_nodes
+
+    def node_by_id(self: LogicalPlan, nid: int) -> PlanNode:
+        if nid >= 0 and nid < len(self.nodes) and self.nodes[nid].node_id == nid:
+            return self.nodes[nid]
+        i: int = 0
+        while i < len(self.nodes):
+            if self.nodes[i].node_id == nid:
+                return self.nodes[i]
+            i = i + 1
+        raise PlanError("LogicalPlan node_id not found: " + str(nid))
+
+    def collect_schema(self: LogicalPlan) -> FrameSchema:
+        """Return planned output schema strictly from metadata (never scans or runs data)."""
+        return self.node_by_id(self.root_id).output_schema
+
+    def fingerprint(self: LogicalPlan) -> str:
+        order: list[int] = []
+        seen_fp: dict[int, bool] = {}
+        stack: list[int] = [self.root_id]
+        state: list[int] = [0]
+        while len(stack) > 0:
+            top_i: int = len(stack) - 1
+            nid: int = stack[top_i]
+            if state[top_i] == 0:
+                if nid in seen_fp:
+                    _p0: int = stack.pop()
+                    _s0: int = state.pop()
+                    continue
+                seen_fp[nid] = True
+                state[top_i] = 1
+                nd0: PlanNode = self.node_by_id(nid)
+                k0: int = len(nd0.inputs) - 1
+                while k0 >= 0:
+                    ch_id: int = nd0.inputs[k0]
+                    if not (ch_id in seen_fp):
+                        stack.append(ch_id)
+                        state.append(0)
+                    k0 = k0 - 1
+            else:
+                _p1: int = stack.pop()
+                _s1: int = state.pop()
+                order.append(nid)
+        parts: list[str] = []
+        pi: int = 0
+        while pi < len(order):
+            nd: PlanNode = self.node_by_id(order[pi])
+            parts.append(str(nd.node_id) + ":" + nd.structural_key())
+            pi = pi + 1
+        return nox.strings.join(parts, "#")
+
+    def explain_text(self: LogicalPlan) -> str:
+        lines: list[str] = []
+        header: str = "=== LogicalPlan (" + ("OPTIMIZED" if self.optimized else "UNOPTIMIZED")
+        header = header + ", physical=" + self.physical_mode + ", batch_rows=" + str(self.physical_batch_rows)
+        header = header + ", passes=" + str(self.passes_executed) + ", cse_reused=" + str(self.cse_reused_nodes) + ") ==="
+        lines.append(header)
+        printed_map: dict[int, bool] = {}
+        stack_n: list[int] = [self.root_id]
+        stack_d: list[int] = [0]
+        while len(stack_n) > 0:
+            nid: int = stack_n.pop()
+            depth: int = stack_d.pop()
+            nd: PlanNode = self.node_by_id(nid)
+            indent: str = ""
+            di: int = 0
+            while di < depth:
+                indent = indent + "  "
+                di = di + 1
+            trait: str = "materialize"
+            if nd.streaming_eligible:
+                trait = "streaming"
+            elif nd.blocking:
+                trait = "blocking"
+            extra: str = ""
+            if len(nd.pushed_source_cols) > 0:
+                extra = extra + " pushed_cols=[" + nox.strings.join(nd.pushed_source_cols, ",") + "]"
+            if nd.pushed_source_limit >= 0:
+                extra = extra + " pushed_limit=" + str(nd.pushed_source_limit)
+            ss_opt: ScanSourceSpec | None = nd.scan_spec
+            if ss_opt != None:
+                sp: ScanSourceSpec = ss_opt
+                extra = extra + " src=" + sp.source_kind + "(" + sp.source_name + ")"
+                if len(sp.pushed_columns) > 0:
+                    extra = extra + " pushed_cols=[" + nox.strings.join(sp.pushed_columns, ",") + "]"
+                sp_p_ew: ColExpr | None = sp.pushed_predicate
+                if sp_p_ew != None:
+                    extra = extra + " pushed_pred=" + expr_fingerprint(sp_p_ew)
+                if sp.pushed_limit >= 0:
+                    extra = extra + " pushed_limit=" + str(sp.pushed_limit)
+            if nd.top_k_fused:
+                extra = extra + " [top_k_fused]"
+            if nd.kind == "Join":
+                extra = extra + " how=" + nd.join_how + " build=" + nd.join_build_side
+            if nd.side_effects:
+                extra = extra + " [side_effects]"
+            reuse_tag: str = " [shared_ref]" if (nid in printed_map) else ""
+            lines.append(
+                indent + "#" + str(nd.node_id) + " " + nd.kind +
+                " -> cols=[" + nox.strings.join(nd.output_schema.names(), ",") + "]" +
+                " est_rows=" + str(nd.est_rows) +
+                " est_bytes=" + str(nd.est_bytes) +
+                " mode=" + trait +
+                " cost=" + nd.cost_class + extra + reuse_tag
+            )
+            if not (nid in printed_map):
+                printed_map[nid] = True
+                ci: int = len(nd.inputs) - 1
+                while ci >= 0:
+                    stack_n.append(nd.inputs[ci])
+                    stack_d.append(depth + 1)
+                    ci = ci - 1
+        if len(self.opt_trace) > 0:
+            lines.append("--- Optimizer Rule Trace ---")
+            ti: int = 0
+            while ti < len(self.opt_trace):
+                lines.append("  " + self.opt_trace[ti])
+                ti = ti + 1
+        return nox.strings.join(lines, "\n")
+
+    def explain_json(self: LogicalPlan) -> str:
+        w: JsonWriter = JsonWriter()
+        w.begin_object()
+        w.write_key("optimized")
+        w.write_bool(self.optimized)
+        w.write_key("root_id")
+        w.write_int(self.root_id)
+        w.write_key("physical_mode")
+        w.write_string(self.physical_mode)
+        w.write_key("passes_executed")
+        w.write_int(self.passes_executed)
+        w.write_key("cse_reused_nodes")
+        w.write_int(self.cse_reused_nodes)
+        w.write_key("nodes")
+        w.begin_array()
+        i: int = 0
+        while i < len(self.nodes):
+            nd: PlanNode = self.nodes[i]
+            w.begin_object()
+            w.write_key("node_id")
+            w.write_int(nd.node_id)
+            w.write_key("kind")
+            w.write_string(nd.kind)
+            w.write_key("inputs")
+            w.begin_array()
+            j: int = 0
+            while j < len(nd.inputs):
+                w.write_int(nd.inputs[j])
+                j = j + 1
+            w.end_array()
+            w.write_key("schema")
+            w.begin_array()
+            k: int = 0
+            nms: list[str] = nd.output_schema.names()
+            while k < len(nms):
+                w.write_string(nms[k])
+                k = k + 1
+            w.end_array()
+            w.write_key("est_rows")
+            w.write_int(nd.est_rows)
+            w.write_key("est_bytes")
+            w.write_int(nd.est_bytes)
+            w.write_key("streaming_eligible")
+            w.write_bool(nd.streaming_eligible)
+            w.write_key("blocking")
+            w.write_bool(nd.blocking)
+            w.write_key("side_effects")
+            w.write_bool(nd.side_effects)
+            w.write_key("cost_class")
+            w.write_string(nd.cost_class)
+            w.write_key("top_k_fused")
+            w.write_bool(nd.top_k_fused)
+            w.end_object()
+            i = i + 1
+        w.end_array()
+        w.write_key("rule_trace")
+        w.begin_array()
+        ti: int = 0
+        while ti < len(self.opt_trace):
+            w.write_string(self.opt_trace[ti])
+            ti = ti + 1
+        w.end_array()
+        w.end_object()
+        return w.build()
+
+# --- 5. Plan Construction Helpers (Bounded Metadata Only; Zero Scan) ---
+
+def _schema_fields(fs: FrameSchema) -> list[FrameField]:
+    out: list[FrameField] = []
+    i: int = 0
+    w: int = fs.width()
+    while i < w:
+        out.append(fs.field_at(i))
+        i = i + 1
+    return out
+
+def _unwrap_specs(xs: list[GroupAggSpec] | None) -> list[GroupAggSpec]:
+    out: list[GroupAggSpec] = []
+    if xs is not None:
+        i: int = 0
+        while i < len(xs):
+            out.append(xs[i])
+            i = i + 1
+    return out
+
+def _copy_nodes(nodes: list[PlanNode]) -> list[PlanNode]:
+    out: list[PlanNode] = []
+    i: int = 0
+    while i < len(nodes):
+        out.append(nodes[i].clone())
+        i = i + 1
+    return out
+
+def _est_row_bytes(fs: FrameSchema, rows: int) -> int:
+    w: int = fs.width()
+    if w <= 0 or rows <= 0:
+        return 0
+    per_row: int = checked_mul_nonneg(w, 8, "plan est_row_bytes")
+    return checked_mul_nonneg(per_row, rows, "plan est_bytes")
+
+class _BoundDepsRes:
+    schema: FrameSchema
+    deps: list[str]
+    def __init__(self: _BoundDepsRes, s: FrameSchema, d: list[str]) -> None:
+        self.schema = s
+        self.deps = d
+
+def _bound_deps_many(exprs: list[ColExpr], in_fs: FrameSchema, allow_agg: bool) -> _BoundDepsRes:
+    fields: list[FrameField] = []
+    deps: list[str] = []
+    seen_out: dict[str, bool] = {}
+    seen_dep: dict[str, bool] = {}
+    i: int = 0
+    while i < len(exprs):
+        b: BoundExpr = bind_expr(exprs[i], in_fs, allow_agg)
+        if b.output_name in seen_out:
+            raise SchemaError("duplicate output column in projection/with_columns: '" + b.output_name + "'")
+        seen_out[b.output_name] = True
+        fields.append(FrameField(b.output_name, b.output_dtype, True))
+        di: int = 0
+        while di < len(b.dependencies):
+            dnm: str = b.dependencies[di]
+            if not (dnm in seen_dep):
+                seen_dep[dnm] = True
+                deps.append(dnm)
+            di = di + 1
+        i = i + 1
+    return _BoundDepsRes(FrameSchema(fields), deps)
+
+def plan_from_rel(rt: RelTable) -> LogicalPlan:
+    est_b: int = 0
+    i: int = 0
+    while i < len(rt.cols):
+        est_b = checked_add_nonneg(est_b, rt.cols[i].logical_bytes(), "DataFrameSource logical_bytes")
+        i = i + 1
+    nd: PlanNode = PlanNode(
+        0, "DataFrameSource", [], rt.schema, [], rt.row_count, est_b,
+        [], [], "single", True, False, False, "low"
+    )
+    nd.rel_source = rt
+    return LogicalPlan([nd], 0)
+
+def plan_from_scan(spec: ScanSourceSpec) -> LogicalPlan:
+    nd: PlanNode = PlanNode(
+        0, "Scan", [], spec.effective_schema(), [], spec.est_rows, spec.est_bytes,
+        [], [], "single", True, False, False, "low"
+    )
+    nd.scan_spec = spec
+    return LogicalPlan([nd], 0)
+
+def plan_add_projection(p: LogicalPlan, exprs: list[ColExpr]) -> LogicalPlan:
+    if len(exprs) == 0:
+        raise ShapeError("LazyFrame.select requires at least 1 expression")
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    bd: _BoundDepsRes = _bound_deps_many(exprs, in_nd.output_schema, True)
+    out_fs: FrameSchema = bd.schema
+    deps: list[str] = bd.deps
+    # Check if aggregate scalar expression shrinks rows to 1
+    out_rows: int = in_nd.est_rows
+    has_agg: bool = False
+    ai: int = 0
+    while ai < len(exprs):
+        if exprs[ai].kind == "agg":
+            has_agg = True
+        ai = ai + 1
+    if has_agg:
+        out_rows = 1 if in_nd.est_rows > 0 else 0
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Projection", [p.root_id], out_fs, deps, out_rows, _est_row_bytes(out_fs, out_rows),
+        in_nd.ordering if not has_agg else [], in_nd.ordering_asc if not has_agg else [],
+        in_nd.partitioning, not has_agg, has_agg, False, "low"
+    )
+    nd.exprs = exprs[:]
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_with_columns(p: LogicalPlan, exprs: list[ColExpr]) -> LogicalPlan:
+    if len(exprs) == 0:
+        return p
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    in_fs: FrameSchema = in_nd.output_schema
+    bound_map: dict[str, FrameField] = {}
+    deps: list[str] = []
+    seen_dep: dict[str, bool] = {}
+    i: int = 0
+    while i < len(exprs):
+        b: BoundExpr = bind_expr(exprs[i], in_fs, True)
+        bound_map[b.output_name] = FrameField(b.output_name, b.output_dtype, True)
+        di: int = 0
+        while di < len(b.dependencies):
+            dnm: str = b.dependencies[di]
+            if not (dnm in seen_dep):
+                seen_dep[dnm] = True
+                deps.append(dnm)
+            di = di + 1
+        i = i + 1
+
+    fields: list[FrameField] = []
+    replaced: dict[str, bool] = {}
+    k: int = 0
+    while k < in_fs.width():
+        f: FrameField = in_fs.field_at(k)
+        if f.name() in bound_map:
+            fields.append(bound_map[f.name()])
+            replaced[f.name()] = True
+        else:
+            fields.append(f)
+        k = k + 1
+    m: int = 0
+    while m < len(exprs):
+        nm: str = exprs[m].output_name()
+        if not (nm in replaced):
+            fields.append(bound_map[nm])
+            replaced[nm] = True
+        m = m + 1
+
+    out_fs: FrameSchema = FrameSchema(fields)
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "WithColumns", [p.root_id], out_fs, deps, in_nd.est_rows, _est_row_bytes(out_fs, in_nd.est_rows),
+        [], [], in_nd.partitioning, True, False, False, "low"
+    )
+    nd.exprs = exprs[:]
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_filter(p: LogicalPlan, pred: ColExpr) -> LogicalPlan:
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    b: BoundExpr = bind_expr(pred, in_nd.output_schema, False)
+    if b.output_dtype.id_code() != 1 and b.output_dtype.id_code() != 0:
+        raise DTypeError("LazyFrame.filter predicate must evaluate to Bool, got: " + b.output_dtype.name())
+    est_r: int = in_nd.est_rows // 2 if in_nd.est_rows > 1 else in_nd.est_rows
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Filter", [p.root_id], in_nd.output_schema, b.dependencies[:], est_r, _est_row_bytes(in_nd.output_schema, est_r),
+        in_nd.ordering, in_nd.ordering_asc, in_nd.partitioning, True, False, False, "low"
+    )
+    nd.pred = pred
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_aggregate(
+    p: LogicalPlan,
+    keys: list[str],
+    agg_exprs: list[ColExpr] | None,
+    agg_specs: list[GroupAggSpec] | None,
+    drop_nulls: bool = False,
+    maintain_order: bool = True,
+    max_groups: int = 0
+) -> LogicalPlan:
+    if len(keys) == 0:
+        raise ColumnNotFoundError("group_by requires at least 1 key column")
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    in_fs: FrameSchema = in_nd.output_schema
+    out_fields: list[FrameField] = []
+    deps: list[str] = []
+    seen_dep: dict[str, bool] = {}
+
+    ki: int = 0
+    while ki < len(keys):
+        kn: str = keys[ki]
+        kf: FrameField = in_fs.field(kn)
+        out_fields.append(FrameField(kn, kf.dtype(), not drop_nulls))
+        if not (kn in seen_dep):
+            seen_dep[kn] = True
+            deps.append(kn)
+        ki = ki + 1
+
+    specs: list[GroupAggSpec] = []
+    exprs_copy: list[ColExpr] = []
+    if agg_exprs is not None and len(agg_exprs) > 0:
+        ei: int = 0
+        while ei < len(agg_exprs):
+            ex: ColExpr = agg_exprs[ei]
+            exprs_copy.append(ex)
+            _b: BoundExpr = bind_expr(ex, in_fs, True)
+            if ex.kind != "agg" or len(ex.args) == 0 or ex.args[0].kind != "col":
+                raise UnsupportedFeatureError("LazyGroupBy.agg expects aggregate over col(...)")
+            tcol: str = ex.args[0].col_name
+            out_nm: str = ex.output_name()
+            if out_nm == tcol:
+                out_nm = tcol + "_" + ex.op
+            specs.append(GroupAggSpec(ex.op, tcol, out_nm, ex.arg_i1, 1000000))
+            ei = ei + 1
+    elif agg_specs is not None:
+        specs = _unwrap_specs(agg_specs)
+    if len(specs) == 0:
+        raise ShapeError("LazyGroupBy requires at least 1 aggregate")
+
+    ai: int = 0
+    while ai < len(specs):
+        sp: GroupAggSpec = specs[ai]
+        out_dt: DType = dtype_int64()
+        if not (sp.target_col == "" and sp.op == "count"):
+            tf: FrameField = in_fs.field(sp.target_col)
+            if not (sp.target_col in seen_dep):
+                seen_dep[sp.target_col] = True
+                deps.append(sp.target_col)
+            if sp.op == "count" or sp.op == "count_valid" or sp.op == "n_unique":
+                out_dt = dtype_int64()
+            elif sp.op == "mean" or sp.op == "variance" or sp.op == "std":
+                if not tf.dtype().is_numeric() or tf.dtype().id_code() == 16:
+                    raise DTypeError(sp.op + " unsupported on dtype: " + tf.dtype().name())
+                out_dt = dtype_float64()
+            elif sp.op == "sum":
+                if tf.dtype().is_signed_int() or (tf.dtype().is_unsigned_int() and tf.dtype().id_code() != 9):
+                    out_dt = dtype_int64()
+                elif tf.dtype().id_code() == 11 or tf.dtype().id_code() == 16:
+                    out_dt = tf.dtype()
+                else:
+                    raise DTypeError("sum unsupported on dtype: " + tf.dtype().name())
+            else:
+                out_dt = tf.dtype()
+        out_fields.append(FrameField(sp.output_col, out_dt, True))
+        ai = ai + 1
+
+    out_fs: FrameSchema = FrameSchema(out_fields)
+    est_g: int = (in_nd.est_rows // 10) if in_nd.est_rows >= 10 else in_nd.est_rows
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Aggregate", [p.root_id], out_fs, deps, est_g, _est_row_bytes(out_fs, est_g),
+        [], [], "hash", False, True, False, "blocking"
+    )
+    nd.agg_keys = keys[:]
+    nd.agg_specs = specs
+    nd.exprs = exprs_copy
+    nd.drop_nulls = drop_nulls
+    nd.maintain_order = maintain_order
+    nd.max_groups = max_groups
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+class _MergeNodesRes:
+    nodes: list[PlanNode]
+    root_id: int
+    def __init__(self: _MergeNodesRes, nodes: list[PlanNode], root_id: int) -> None:
+        self.nodes = nodes
+        self.root_id = root_id
+
+def _merge_plan_nodes(base_nodes: list[PlanNode], other: LogicalPlan) -> _MergeNodesRes:
+    """Rebases `other` DAG into `base_nodes` with fresh monotonic node IDs."""
+    id_map: dict[int, int] = {}
+    i: int = 0
+    while i < len(other.nodes):
+        src: PlanNode = other.nodes[i]
+        new_id: int = len(base_nodes)
+        id_map[src.node_id] = new_id
+        cp: PlanNode = src.clone()
+        cp.node_id = new_id
+        remapped_in: list[int] = []
+        j: int = 0
+        while j < len(src.inputs):
+            remapped_in.append(id_map[src.inputs[j]])
+            j = j + 1
+        cp.inputs = remapped_in
+        base_nodes.append(cp)
+        i = i + 1
+    return _MergeNodesRes(base_nodes, id_map[other.root_id])
+
+def plan_add_join(
+    left_p: LogicalPlan,
+    right_p: LogicalPlan,
+    how: str,
+    left_on: list[str],
+    right_on: list[str],
+    suffix: str = "_right",
+    nulls_equal: bool = False,
+    validate: str = "many_to_many",
+    max_output_rows: int = 0,
+    coerce: bool = False
+) -> LogicalPlan:
+    if how != "inner" and how != "left" and how != "right" and how != "full" and how != "cross" and how != "semi" and how != "anti":
+        raise DTypeError("unsupported join mode: '" + how + "'")
+    l_root: PlanNode = left_p.node_by_id(left_p.root_id)
+    r_root: PlanNode = right_p.node_by_id(right_p.root_id)
+    lfs: FrameSchema = l_root.output_schema
+    rfs: FrameSchema = r_root.output_schema
+
+    if how != "cross":
+        if len(left_on) == 0 or len(left_on) != len(right_on):
+            raise ShapeError("join keys must be non-empty and equal length")
+        ki: int = 0
+        while ki < len(left_on):
+            lf: FrameField = lfs.field(left_on[ki])
+            rf: FrameField = rfs.field(right_on[ki])
+            ld: DType = lf.dtype()
+            rd: DType = rf.dtype()
+            int_l: bool = ld.is_signed_int() or (ld.is_unsigned_int() and ld.id_code() != 9) or ld.is_temporal()
+            int_r: bool = rd.is_signed_int() or (rd.is_unsigned_int() and rd.id_code() != 9) or rd.is_temporal()
+            if (not ld.equals(rd)) and (not (int_l and int_r)):
+                if not (coerce and ((ld.is_numeric() and rd.is_numeric()) or (ld.id_code() == 12 and rd.id_code() == 17) or (ld.id_code() == 17 and rd.id_code() == 12))):
+                    raise DTypeError("join key dtype mismatch: " + ld.name() + " vs " + rd.name())
+            ki = ki + 1
+
+    # Infer exact join output schema
+    out_fields: list[FrameField] = []
+    if how == "semi" or how == "anti":
+        out_fields = _schema_fields(lfs)
+    else:
+        r_omit: dict[str, bool] = {}
+        if how == "inner" or how == "left":
+            oi: int = 0
+            while oi < len(right_on):
+                r_omit[right_on[oi]] = True
+                oi = oi + 1
+        seen_names: dict[str, bool] = {}
+        li: int = 0
+        while li < lfs.width():
+            f_l: FrameField = lfs.field_at(li)
+            out_fields.append(FrameField(f_l.name(), f_l.dtype(), True if (how == "right" or how == "full") else f_l.nullable()))
+            seen_names[f_l.name()] = True
+            li = li + 1
+        ri: int = 0
+        while ri < rfs.width():
+            f_r: FrameField = rfs.field_at(ri)
+            if not (f_r.name() in r_omit):
+                nm: str = f_r.name()
+                if nm in seen_names:
+                    nm = nm + suffix
+                if nm in seen_names:
+                    raise SchemaError("join output column collision after suffix: '" + nm + "'")
+                seen_names[nm] = True
+                out_fields.append(FrameField(nm, f_r.dtype(), True))
+            ri = ri + 1
+
+    out_fs: FrameSchema = FrameSchema(out_fields)
+    nodes: list[PlanNode] = _copy_nodes(left_p.nodes)
+    mr: _MergeNodesRes = _merge_plan_nodes(nodes, right_p)
+    nodes = mr.nodes
+    new_r_id: int = mr.root_id
+    est_r: int = l_root.est_rows
+    if how == "cross":
+        est_r = checked_mul_nonneg(l_root.est_rows, r_root.est_rows, "plan cross join est_rows")
+    nid: int = len(nodes)
+    refs: list[str] = left_on[:] + right_on[:]
+    nd: PlanNode = PlanNode(
+        nid, "Join", [left_p.root_id, new_r_id], out_fs, refs, est_r, _est_row_bytes(out_fs, est_r),
+        [], [], "hash", False, True, False, "high"
+    )
+    nd.join_how = how
+    nd.join_left_on = left_on[:]
+    nd.join_right_on = right_on[:]
+    nd.join_suffix = suffix
+    nd.join_nulls_equal = nulls_equal
+    nd.join_validate = validate
+    nd.join_max_rows = max_output_rows
+    nd.join_coerce = coerce
+    nd.join_build_side = "right" if r_root.est_rows <= l_root.est_rows else "left"
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_sort(p: LogicalPlan, by: list[str], ascending: list[bool] | None = None, nulls_first: bool = False) -> LogicalPlan:
+    if len(by) == 0:
+        raise ShapeError("LazyFrame.sort requires at least 1 key column")
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    in_fs: FrameSchema = in_nd.output_schema
+    asc: list[bool] = []
+    i: int = 0
+    while i < len(by):
+        _f: FrameField = in_fs.field(by[i])
+        asc.append(ascending[i] if (ascending is not None and i < len(ascending)) else True)
+        i = i + 1
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Sort", [p.root_id], in_fs, by[:], in_nd.est_rows, in_nd.est_bytes,
+        by[:], asc, "single", False, True, False, "blocking"
+    )
+    nd.sort_by = by[:]
+    nd.sort_asc = asc
+    nd.sort_nulls_first = nulls_first
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_limit(p: LogicalPlan, n: int) -> LogicalPlan:
+    if n < 0:
+        raise ShapeError("LazyFrame.limit cannot be negative")
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    est_r: int = n if n < in_nd.est_rows else in_nd.est_rows
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Limit", [p.root_id], in_nd.output_schema, [], est_r, _est_row_bytes(in_nd.output_schema, est_r),
+        in_nd.ordering, in_nd.ordering_asc, in_nd.partitioning, True, False, False, "low"
+    )
+    nd.limit_n = n
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_slice(p: LogicalPlan, offset: int, length: int) -> LogicalPlan:
+    if offset < 0 or length < 0:
+        raise ShapeError("LazyFrame.slice offset and length must be non-negative")
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    rem: int = (in_nd.est_rows - offset) if in_nd.est_rows > offset else 0
+    est_r: int = length if length < rem else rem
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Slice", [p.root_id], in_nd.output_schema, [], est_r, _est_row_bytes(in_nd.output_schema, est_r),
+        in_nd.ordering, in_nd.ordering_asc, in_nd.partitioning, True, False, False, "low"
+    )
+    nd.slice_offset = offset
+    nd.slice_length = length
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_distinct(p: LogicalPlan, subset: list[str] | None = None, keep: str = "first", maintain_order: bool = True) -> LogicalPlan:
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    in_fs: FrameSchema = in_nd.output_schema
+    refs: list[str] = []
+    if subset is not None and len(subset) > 0:
+        i: int = 0
+        while i < len(subset):
+            _f: FrameField = in_fs.field(subset[i])
+            refs.append(subset[i])
+            i = i + 1
+    else:
+        refs = in_fs.names()
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Distinct", [p.root_id], in_fs, refs, in_nd.est_rows, in_nd.est_bytes,
+        in_nd.ordering if maintain_order else [], in_nd.ordering_asc if maintain_order else [],
+        "hash", False, True, False, "medium"
+    )
+    nd.distinct_subset = subset
+    nd.distinct_keep = keep
+    nd.maintain_order = maintain_order
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_union(plans: list[LogicalPlan], how: str = "vertical") -> LogicalPlan:
+    if len(plans) == 0:
+        raise ShapeError("concat_lazy requires at least 1 LazyFrame")
+    if how != "vertical" and how != "diagonal" and how != "horizontal":
+        raise DTypeError("unsupported union/concat mode: '" + how + "'")
+    nodes: list[PlanNode] = _copy_nodes(plans[0].nodes)
+    in_ids: list[int] = [plans[0].root_id]
+    r0: PlanNode = plans[0].node_by_id(plans[0].root_id)
+    tot_rows: int = r0.est_rows
+    out_fs: FrameSchema = r0.output_schema
+    seen_fields: dict[str, FrameField] = {}
+    ordered_fields: list[FrameField] = _schema_fields(out_fs)
+    fi: int = 0
+    while fi < len(ordered_fields):
+        seen_fields[ordered_fields[fi].name()] = ordered_fields[fi]
+        fi = fi + 1
+
+    pi: int = 1
+    while pi < len(plans):
+        other: LogicalPlan = plans[pi]
+        oroot: PlanNode = other.node_by_id(other.root_id)
+        ofs: FrameSchema = oroot.output_schema
+        if how == "vertical":
+            if ofs.width() != out_fs.width():
+                raise SchemaError("vertical union width mismatch")
+            ci: int = 0
+            while ci < ofs.width():
+                if not ofs.field_at(ci).dtype().equals(out_fs.field_at(ci).dtype()) or ofs.field_at(ci).name() != out_fs.field_at(ci).name():
+                    raise SchemaError("vertical union column mismatch on index " + str(ci))
+                ci = ci + 1
+            tot_rows = checked_add_nonneg(tot_rows, oroot.est_rows, "union est_rows")
+        elif how == "diagonal":
+            tot_rows = checked_add_nonneg(tot_rows, oroot.est_rows, "union diagonal est_rows")
+            ci2: int = 0
+            while ci2 < ofs.width():
+                f2: FrameField = ofs.field_at(ci2)
+                if f2.name() in seen_fields:
+                    if not seen_fields[f2.name()].dtype().equals(f2.dtype()):
+                        raise DTypeError("diagonal union dtype conflict on '" + f2.name() + "'")
+                else:
+                    nf: FrameField = FrameField(f2.name(), f2.dtype(), True)
+                    seen_fields[f2.name()] = nf
+                    ordered_fields.append(nf)
+                ci2 = ci2 + 1
+        else:
+            ci3: int = 0
+            while ci3 < ofs.width():
+                f3: FrameField = ofs.field_at(ci3)
+                if f3.name() in seen_fields:
+                    raise SchemaError("horizontal union duplicate column: '" + f3.name() + "'")
+                seen_fields[f3.name()] = f3
+                ordered_fields.append(f3)
+                ci3 = ci3 + 1
+        mr2: _MergeNodesRes = _merge_plan_nodes(nodes, other)
+        nodes = mr2.nodes
+        in_ids.append(mr2.root_id)
+        pi = pi + 1
+
+    if how != "vertical":
+        out_fs = FrameSchema(ordered_fields)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Union", in_ids, out_fs, [], tot_rows, _est_row_bytes(out_fs, tot_rows),
+        [], [], "single", how == "vertical", how != "vertical", False, "low"
+    )
+    nd.union_how = how
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_window(
+    p: LogicalPlan,
+    partition_by: list[str] | None,
+    order_by: list[str] | None,
+    ascending: bool,
+    ops: list[WindowOpSpec]
+) -> LogicalPlan:
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    in_fs: FrameSchema = in_nd.output_schema
+    out_fields: list[FrameField] = _schema_fields(in_fs)
+    deps: list[str] = []
+    seen_dep: dict[str, bool] = {}
+
+    if partition_by is not None:
+        pi: int = 0
+        while pi < len(partition_by):
+            _f: FrameField = in_fs.field(partition_by[pi])
+            if not (partition_by[pi] in seen_dep):
+                seen_dep[partition_by[pi]] = True
+                deps.append(partition_by[pi])
+            pi = pi + 1
+    if order_by is not None:
+        oi: int = 0
+        while oi < len(order_by):
+            _f2: FrameField = in_fs.field(order_by[oi])
+            if not (order_by[oi] in seen_dep):
+                seen_dep[order_by[oi]] = True
+                deps.append(order_by[oi])
+            oi = oi + 1
+    wi: int = 0
+    while wi < len(ops):
+        wop: WindowOpSpec = ops[wi]
+        if wop.kind == "row_number" or wop.kind == "rank" or wop.kind == "dense_rank":
+            out_fields.append(FrameField(wop.output_col, dtype_int64(), False))
+        elif wop.kind == "lag" or wop.kind == "lead":
+            tf: FrameField = in_fs.field(wop.target_col)
+            if not (wop.target_col in seen_dep):
+                seen_dep[wop.target_col] = True
+                deps.append(wop.target_col)
+            out_fields.append(FrameField(wop.output_col, tf.dtype(), True))
+        else:
+            _tf2: FrameField = in_fs.field(wop.target_col)
+            if not (wop.target_col in seen_dep):
+                seen_dep[wop.target_col] = True
+                deps.append(wop.target_col)
+            out_fields.append(FrameField(wop.output_col, dtype_float64(), True))
+        wi = wi + 1
+
+    out_fs: FrameSchema = FrameSchema(out_fields)
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Window", [p.root_id], out_fs, deps, in_nd.est_rows, _est_row_bytes(out_fs, in_nd.est_rows),
+        in_nd.ordering, in_nd.ordering_asc, "hash", False, True, False, "high"
+    )
+    nd.win_part = partition_by
+    nd.win_order = order_by
+    nd.win_asc = ascending
+    nd.win_ops = ops[:]
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_explode(p: LogicalPlan, list_col: ListColumn) -> LogicalPlan:
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    in_fs: FrameSchema = in_nd.output_schema
+    if in_fs.has_field(list_col.name):
+        raise SchemaError("explode column name collides with existing column: '" + list_col.name + "'")
+    fields: list[FrameField] = _schema_fields(in_fs)
+    fields.append(FrameField(list_col.name, list_col.child.dtype(), True))
+    out_fs: FrameSchema = FrameSchema(fields)
+    est_r: int = list_col.child.len() if list_col.child.len() > in_nd.est_rows else in_nd.est_rows
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Explode", [p.root_id], out_fs, [], est_r, _est_row_bytes(out_fs, est_r),
+        [], [], in_nd.partitioning, False, False, False, "medium"
+    )
+    nd.list_col = list_col
+    nd.list_col_name = list_col.name
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_sink(p: LogicalPlan, sink_kind: str, target_path: str) -> LogicalPlan:
+    if target_path == "":
+        raise PlanError("Sink target_path cannot be empty")
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Sink", [p.root_id], in_nd.output_schema, [], in_nd.est_rows, in_nd.est_bytes,
+        in_nd.ordering, in_nd.ordering_asc, in_nd.partitioning, True, False, True, "medium"
+    )
+    nd.sink_kind = sink_kind
+    nd.sink_path = target_path
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_materialize(p: LogicalPlan, reason: str = "explicit") -> LogicalPlan:
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "Materialize", [p.root_id], in_nd.output_schema, [], in_nd.est_rows, in_nd.est_bytes,
+        in_nd.ordering, in_nd.ordering_asc, in_nd.partitioning, False, True, False, "blocking"
+    )
+    nd.materialize_reason = reason
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+def plan_add_udf_barrier(
+    p: LogicalPlan,
+    spec: UdfSpec,
+    input_cols: list[str],
+    nondeterministic: bool = False,
+    side_effects: bool = False
+) -> LogicalPlan:
+    in_nd: PlanNode = p.node_by_id(p.root_id)
+    in_fs: FrameSchema = in_nd.output_schema
+    if len(input_cols) != len(spec.input_dtypes):
+        raise ShapeError("UdfSpec input_cols length mismatch input_dtypes")
+    i: int = 0
+    while i < len(input_cols):
+        f: FrameField = in_fs.field(input_cols[i])
+        if not f.dtype().equals(spec.input_dtypes[i]):
+            raise DTypeError("UDF input dtype mismatch on '" + input_cols[i] + "'")
+        i = i + 1
+    out_fs: FrameSchema = FrameSchema(_schema_fields(in_fs) + [FrameField(spec.name, spec.output_dtype, True)])
+    nodes: list[PlanNode] = _copy_nodes(p.nodes)
+    nid: int = len(nodes)
+    nd: PlanNode = PlanNode(
+        nid, "UdfBarrier", [p.root_id], out_fs, input_cols[:], in_nd.est_rows, _est_row_bytes(out_fs, in_nd.est_rows),
+        [], [], "single", False, True, side_effects or nondeterministic, "blocking"
+    )
+    nd.udf_spec = spec
+    nd.udf_nondeterministic = nondeterministic or (not spec.deterministic)
+    nodes.append(nd)
+    return LogicalPlan(nodes, nid)
+
+# --- 6. Versioned Safe Plan Serialization (Callbacks Strictly Rejected) ---
+
+def _expr_has_callback(e: ColExpr) -> bool:
+    if e.kind == "udf":
+        return True
+    i: int = 0
+    while i < len(e.args):
+        if _expr_has_callback(e.args[i]):
+            return True
+        i = i + 1
+    return False
+
+def plan_to_json(p: LogicalPlan) -> str:
+    """Versioned safe plan schema serializer ('atlas.plan.v1'). Rejects plans with callbacks/UdfBarrier."""
+    i: int = 0
+    while i < len(p.nodes):
+        nd: PlanNode = p.nodes[i]
+        if nd.kind == "UdfBarrier":
+            raise PlanError("cannot serialize plan containing UdfBarrier runtime callback")
+        if nd.pred is not None and _expr_has_callback(nd.pred):
+            raise PlanError("cannot serialize plan containing UDF expression callback")
+        ei: int = 0
+        while ei < len(nd.exprs):
+            if _expr_has_callback(nd.exprs[ei]):
+                raise PlanError("cannot serialize plan containing UDF expression callback")
+            ei = ei + 1
+        i = i + 1
+
+    w: JsonWriter = JsonWriter()
+    w.begin_object()
+    w.write_key("version")
+    w.write_string("atlas.plan.v1")
+    w.write_key("root_id")
+    w.write_int(p.root_id)
+    w.write_key("optimized")
+    w.write_bool(p.optimized)
+    w.write_key("physical_mode")
+    w.write_string(p.physical_mode)
+    w.write_key("nodes")
+    w.begin_array()
+    k: int = 0
+    while k < len(p.nodes):
+        nd2: PlanNode = p.nodes[k]
+        w.begin_object()
+        w.write_key("node_id")
+        w.write_int(nd2.node_id)
+        w.write_key("kind")
+        w.write_string(nd2.kind)
+        w.write_key("has_callback")
+        w.write_bool(False)
+        w.write_key("inputs")
+        w.begin_array()
+        ii: int = 0
+        while ii < len(nd2.inputs):
+            w.write_int(nd2.inputs[ii])
+            ii = ii + 1
+        w.end_array()
+        w.write_key("schema")
+        w.begin_array()
+        nms: list[str] = nd2.output_schema.names()
+        si: int = 0
+        while si < len(nms):
+            w.write_string(nms[si])
+            si = si + 1
+        w.end_array()
+        w.end_object()
+        k = k + 1
+    w.end_array()
+    w.end_object()
+    return w.build()
+
+def plan_validate_serialized_json(raw: str) -> str:
+    """Validates serialized JSON plan schema version, node count bounds, and zero callbacks."""
+    root: JsonValue = nox.json.parse("null")
+    try:
+        root = nox.json.parse(raw)
+    except JsonError as je:
+        raise PlanError("invalid serialized JSON plan: " + str(je)) from je
+    rp: int = pos_root(root)
+    if pos_kind(root, rp) != 5:
+        raise PlanError("serialized plan must be a JSON object")
+    ver_p: int = pos_find(root, rp, "version")
+    if ver_p < 0 or pos_kind(root, ver_p) != 3:
+        raise PlanError("serialized plan missing version string")
+    ver: str = pos_str(root, ver_p)
+    if ver != "atlas.plan.v1":
+        raise PlanError("unsupported serialized plan version: '" + ver + "'")
+    nodes_p: int = pos_find(root, rp, "nodes")
+    if nodes_p < 0 or pos_kind(root, nodes_p) != 4:
+        raise PlanError("serialized plan missing nodes array")
+    n_len: int = pos_len(root, nodes_p)
+    if n_len <= 0 or n_len > _MAX_PLAN_NODES:
+        raise ResourceLimitError("serialized plan node count out of bounds: " + str(n_len))
+    i: int = 0
+    while i < n_len:
+        np: int = pos_at(root, nodes_p, i)
+        if pos_kind(root, np) != 5:
+            raise PlanError("serialized plan node must be an object")
+        kp: int = pos_find(root, np, "kind")
+        if kp < 0 or pos_kind(root, kp) != 3:
+            raise PlanError("serialized plan node missing kind")
+        if pos_str(root, kp) == "UdfBarrier":
+            raise PlanError("serialized plan cannot contain UdfBarrier")
+        hcb_p: int = pos_find(root, np, "has_callback")
+        if hcb_p >= 0 and pos_kind(root, hcb_p) == 1 and pos_bool(root, hcb_p):
+            raise PlanError("serialized plan cannot contain callbacks")
+        i = i + 1
+    return ver

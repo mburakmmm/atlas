@@ -1,0 +1,16 @@
+import nox.strings
+import nox.unicode
+
+def run_dtype_probe() -> None:
+    xs_u8: list[u8] = [u8(0), u8(255)]
+    xs_i16: list[i16] = [i16(-32768), i16(32767)]
+    xs_i32: list[i32] = [i32(-100), i32(100)]
+    xs_u64: list[u64] = [u64(0), (u64(1) << 63) + u64(7)]
+    assert len(xs_u8) == 2
+    assert xs_i16[0] == i16(-32768)
+    assert xs_i32[1] == i32(100)
+    assert xs_u64[1] > u64(9223372036854775807)
+    print("U64_MAX_OK=" + str(xs_u64[1]))
+    print("DTYPE_PROBE_OK")
+
+run_dtype_probe()

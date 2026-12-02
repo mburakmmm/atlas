@@ -1,0 +1,16 @@
+# P-WASM minimal portable math/columnar probe
+def dot_i64(a: list[int], b: list[int]) -> int:
+    s: int = 0
+    i: int = 0
+    n: int = len(a)
+    while i < n:
+        s = s + (a[i] * b[i])
+        i = i + 1
+    return s
+
+def run_probe() -> None:
+    x: list[int] = [1, 2, 3, 4]
+    y: list[int] = [10, 20, 30, 40]
+    print("WASM_DOT=" + str(dot_i64(x, y)))
+
+run_probe()

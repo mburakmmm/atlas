@@ -1,0 +1,1881 @@
+# df_relational.nox — Expansion II Columnar Joins (7 modes + AsOf + Cardinality Preflight + Output Caps),
+# Top-K, Unique/Distinct, Diagonal/Vertical Concat, Unpivot/Pivot/Crosstab/Transpose/Rank/ValueCounts/Sample,
+# Nested List/Struct (Explode/Unnest), and Columnar Window Functions.
+# Pure Nox, 100% freestanding & wasm32-wasi portable.
+
+__all__: list[str] = [
+    "ListColumn", "StructColumn", "WindowOpSpec",
+    "take_padded", "rel_join", "rel_join_sorted_merge", "rel_join_asof",
+    "rel_unique", "rel_is_duplicated", "rel_top_k", "rel_concat",
+    "rel_unpivot", "rel_pivot", "rel_crosstab", "rel_transpose",
+    "rel_value_counts", "rel_rank", "rel_sample",
+    "rel_explode_list", "rel_unnest_struct", "rel_window_apply"
+]
+
+import nox.decimal
+from nox.decimal import Decimal
+import nox.strings
+import errors
+from errors import DTypeError, SchemaError, ColumnNotFoundError, ShapeError, AggregationError, ResourceLimitError, UnsupportedFeatureError, SortError
+import values
+from values import is_nan, float_nan, checked_add_int64
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, NullBitmap, NullBitmapBuilder,
+    checked_mul_nonneg, checked_add_nonneg,
+    dtype_null, dtype_int64, dtype_float64, dtype_utf8, dtype_bool, dtype_decimal,
+    bitmap_all_valid
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray, IntColumnBuilder, UInt64ColumnBuilder, FloatColumnBuilder,
+    BoolColumnBuilder, Utf8ColumnBuilder, BinaryColumnBuilder, DecimalColumnBuilder,
+    CategoricalColumnBuilder, default_chunk_rows
+)
+import df_series
+from df_series import Series, series_from_chunked, series_all_null, series_ints, series_floats, series_strs, series_bools
+import df_kernels
+from df_kernels import stable_sort_indices_multi, kernel_sum
+import df_hash
+from df_hash import canonical_composite_key, canonical_scalar_key, keys_equal_rows
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec, rel_group_by_specs
+
+_MAX_CHILD_ELEMENTS: int = 10000000
+
+def _is_int_r(dt: DType) -> bool:
+    return dt.is_signed_int() or (dt.is_unsigned_int() and dt.id_code() != 9)
+
+# --- 1. Null-Padded Gather (`-1` => Null) ---
+
+def take_padded(s: Series, indices: list[int]) -> Series:
+    m: int = len(indices)
+    dt: DType = s.dtype()
+    if m == 0:
+        return series_all_null(s.name(), dt, 0)
+    has_pad: bool = False
+    chk: int = 0
+    while chk < m:
+        if indices[chk] < 0:
+            has_pad = True
+            break
+        chk = chk + 1
+    if not has_pad:
+        return s.take(indices)
+
+    pk: str = dt.physical_kind()
+    if pk == "null":
+        return series_all_null(s.name(), dt, m)
+    if pk == "int64":
+        ib: IntColumnBuilder = IntColumnBuilder(dt, m)
+        i: int = 0
+        while i < m:
+            idx: int = indices[i]
+            if idx < 0 or s.is_null(idx):
+                ib.append_null()
+            else:
+                ib.append_int(s.get_int(idx))
+            i = i + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+    if pk == "u64":
+        ub: UInt64ColumnBuilder = UInt64ColumnBuilder(m)
+        i2: int = 0
+        while i2 < m:
+            idx2: int = indices[i2]
+            if idx2 < 0 or s.is_null(idx2):
+                ub.append_null()
+            else:
+                ub.append_u64(s.get_u64(idx2))
+            i2 = i2 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [ub.finish()]).rechunk(default_chunk_rows()))
+    if pk == "float64":
+        fb: FloatColumnBuilder = FloatColumnBuilder(m)
+        i3: int = 0
+        while i3 < m:
+            idx3: int = indices[i3]
+            if idx3 < 0 or s.is_null(idx3):
+                fb.append_null()
+            else:
+                fb.append_float(s.get_float(idx3))
+            i3 = i3 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [fb.finish()]).rechunk(default_chunk_rows()))
+    if pk == "bitpack":
+        bb: BoolColumnBuilder = BoolColumnBuilder(m)
+        i4: int = 0
+        while i4 < m:
+            idx4: int = indices[i4]
+            if idx4 < 0 or s.is_null(idx4):
+                bb.append_null()
+            else:
+                bb.append_bool(s.get_bool(idx4))
+            i4 = i4 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [bb.finish()]).rechunk(default_chunk_rows()))
+    if pk == "utf8_offsets":
+        sb: Utf8ColumnBuilder = Utf8ColumnBuilder(m, False)
+        i5: int = 0
+        while i5 < m:
+            idx5: int = indices[i5]
+            if idx5 < 0 or s.is_null(idx5):
+                sb.append_null()
+            else:
+                sb.append_str(s.get_str(idx5))
+            i5 = i5 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [sb.finish()]).rechunk(default_chunk_rows()))
+    if pk == "binary_offsets":
+        binb: BinaryColumnBuilder = BinaryColumnBuilder(m)
+        i6: int = 0
+        while i6 < m:
+            idx6: int = indices[i6]
+            if idx6 < 0 or s.is_null(idx6):
+                binb.append_null()
+            else:
+                binb.append_bytes(s.get_bytes(idx6))
+            i6 = i6 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [binb.finish()]).rechunk(default_chunk_rows()))
+    if pk == "decimal":
+        db: DecimalColumnBuilder = DecimalColumnBuilder(dt, m)
+        i7: int = 0
+        while i7 < m:
+            idx7: int = indices[i7]
+            if idx7 < 0 or s.is_null(idx7):
+                db.append_null()
+            else:
+                db.append_decimal(s.get_decimal(idx7))
+            i7 = i7 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+    cb: CategoricalColumnBuilder = CategoricalColumnBuilder(None)
+    i8: int = 0
+    while i8 < m:
+        idx8: int = indices[i8]
+        if idx8 < 0 or s.is_null(idx8):
+            cb.append_null()
+        else:
+            cb.append_str(s.get_str(idx8))
+        i8 = i8 + 1
+    return series_from_chunked(s.name(), ChunkedArray(dt, [cb.finish()]).rechunk(default_chunk_rows()))
+
+# --- 2. Columnar Joins (7 Modes + Cardinality Preflight + Overflow & Output Cap + Sorted Merge + AsOf) ---
+
+def _validate_join_key_dtypes(l_cols: list[Series], r_cols: list[Series], coerce: bool) -> list[bool]:
+    cross_flags: list[bool] = []
+    i: int = 0
+    while i < len(l_cols):
+        dl: DType = l_cols[i].dtype()
+        dr: DType = r_cols[i].dtype()
+        if dl.equals(dr):
+            cross_flags.append(False)
+        elif _is_int_r(dl) and _is_int_r(dr):
+            cross_flags.append(False)
+        elif coerce and ((dl.is_numeric() and dr.is_numeric()) or (dl.id_code() == 12 and dr.id_code() == 17) or (dl.id_code() == 17 and dr.id_code() == 12)):
+            cross_flags.append(True)
+        else:
+            raise DTypeError("join key dtype mismatch on column '" + l_cols[i].name() + "': " + dl.name() + " vs " + dr.name())
+        i = i + 1
+    return cross_flags
+
+def _check_all_valid_row(cols: list[Series], row: int) -> bool:
+    i: int = 0
+    while i < len(cols):
+        if cols[i].is_null(row):
+            return False
+        i = i + 1
+    return True
+
+def _rel_join_single_int_fast(
+    left: RelTable,
+    right: RelTable,
+    l_key: Series,
+    r_key: Series,
+    left_on: list[str],
+    right_on: list[str],
+    how: str,
+    suffix: str,
+    nulls_equal: bool,
+    validate: str,
+    max_output_rows: int
+) -> RelTable:
+    r_map: dict[int, list[int]] = {}
+    r_null_rows: list[int] = []
+    check_r_uniq: bool = (validate == "one_to_one" or validate == "many_to_one")
+    check_l_uniq: bool = (validate == "one_to_one" or validate == "one_to_many")
+    track_r_matched: bool = (how == "right" or how == "full")
+    r_matched: list[bool] = [False] * right.row_count if track_r_matched else []
+
+    r_ca: ChunkedArray = r_key.chunked()
+    r_nc: int = r_ca.num_chunks()
+    r_base: int = 0
+    rci: int = 0
+    while rci < r_nc:
+        rch: ColChunk = r_ca.chunk(rci)
+        rlen: int = rch.len()
+        r_ints: list[int] = rch.raw_ints_unsafe()
+        r_has_n: bool = rch.null_count() > 0
+        r_bm: NullBitmap = rch.validity()
+        rl: int = 0
+        while rl < rlen:
+            gr: int = r_base + rl
+            if r_has_n and (not r_bm.is_valid(rl)):
+                if nulls_equal:
+                    if check_r_uniq and len(r_null_rows) > 0:
+                        raise ShapeError("join cardinality violation (" + validate + "): duplicate Null key in right table at row " + str(gr))
+                    r_null_rows.append(gr)
+            else:
+                kv: int = r_ints[rl]
+                if kv in r_map:
+                    if check_r_uniq:
+                        raise ShapeError("join cardinality violation (" + validate + "): duplicate key in right table at row " + str(gr))
+                    bref: list[int] = r_map[kv]
+                    bref.append(gr)
+                    r_map[kv] = bref
+                else:
+                    r_map[kv] = [gr]
+            rl = rl + 1
+        r_base = r_base + rlen
+        rci = rci + 1
+
+    out_l: list[int] = []
+    out_r: list[int] = []
+    keep_l: list[int] = []
+    l_seen: dict[int, bool] = {}
+    l_null_seen: bool = False
+    is_semi_anti: bool = (how == "semi" or how == "anti")
+
+    l_ca: ChunkedArray = l_key.chunked()
+    l_nc: int = l_ca.num_chunks()
+    l_base: int = 0
+    lci: int = 0
+    while lci < l_nc:
+        lch: ColChunk = l_ca.chunk(lci)
+        llen: int = lch.len()
+        l_ints: list[int] = lch.raw_ints_unsafe()
+        l_has_n: bool = lch.null_count() > 0
+        l_bm: NullBitmap = lch.validity()
+        ll: int = 0
+        while ll < llen:
+            gl: int = l_base + ll
+            is_n: bool = l_has_n and (not l_bm.is_valid(ll))
+            matched_cnt: int = 0
+            if is_n:
+                if nulls_equal:
+                    if check_l_uniq:
+                        if l_null_seen:
+                            raise ShapeError("join cardinality violation (" + validate + "): duplicate Null key in left table at row " + str(gl))
+                        l_null_seen = True
+                    matched_cnt = len(r_null_rows)
+                    if matched_cnt > 0:
+                        if is_semi_anti:
+                            if how == "semi":
+                                keep_l.append(gl)
+                                if max_output_rows > 0 and len(keep_l) > max_output_rows:
+                                    raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                        else:
+                            if max_output_rows > 0 and len(out_l) + matched_cnt > max_output_rows:
+                                raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                            ni: int = 0
+                            while ni < matched_cnt:
+                                rr: int = r_null_rows[ni]
+                                out_l.append(gl)
+                                out_r.append(rr)
+                                if track_r_matched:
+                                    r_matched[rr] = True
+                                ni = ni + 1
+            else:
+                lkv: int = l_ints[ll]
+                if check_l_uniq:
+                    if lkv in l_seen:
+                        raise ShapeError("join cardinality violation (" + validate + "): duplicate key in left table at row " + str(gl))
+                    l_seen[lkv] = True
+                if lkv in r_map:
+                    ml: list[int] = r_map[lkv]
+                    matched_cnt = len(ml)
+                    if is_semi_anti:
+                        if how == "semi":
+                            keep_l.append(gl)
+                            if max_output_rows > 0 and len(keep_l) > max_output_rows:
+                                raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                    else:
+                        if max_output_rows > 0 and len(out_l) + matched_cnt > max_output_rows:
+                            raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                        mi: int = 0
+                        while mi < matched_cnt:
+                            rr2: int = ml[mi]
+                            out_l.append(gl)
+                            out_r.append(rr2)
+                            if track_r_matched:
+                                r_matched[rr2] = True
+                            mi = mi + 1
+            if matched_cnt == 0:
+                if how == "anti":
+                    keep_l.append(gl)
+                    if max_output_rows > 0 and len(keep_l) > max_output_rows:
+                        raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                elif how == "left" or how == "full":
+                    if max_output_rows > 0 and len(out_l) + 1 > max_output_rows:
+                        raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                    out_l.append(gl)
+                    out_r.append(-1)
+            ll = ll + 1
+        l_base = l_base + llen
+        lci = lci + 1
+
+    if is_semi_anti:
+        semi_cols: list[Series] = []
+        sc: int = 0
+        while sc < len(left.cols):
+            semi_cols.append(left.cols[sc].take(keep_l))
+            sc = sc + 1
+        return RelTable(left.schema, semi_cols, len(keep_l))
+
+    if track_r_matched:
+        rj: int = 0
+        while rj < right.row_count:
+            if not r_matched[rj]:
+                if max_output_rows > 0 and len(out_l) + 1 > max_output_rows:
+                    raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                out_l.append(-1)
+                out_r.append(rj)
+            rj = rj + 1
+
+    return _materialize_join_output(left, right, left_on, right_on, how, suffix, out_l, out_r)
+
+def rel_join(
+    left: RelTable,
+    right: RelTable,
+    left_on: list[str],
+    right_on: list[str],
+    how: str = "inner",
+    suffix: str = "_right",
+    nulls_equal: bool = False,
+    validate: str = "many_to_many",
+    max_output_rows: int = 0,
+    coerce: bool = False
+) -> RelTable:
+    """Columnar relational join supporting inner/left/right/full/cross/semi/anti with preflight validation."""
+    if how != "inner" and how != "left" and how != "right" and how != "full" and how != "cross" and how != "semi" and how != "anti":
+        raise DTypeError("unsupported join mode: '" + how + "'")
+    if validate != "one_to_one" and validate != "one_to_many" and validate != "many_to_one" and validate != "many_to_many":
+        raise DTypeError("unsupported cardinality validation mode: '" + validate + "'")
+
+    if how == "cross":
+        tot_cross: int = checked_mul_nonneg(left.row_count, right.row_count, "cross join output rows")
+        if max_output_rows > 0 and tot_cross > max_output_rows:
+            raise ResourceLimitError("cross join output rows " + str(tot_cross) + " exceeds max_output_rows=" + str(max_output_rows))
+        l_idx: list[int] = [0] * tot_cross
+        r_idx: list[int] = [0] * tot_cross
+        p: int = 0
+        li: int = 0
+        while li < left.row_count:
+            ri: int = 0
+            while ri < right.row_count:
+                l_idx[p] = li
+                r_idx[p] = ri
+                p = p + 1
+                ri = ri + 1
+            li = li + 1
+        return _materialize_join_output(left, right, [], [], how, suffix, l_idx, r_idx)
+
+    if len(left_on) == 0 or len(left_on) != len(right_on):
+        raise ShapeError("join keys must be non-empty and equal length")
+
+    l_key_cols: list[Series] = []
+    r_key_cols: list[Series] = []
+    r_key_set: dict[str, bool] = {}
+    ki: int = 0
+    while ki < len(left_on):
+        l_ci: int = left.schema.index_of(left_on[ki])
+        if l_ci < 0:
+            raise ColumnNotFoundError("left join key not found: '" + left_on[ki] + "'")
+        r_ci: int = right.schema.index_of(right_on[ki])
+        if r_ci < 0:
+            raise ColumnNotFoundError("right join key not found: '" + right_on[ki] + "'")
+        l_key_cols.append(left.cols[l_ci])
+        r_key_cols.append(right.cols[r_ci])
+        r_key_set[right_on[ki]] = True
+        ki = ki + 1
+
+    cross_flags: list[bool] = _validate_join_key_dtypes(l_key_cols, r_key_cols, coerce)
+    use_cross_eq: bool = False
+    cf_i: int = 0
+    while cf_i < len(cross_flags):
+        if cross_flags[cf_i]:
+            use_cross_eq = True
+        cf_i = cf_i + 1
+
+    if cf_i >= 0 and len(l_key_cols) == 1 and _is_int_r(l_key_cols[0].dtype()) and _is_int_r(r_key_cols[0].dtype()) and (not use_cross_eq):
+        return _rel_join_single_int_fast(
+            left, right, l_key_cols[0], r_key_cols[0],
+            left_on, right_on, how, suffix, nulls_equal, validate, max_output_rows
+        )
+
+    # Build hash table on right side + check right uniqueness if one_to_one or many_to_one
+    r_buckets: dict[str, list[int]] = {}
+    r_matched: list[bool] = [False] * right.row_count
+    ri2: int = 0
+    while ri2 < right.row_count:
+        if nulls_equal or _check_all_valid_row(r_key_cols, ri2):
+            hk: str = canonical_composite_key(r_key_cols, ri2, use_cross_eq)
+            if hk in r_buckets:
+                existing: list[int] = r_buckets[hk]
+                if (validate == "one_to_one" or validate == "many_to_one"):
+                    ei: int = 0
+                    while ei < len(existing):
+                        if keys_equal_rows(r_key_cols, ri2, r_key_cols, existing[ei], nulls_equal, True, use_cross_eq):
+                            raise ShapeError("join cardinality violation (" + validate + "): duplicate key in right table at row " + str(ri2))
+                        ei = ei + 1
+                existing.append(ri2)
+                r_buckets[hk] = existing
+            else:
+                r_buckets[hk] = [ri2]
+        ri2 = ri2 + 1
+
+    # Preflight match scan on left side + left uniqueness check + pair overflow guard
+    l_seen_buckets: dict[str, list[int]] = {}
+    check_left_unique: bool = (validate == "one_to_one" or validate == "one_to_many")
+    est_rows: int = 0
+    li2: int = 0
+    matches_per_left: list[list[int]] = []
+    while li2 < left.row_count:
+        m_list: list[int] = []
+        if nulls_equal or _check_all_valid_row(l_key_cols, li2):
+            hk_l: str = canonical_composite_key(l_key_cols, li2, use_cross_eq)
+            if check_left_unique:
+                if hk_l in l_seen_buckets:
+                    prev_ls: list[int] = l_seen_buckets[hk_l]
+                    pi: int = 0
+                    while pi < len(prev_ls):
+                        if keys_equal_rows(l_key_cols, li2, l_key_cols, prev_ls[pi], nulls_equal, True, use_cross_eq):
+                            raise ShapeError("join cardinality violation (" + validate + "): duplicate key in left table at row " + str(li2))
+                        pi = pi + 1
+                    prev_ls.append(li2)
+                    l_seen_buckets[hk_l] = prev_ls
+                else:
+                    l_seen_buckets[hk_l] = [li2]
+
+            if hk_l in r_buckets:
+                cands: list[int] = r_buckets[hk_l]
+                ci: int = 0
+                while ci < len(cands):
+                    r_row: int = cands[ci]
+                    if keys_equal_rows(l_key_cols, li2, r_key_cols, r_row, nulls_equal, True, use_cross_eq):
+                        m_list.append(r_row)
+                    ci = ci + 1
+        if how == "semi":
+            if len(m_list) > 0:
+                est_rows = checked_add_nonneg(est_rows, 1, "join semi rows")
+        elif how == "anti":
+            if len(m_list) == 0:
+                est_rows = checked_add_nonneg(est_rows, 1, "join anti rows")
+        elif len(m_list) > 0:
+            est_rows = checked_add_nonneg(est_rows, len(m_list), "join match pairs")
+            mi: int = 0
+            while mi < len(m_list):
+                r_matched[m_list[mi]] = True
+                mi = mi + 1
+        elif how == "left" or how == "full":
+            est_rows = checked_add_nonneg(est_rows, 1, "join outer rows")
+        if max_output_rows > 0 and est_rows > max_output_rows:
+            raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+        matches_per_left.append(m_list)
+        li2 = li2 + 1
+
+    if how == "right" or how == "full":
+        rj: int = 0
+        while rj < right.row_count:
+            if not r_matched[rj]:
+                est_rows = checked_add_nonneg(est_rows, 1, "join right/full unmatched")
+                if max_output_rows > 0 and est_rows > max_output_rows:
+                    raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+            rj = rj + 1
+
+    # Semi / Anti preserve left input order & schema directly
+    if how == "semi" or how == "anti":
+        keep_l: list[int] = [0] * est_rows
+        pos_s: int = 0
+        si: int = 0
+        while si < left.row_count:
+            has_m: bool = len(matches_per_left[si]) > 0
+            if (how == "semi" and has_m) or (how == "anti" and not has_m):
+                keep_l[pos_s] = si
+                pos_s = pos_s + 1
+            si = si + 1
+        semi_cols: list[Series] = []
+        sc: int = 0
+        while sc < len(left.cols):
+            semi_cols.append(left.cols[sc].take(keep_l))
+            sc = sc + 1
+        return RelTable(left.schema, semi_cols, est_rows)
+
+    out_l: list[int] = [0] * est_rows
+    out_r: list[int] = [0] * est_rows
+    pos_o: int = 0
+    li3: int = 0
+    while li3 < left.row_count:
+        ml: list[int] = matches_per_left[li3]
+        if len(ml) > 0:
+            if how == "right":
+                # right join still emits matched pairs + unmatched right rows
+                pass
+            mi2: int = 0
+            while mi2 < len(ml):
+                out_l[pos_o] = li3
+                out_r[pos_o] = ml[mi2]
+                pos_o = pos_o + 1
+                mi2 = mi2 + 1
+        elif how == "left" or how == "full":
+            out_l[pos_o] = li3
+            out_r[pos_o] = -1
+            pos_o = pos_o + 1
+        li3 = li3 + 1
+
+    if how == "right" or how == "full":
+        rj2: int = 0
+        while rj2 < right.row_count:
+            if not r_matched[rj2]:
+                out_l[pos_o] = -1
+                out_r[pos_o] = rj2
+                pos_o = pos_o + 1
+            rj2 = rj2 + 1
+
+    return _materialize_join_output(left, right, left_on, right_on, how, suffix, out_l, out_r)
+
+def _materialize_join_output(
+    left: RelTable,
+    right: RelTable,
+    left_on: list[str],
+    right_on: list[str],
+    how: str,
+    suffix: str,
+    out_l: list[int],
+    out_r: list[int]
+) -> RelTable:
+    n_out: int = len(out_l)
+    r_key_omit: dict[str, bool] = {}
+    if how == "inner" or how == "left":
+        ki: int = 0
+        while ki < len(right_on):
+            if right_on[ki] == left_on[ki]:
+                r_key_omit[right_on[ki]] = True
+            ki = ki + 1
+
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    seen_names: dict[str, bool] = {}
+
+    i: int = 0
+    while i < len(left.cols):
+        f: FrameField = left.schema.field_at(i)
+        s_pad: Series = take_padded(left.cols[i], out_l)
+        is_null_allowed: bool = f.nullable() or how == "right" or how == "full"
+        out_fields.append(FrameField(f.name(), f.dtype(), is_null_allowed))
+        out_cols.append(s_pad)
+        seen_names[f.name()] = True
+        i = i + 1
+
+    j: int = 0
+    while j < len(right.cols):
+        f2: FrameField = right.schema.field_at(j)
+        nm: str = f2.name()
+        if nm in r_key_omit:
+            j = j + 1
+            continue
+        out_nm: str = nm
+        if out_nm in seen_names:
+            out_nm = nm + suffix
+            if out_nm in seen_names:
+                raise SchemaError("join suffix collision on column name: '" + out_nm + "'")
+        seen_names[out_nm] = True
+        s_pad_r: Series = take_padded(right.cols[j], out_r).rename(out_nm)
+        is_null_r: bool = f2.nullable() or how == "left" or how == "full"
+        out_fields.append(FrameField(out_nm, f2.dtype(), is_null_r))
+        out_cols.append(s_pad_r)
+        j = j + 1
+
+    return RelTable(FrameSchema(out_fields), out_cols, n_out)
+
+def rel_join_sorted_merge(
+    left: RelTable,
+    right: RelTable,
+    left_on: list[str],
+    right_on: list[str],
+    how: str = "inner",
+    suffix: str = "_right",
+    nulls_equal: bool = False,
+    max_output_rows: int = 0
+) -> RelTable:
+    """Sort-merge join path supporting sorted inputs & deterministic key order."""
+    asc: list[bool] = [True] * len(left_on)
+    l_kcols: list[Series] = []
+    r_kcols: list[Series] = []
+    i: int = 0
+    while i < len(left_on):
+        li: int = left.schema.index_of(left_on[i])
+        ri: int = right.schema.index_of(right_on[i])
+        if li < 0 or ri < 0:
+            raise ColumnNotFoundError("join_sorted_merge key column not found")
+        l_kcols.append(left.cols[li])
+        r_kcols.append(right.cols[ri])
+        i = i + 1
+    _cf: list[bool] = _validate_join_key_dtypes(l_kcols, r_kcols, False)
+    l_ord: list[int] = stable_sort_indices_multi(l_kcols, asc, False)
+    r_ord: list[int] = stable_sort_indices_multi(r_kcols, asc, False)
+    l_sorted_cols: list[Series] = []
+    r_sorted_cols: list[Series] = []
+    ci: int = 0
+    while ci < len(left.cols):
+        l_sorted_cols.append(left.cols[ci].take(l_ord))
+        ci = ci + 1
+    ci2: int = 0
+    while ci2 < len(right.cols):
+        r_sorted_cols.append(right.cols[ci2].take(r_ord))
+        ci2 = ci2 + 1
+    return rel_join(RelTable(left.schema, l_sorted_cols, left.row_count), RelTable(right.schema, r_sorted_cols, right.row_count), left_on, right_on, how, suffix, nulls_equal, "many_to_many", max_output_rows, False)
+
+def rel_join_asof(
+    left: RelTable,
+    right: RelTable,
+    on: str,
+    by: list[str] | None = None,
+    direction: str = "backward",
+    tolerance: int = -1,
+    suffix: str = "_right"
+) -> RelTable:
+    """Ordered numeric/temporal as-of join (backward/forward/nearest) with optional exact partition `by`."""
+    if direction != "backward" and direction != "forward" and direction != "nearest":
+        raise DTypeError("join_asof direction must be backward/forward/nearest, got: " + direction)
+    li_on: int = left.schema.index_of(on)
+    ri_on: int = right.schema.index_of(on)
+    if li_on < 0 or ri_on < 0:
+        raise ColumnNotFoundError("asof 'on' column not found: '" + on + "'")
+    lk: Series = left.cols[li_on]
+    rk: Series = right.cols[ri_on]
+    if not ((_is_int_r(lk.dtype()) or lk.dtype().is_temporal()) and (_is_int_r(rk.dtype()) or rk.dtype().is_temporal())):
+        raise DTypeError("join_asof 'on' requires integer/temporal dtype")
+
+    # Verify right key non-decreasing order globally or within `by` partitions
+    by_cols_l: list[Series] = []
+    by_cols_r: list[Series] = []
+    has_by: bool = False
+    if by is not None and len(by) > 0:
+        has_by = True
+        bi: int = 0
+        while bi < len(by):
+            lbi: int = left.schema.index_of(by[bi])
+            rbi: int = right.schema.index_of(by[bi])
+            if lbi < 0 or rbi < 0:
+                raise ColumnNotFoundError("join_asof 'by' column not found: '" + by[bi] + "'")
+            by_cols_l.append(left.cols[lbi])
+            by_cols_r.append(right.cols[rbi])
+            bi = bi + 1
+
+    # Partition right rows into buckets by `by` (or single partition "")
+    r_parts: dict[str, list[int]] = {}
+    rj: int = 0
+    while rj < right.row_count:
+        if rk.is_valid(rj):
+            pk: str = canonical_composite_key(by_cols_r, rj, False) if has_by else "__ALL__"
+            if pk in r_parts:
+                pr: list[int] = r_parts[pk]
+                if rk.get_int(rj) < rk.get_int(pr[len(pr) - 1]):
+                    raise SortError("right table in join_asof must be sorted ascending on '" + on + "'")
+                pr.append(rj)
+                r_parts[pk] = pr
+            else:
+                r_parts[pk] = [rj]
+        rj = rj + 1
+
+    out_l: list[int] = [0] * left.row_count
+    out_r: list[int] = [-1] * left.row_count
+    li: int = 0
+    prev_t: int = 0
+    has_prev: bool = False
+    while li < left.row_count:
+        out_l[li] = li
+        if lk.is_null(li):
+            li = li + 1
+            continue
+        t_val: int = lk.get_int(li)
+        if not has_by:
+            if has_prev and t_val < prev_t:
+                raise SortError("left table in join_asof must be sorted ascending on '" + on + "'")
+            prev_t = t_val
+            has_prev = True
+        pk_l: str = canonical_composite_key(by_cols_l, li, False) if has_by else "__ALL__"
+        if not (pk_l in r_parts):
+            li = li + 1
+            continue
+        cand: list[int] = r_parts[pk_l]
+        # Binary search upper bound: last right idx with rk <= t_val
+        lo: int = 0
+        hi: int = len(cand) - 1
+        ub_pos: int = -1
+        while lo <= hi:
+            mid: int = lo + ((hi - lo) // 2)
+            mv: int = rk.get_int(cand[mid])
+            if mv <= t_val:
+                ub_pos = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        chosen: int = -1
+        if direction == "backward":
+            if ub_pos >= 0:
+                chosen = cand[ub_pos]
+        elif direction == "forward":
+            fwd_pos: int = ub_pos
+            if ub_pos < 0 or rk.get_int(cand[ub_pos]) < t_val:
+                fwd_pos = ub_pos + 1
+            if fwd_pos < len(cand):
+                chosen = cand[fwd_pos]
+        else:
+            # nearest: compare ub_pos (<=) vs ub_pos + 1 (>)
+            b_idx: int = cand[ub_pos] if ub_pos >= 0 else -1
+            f_idx: int = cand[ub_pos + 1] if (ub_pos + 1) < len(cand) else -1
+            if b_idx >= 0 and f_idx >= 0:
+                db: int = t_val - rk.get_int(b_idx)
+                df: int = rk.get_int(f_idx) - t_val
+                chosen = b_idx if db <= df else f_idx
+            elif b_idx >= 0:
+                chosen = b_idx
+            else:
+                chosen = f_idx
+
+        if chosen >= 0 and tolerance >= 0:
+            diff_abs: int = t_val - rk.get_int(chosen)
+            if diff_abs < 0:
+                diff_abs = -diff_abs
+            if diff_abs > tolerance:
+                chosen = -1
+        out_r[li] = chosen
+        li = li + 1
+
+    return _materialize_join_output(left, right, [on], [on], "left", suffix, out_l, out_r)
+
+# --- 3. Unique, IsDuplicated, Top-K, Concat ---
+
+def rel_unique(tbl: RelTable, subset: list[str] | None = None, keep: str = "first", maintain_order: bool = True) -> RelTable:
+    if keep != "first" and keep != "last" and keep != "none":
+        raise DTypeError("unique keep must be 'first', 'last', or 'none'")
+    key_cols: list[Series] = tbl.cols
+    if subset is not None and len(subset) > 0:
+        key_cols = []
+        si: int = 0
+        while si < len(subset):
+            cidx: int = tbl.schema.index_of(subset[si])
+            if cidx < 0:
+                raise ColumnNotFoundError("unique subset column not found: '" + subset[si] + "'")
+            key_cols.append(tbl.cols[cidx])
+            si = si + 1
+    elif len(tbl.cols) == 0:
+        return RelTable(tbl.schema, [], 1 if tbl.row_count > 0 else 0)
+
+    buckets: dict[str, list[int]] = {}
+    first_idx: list[int] = []
+    last_idx: list[int] = []
+    counts: list[int] = []
+    row_gid: list[int] = [-1] * tbl.row_count
+
+    r: int = 0
+    while r < tbl.row_count:
+        hk: str = canonical_composite_key(key_cols, r, False)
+        gid: int = -1
+        if hk in buckets:
+            cands: list[int] = buckets[hk]
+            ci: int = 0
+            while ci < len(cands):
+                g_c: int = cands[ci]
+                if keys_equal_rows(key_cols, r, key_cols, first_idx[g_c], True, True, False):
+                    gid = g_c
+                    break
+                ci = ci + 1
+        if gid < 0:
+            gid = len(first_idx)
+            first_idx.append(r)
+            last_idx.append(r)
+            counts.append(1)
+            if hk in buckets:
+                bref: list[int] = buckets[hk]
+                bref.append(gid)
+                buckets[hk] = bref
+            else:
+                buckets[hk] = [gid]
+        else:
+            last_idx[gid] = r
+            counts[gid] = counts[gid] + 1
+        row_gid[r] = gid
+        r = r + 1
+
+    keep_rows: list[int] = []
+    if maintain_order and keep == "last":
+        is_last: list[bool] = [False] * tbl.row_count
+        gi: int = 0
+        while gi < len(last_idx):
+            is_last[last_idx[gi]] = True
+            gi = gi + 1
+        r2: int = 0
+        while r2 < tbl.row_count:
+            if is_last[r2]:
+                keep_rows.append(r2)
+            r2 = r2 + 1
+    else:
+        gi2: int = 0
+        while gi2 < len(first_idx):
+            if keep == "first":
+                keep_rows.append(first_idx[gi2])
+            elif keep == "last":
+                keep_rows.append(last_idx[gi2])
+            elif counts[gi2] == 1:
+                keep_rows.append(first_idx[gi2])
+            gi2 = gi2 + 1
+
+    out_cols: list[Series] = []
+    ci2: int = 0
+    while ci2 < len(tbl.cols):
+        out_cols.append(tbl.cols[ci2].take(keep_rows))
+        ci2 = ci2 + 1
+    return RelTable(tbl.schema, out_cols, len(keep_rows))
+
+def rel_is_duplicated(tbl: RelTable, subset: list[str] | None = None) -> Series:
+    key_cols: list[Series] = tbl.cols
+    if subset is not None and len(subset) > 0:
+        key_cols = []
+        si: int = 0
+        while si < len(subset):
+            cidx: int = tbl.schema.index_of(subset[si])
+            if cidx < 0:
+                raise ColumnNotFoundError("is_duplicated column not found: '" + subset[si] + "'")
+            key_cols.append(tbl.cols[cidx])
+            si = si + 1
+    buckets: dict[str, list[int]] = {}
+    rep: list[int] = []
+    counts: list[int] = []
+    row_gid: list[int] = [0] * tbl.row_count
+    r: int = 0
+    while r < tbl.row_count:
+        hk: str = canonical_composite_key(key_cols, r, False)
+        gid: int = -1
+        if hk in buckets:
+            cands: list[int] = buckets[hk]
+            ci: int = 0
+            while ci < len(cands):
+                gc: int = cands[ci]
+                if keys_equal_rows(key_cols, r, key_cols, rep[gc], True, True, False):
+                    gid = gc
+                    break
+                ci = ci + 1
+        if gid < 0:
+            gid = len(rep)
+            rep.append(r)
+            counts.append(1)
+            if hk in buckets:
+                br: list[int] = buckets[hk]
+                br.append(gid)
+                buckets[hk] = br
+            else:
+                buckets[hk] = [gid]
+        else:
+            counts[gid] = counts[gid] + 1
+        row_gid[r] = gid
+        r = r + 1
+    flags: list[bool] = [False] * tbl.row_count
+    r2: int = 0
+    while r2 < tbl.row_count:
+        flags[r2] = counts[row_gid[r2]] > 1
+        r2 = r2 + 1
+    return series_bools("is_duplicated", flags)
+
+def rel_top_k(tbl: RelTable, k: int, col_names: list[str], asc_flags: list[bool], nulls_first: bool = False) -> RelTable:
+    if k < 0:
+        raise ShapeError("top_k k cannot be negative: " + str(k))
+    if k == 0 or tbl.row_count == 0:
+        return RelTable(tbl.schema, tbl.cols, tbl.row_count) if tbl.row_count == 0 else RelTable(tbl.schema, _take_table_cols(tbl.cols, []), 0)
+    keys: list[Series] = []
+    i: int = 0
+    while i < len(col_names):
+        cidx: int = tbl.schema.index_of(col_names[i])
+        if cidx < 0:
+            raise ColumnNotFoundError("top_k key not found: '" + col_names[i] + "'")
+        keys.append(tbl.cols[cidx])
+        i = i + 1
+    sorted_idx: list[int] = stable_sort_indices_multi(keys, asc_flags, nulls_first)
+    take_n: int = k if k < len(sorted_idx) else len(sorted_idx)
+    sub_idx: list[int] = sorted_idx[0:take_n]
+    return RelTable(tbl.schema, _take_table_cols(tbl.cols, sub_idx), take_n)
+
+def _take_table_cols(cols: list[Series], indices: list[int]) -> list[Series]:
+    out: list[Series] = []
+    i: int = 0
+    while i < len(cols):
+        out.append(cols[i].take(indices))
+        i = i + 1
+    return out
+
+def rel_concat(frames: list[RelTable], how: str = "vertical") -> RelTable:
+    if how != "vertical" and how != "diagonal" and how != "horizontal":
+        raise DTypeError("concat how must be vertical, diagonal, or horizontal, got: " + how)
+    if len(frames) == 0:
+        raise ShapeError("rel_concat requires at least 1 table")
+    if len(frames) == 1:
+        return frames[0]
+
+    if how == "horizontal":
+        base_rows: int = frames[0].row_count
+        all_f: list[FrameField] = []
+        all_c: list[Series] = []
+        fi: int = 0
+        while fi < len(frames):
+            t: RelTable = frames[fi]
+            if t.row_count != base_rows:
+                raise ShapeError("horizontal concat row count mismatch: " + str(t.row_count) + " vs " + str(base_rows))
+            ci: int = 0
+            while ci < len(t.cols):
+                all_f.append(t.schema.field_at(ci))
+                all_c.append(t.cols[ci])
+                ci = ci + 1
+            fi = fi + 1
+        return RelTable(FrameSchema(all_f), all_c, base_rows)
+
+    if how == "vertical":
+        s0: FrameSchema = frames[0].schema
+        fi2: int = 1
+        while fi2 < len(frames):
+            if not s0.equals(frames[fi2].schema):
+                raise SchemaError("vertical concat requires identical schemas")
+            fi2 = fi2 + 1
+        tot_rows: int = 0
+        out_cols: list[Series] = []
+        w: int = s0.width()
+        ci2: int = 0
+        while ci2 < w:
+            cur_s: Series = frames[0].cols[ci2]
+            fk: int = 1
+            while fk < len(frames):
+                cur_s = cur_s.concat(frames[fk].cols[ci2])
+                fk = fk + 1
+            out_cols.append(cur_s)
+            ci2 = ci2 + 1
+        fk2: int = 0
+        while fk2 < len(frames):
+            tot_rows = checked_add_nonneg(tot_rows, frames[fk2].row_count, "rel_concat vertical")
+            fk2 = fk2 + 1
+        return RelTable(s0, out_cols, tot_rows)
+
+    # diagonal union: union all fields preserving first-seen schema order; pad missing with Null
+    field_names: list[str] = []
+    field_map: dict[str, FrameField] = {}
+    fi3: int = 0
+    tot_r: int = 0
+    while fi3 < len(frames):
+        t3: RelTable = frames[fi3]
+        tot_r = checked_add_nonneg(tot_r, t3.row_count, "rel_concat diagonal")
+        ci3: int = 0
+        while ci3 < t3.schema.width():
+            f3: FrameField = t3.schema.field_at(ci3)
+            nm3: str = f3.name()
+            if nm3 in field_map:
+                if not field_map[nm3].dtype().equals(f3.dtype()):
+                    raise DTypeError("diagonal concat dtype conflict on column '" + nm3 + "'")
+            else:
+                field_names.append(nm3)
+                field_map[nm3] = FrameField(nm3, f3.dtype(), True)
+            ci3 = ci3 + 1
+        fi3 = fi3 + 1
+
+    diag_fields: list[FrameField] = []
+    diag_cols: list[Series] = []
+    ni: int = 0
+    while ni < len(field_names):
+        fnm: str = field_names[ni]
+        fdef: FrameField = field_map[fnm]
+        diag_fields.append(fdef)
+        acc_s: Series = series_all_null(fnm, fdef.dtype(), 0)
+        fi4: int = 0
+        while fi4 < len(frames):
+            t4: RelTable = frames[fi4]
+            if t4.schema.has_field(fnm):
+                acc_s = acc_s.concat(t4.cols[t4.schema.index_of(fnm)])
+            else:
+                acc_s = acc_s.concat(series_all_null(fnm, fdef.dtype(), t4.row_count))
+            fi4 = fi4 + 1
+        diag_cols.append(acc_s)
+        ni = ni + 1
+    return RelTable(FrameSchema(diag_fields), diag_cols, tot_r)
+
+# --- 4. Reshape: Unpivot, Pivot, Crosstab, Transpose, ValueCounts, Rank, Sample ---
+
+def rel_unpivot(
+    tbl: RelTable,
+    id_vars: list[str],
+    value_vars: list[str] | None = None,
+    variable_name: str = "variable",
+    value_name: str = "value"
+) -> RelTable:
+    id_set: dict[str, bool] = {}
+    id_indices: list[int] = []
+    i: int = 0
+    while i < len(id_vars):
+        nm: str = id_vars[i]
+        idx: int = tbl.schema.index_of(nm)
+        if idx < 0:
+            raise ColumnNotFoundError("unpivot id_var not found: '" + nm + "'")
+        id_set[nm] = True
+        id_indices.append(idx)
+        i = i + 1
+
+    val_names: list[str] = []
+    val_indices: list[int] = []
+    if value_vars is not None and len(value_vars) > 0:
+        j: int = 0
+        while j < len(value_vars):
+            vnm: str = value_vars[j]
+            vidx: int = tbl.schema.index_of(vnm)
+            if vidx < 0:
+                raise ColumnNotFoundError("unpivot value_var not found: '" + vnm + "'")
+            val_names.append(vnm)
+            val_indices.append(vidx)
+            j = j + 1
+    else:
+        j2: int = 0
+        while j2 < tbl.schema.width():
+            fnm: str = tbl.schema.field_at(j2).name()
+            if not (fnm in id_set):
+                val_names.append(fnm)
+                val_indices.append(j2)
+            j2 = j2 + 1
+
+    if len(val_indices) == 0:
+        raise ShapeError("unpivot requires at least 1 value column")
+
+    val_dt: DType = tbl.cols[val_indices[0]].dtype()
+    k: int = 1
+    while k < len(val_indices):
+        if not val_dt.equals(tbl.cols[val_indices[k]].dtype()):
+            raise DTypeError("unpivot value_vars must share matching dtype (cast first): " + val_dt.name() + " vs " + tbl.cols[val_indices[k]].dtype().name())
+        k = k + 1
+
+    out_rows: int = checked_mul_nonneg(tbl.row_count, len(val_indices), "rel_unpivot rows")
+    rep_idx: list[int] = [0] * out_rows
+    var_col_vals: list[str] = [""] * out_rows
+    p: int = 0
+    vi: int = 0
+    while vi < len(val_indices):
+        vn: str = val_names[vi]
+        r: int = 0
+        while r < tbl.row_count:
+            rep_idx[p] = r
+            var_col_vals[p] = vn
+            p = p + 1
+            r = r + 1
+        vi = vi + 1
+
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    ii: int = 0
+    while ii < len(id_indices):
+        src: Series = tbl.cols[id_indices[ii]]
+        out_fields.append(FrameField(src.name(), src.dtype(), True))
+        out_cols.append(src.take(rep_idx))
+        ii = ii + 1
+
+    out_fields.append(FrameField(variable_name, dtype_utf8(), False))
+    out_cols.append(series_strs(variable_name, var_col_vals))
+
+    val_s: Series = tbl.cols[val_indices[0]]
+    vi2: int = 1
+    while vi2 < len(val_indices):
+        val_s = val_s.concat(tbl.cols[val_indices[vi2]])
+        vi2 = vi2 + 1
+    val_s = val_s.rename(value_name)
+    out_fields.append(FrameField(value_name, val_dt, True))
+    out_cols.append(val_s)
+    return RelTable(FrameSchema(out_fields), out_cols, out_rows)
+
+def _format_cell_pivot_key(s: Series, row: int) -> str:
+    if s.is_null(row):
+        return "__NULL__"
+    c: int = s.dtype().id_code()
+    if c == 12 or c == 17:
+        return s.get_str(row)
+    if c == 1:
+        return "true" if s.get_bool(row) else "false"
+    if c == 11:
+        return str(s.get_float(row))
+    if c == 16:
+        return str(s.get_decimal(row))
+    return str(s.get_int(row))
+
+def rel_pivot(tbl: RelTable, index_col: str, columns_col: str, values_col: str, aggregate_fn: str = "") -> RelTable:
+    """Pivot long table wide; raises AggregationError on duplicate (index, column) when aggregate_fn is empty."""
+    i_idx: int = tbl.schema.index_of(index_col)
+    c_idx: int = tbl.schema.index_of(columns_col)
+    v_idx: int = tbl.schema.index_of(values_col)
+    if i_idx < 0 or c_idx < 0 or v_idx < 0:
+        raise ColumnNotFoundError("pivot column not found")
+    if aggregate_fn != "" and aggregate_fn != "first" and aggregate_fn != "sum" and aggregate_fn != "mean" and aggregate_fn != "count" and aggregate_fn != "min" and aggregate_fn != "max":
+        raise DTypeError("unsupported pivot aggregate_fn: '" + aggregate_fn + "'")
+
+    idx_s: Series = tbl.cols[i_idx]
+    col_s: Series = tbl.cols[c_idx]
+    val_s: Series = tbl.cols[v_idx]
+
+    # Collect deterministic unique index row keys & unique column names
+    row_buckets: dict[str, list[int]] = {}
+    row_reps: list[int] = []
+    col_names: list[str] = []
+    col_map: dict[str, int] = {}
+
+    r: int = 0
+    while r < tbl.row_count:
+        rk: str = canonical_scalar_key(idx_s, r, False)
+        if rk in row_buckets:
+            cand: list[int] = row_buckets[rk]
+            found: bool = False
+            ci: int = 0
+            while ci < len(cand):
+                if keys_equal_rows([idx_s], r, [idx_s], row_reps[cand[ci]], True, True, False):
+                    found = True
+                    break
+                ci = ci + 1
+            if not found:
+                gid: int = len(row_reps)
+                row_reps.append(r)
+                cand.append(gid)
+                row_buckets[rk] = cand
+        else:
+            gid2: int = len(row_reps)
+            row_reps.append(r)
+            row_buckets[rk] = [gid2]
+
+        cnm: str = _format_cell_pivot_key(col_s, r)
+        if cnm == index_col:
+            raise SchemaError("pivot column value collides with index_col '" + index_col + "'")
+        if not (cnm in col_map):
+            col_map[cnm] = len(col_names)
+            col_names.append(cnm)
+        r = r + 1
+
+    # Route via GroupBy on [index_col, columns_col] to enforce exact duplicate detection or aggregation
+    eff_op: str = "first" if aggregate_fn == "" else aggregate_fn
+    gb: RelTable = rel_group_by_specs(
+        tbl.schema, tbl.cols, tbl.row_count,
+        [index_col, columns_col],
+        [GroupAggSpec(eff_op, values_col, "_pv_val")],
+        False, True, 0
+    )
+
+    if aggregate_fn == "":
+        # Verify row count == total distinct (index, col) -> wait: GroupBy merges duplicates!
+        # Check pairwise input uniqueness directly before building matrix:
+        pair_buckets: dict[str, list[int]] = {}
+        r2: int = 0
+        while r2 < tbl.row_count:
+            pk: str = canonical_composite_key([idx_s, col_s], r2, False)
+            if pk in pair_buckets:
+                p_list: list[int] = pair_buckets[pk]
+                pi: int = 0
+                while pi < len(p_list):
+                    if keys_equal_rows([idx_s, col_s], r2, [idx_s, col_s], p_list[pi], True, True, False):
+                        raise AggregationError("pivot encountered duplicate (index, column) pair at row " + str(r2) + " without aggregate_fn")
+                    pi = pi + 1
+                p_list.append(r2)
+                pair_buckets[pk] = p_list
+            else:
+                pair_buckets[pk] = [r2]
+            r2 = r2 + 1
+
+    n_rows: int = len(row_reps)
+    n_cols: int = len(col_names)
+    # Index cell grid [col_i][row_i] pointing into gb rows (-1 if missing)
+    grid: list[list[int]] = []
+    ci2: int = 0
+    while ci2 < n_cols:
+        grid.append([-1] * n_rows)
+        ci2 = ci2 + 1
+
+    gb_idx_s: Series = gb.cols[0]
+    gb_col_s: Series = gb.cols[1]
+    gb_val_s: Series = gb.cols[2]
+    gi: int = 0
+    while gi < gb.row_count:
+        rk2: str = canonical_scalar_key(gb_idx_s, gi, False)
+        cands2: list[int] = row_buckets[rk2]
+        target_r: int = -1
+        bi: int = 0
+        while bi < len(cands2):
+            if keys_equal_rows([gb_idx_s], gi, [idx_s], row_reps[cands2[bi]], True, True, False):
+                target_r = cands2[bi]
+                break
+            bi = bi + 1
+        target_c: int = col_map[_format_cell_pivot_key(gb_col_s, gi)]
+        g_ref: list[int] = grid[target_c]
+        g_ref[target_r] = gi
+        grid[target_c] = g_ref
+        gi = gi + 1
+
+    out_fields: list[FrameField] = [FrameField(index_col, idx_s.dtype(), True)]
+    out_cols: list[Series] = [idx_s.take(row_reps)]
+    ci3: int = 0
+    while ci3 < n_cols:
+        cname: str = col_names[ci3]
+        p_ser: Series = take_padded(gb_val_s, grid[ci3]).rename(cname)
+        out_fields.append(FrameField(cname, p_ser.dtype(), True))
+        out_cols.append(p_ser)
+        ci3 = ci3 + 1
+    return RelTable(FrameSchema(out_fields), out_cols, n_rows)
+
+def rel_crosstab(tbl: RelTable, row_col: str, col_col: str) -> RelTable:
+    return rel_pivot(tbl, row_col, col_col, row_col, "count")
+
+def _series_val_as_str(s: Series, row: int) -> str:
+    c: int = s.dtype().id_code()
+    if c == 12 or c == 17:
+        return s.get_str(row)
+    if c == 1:
+        return "true" if s.get_bool(row) else "false"
+    if c == 11:
+        return str(s.get_float(row))
+    if c == 16:
+        return str(s.get_decimal(row))
+    return str(s.get_int(row))
+
+def rel_transpose(tbl: RelTable, include_header: bool = False, header_name: str = "column") -> RelTable:
+    """Transpose table columns<->rows; explicit dtype promotion rule (numeric->Int64/Float64, mixed->Utf8)."""
+    w: int = tbl.schema.width()
+    n: int = tbl.row_count
+    if w == 0:
+        return RelTable(FrameSchema([]), [], 0)
+
+    # Determine unified promoted dtype across columns
+    base_dt: DType = tbl.cols[0].dtype()
+    promoted: DType = base_dt
+    ci: int = 1
+    while ci < w:
+        dt: DType = tbl.cols[ci].dtype()
+        if not promoted.equals(dt):
+            if _is_int_r(promoted) and _is_int_r(dt):
+                promoted = dtype_int64()
+            elif (promoted.id_code() == 11 or _is_int_r(promoted)) and (dt.id_code() == 11 or _is_int_r(dt)):
+                promoted = dtype_float64()
+            else:
+                promoted = dtype_utf8()
+        ci = ci + 1
+
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    if include_header:
+        out_fields.append(FrameField(header_name, dtype_utf8(), False))
+        out_cols.append(series_strs(header_name, tbl.schema.names()))
+
+    r: int = 0
+    while r < n:
+        cnm: str = "column_" + str(r)
+        if include_header and cnm == header_name:
+            cnm = "row_" + str(r)
+        pk: str = promoted.physical_kind()
+        if pk == "int64":
+            ib: IntColumnBuilder = IntColumnBuilder(promoted, w)
+            c1: int = 0
+            while c1 < w:
+                if tbl.cols[c1].is_null(r):
+                    ib.append_null()
+                else:
+                    ib.append_int(tbl.cols[c1].get_int(r))
+                c1 = c1 + 1
+            out_cols.append(series_from_chunked(cnm, ChunkedArray(promoted, [ib.finish()]).rechunk(default_chunk_rows())))
+        elif pk == "float64":
+            fb: FloatColumnBuilder = FloatColumnBuilder(w)
+            c2: int = 0
+            while c2 < w:
+                if tbl.cols[c2].is_null(r):
+                    fb.append_null()
+                else:
+                    fb.append_float(tbl.cols[c2].get_float(r))
+                c2 = c2 + 1
+            out_cols.append(series_from_chunked(cnm, ChunkedArray(promoted, [fb.finish()]).rechunk(default_chunk_rows())))
+        elif pk == "bitpack":
+            bb: BoolColumnBuilder = BoolColumnBuilder(w)
+            c3: int = 0
+            while c3 < w:
+                if tbl.cols[c3].is_null(r):
+                    bb.append_null()
+                else:
+                    bb.append_bool(tbl.cols[c3].get_bool(r))
+                c3 = c3 + 1
+            out_cols.append(series_from_chunked(cnm, ChunkedArray(promoted, [bb.finish()]).rechunk(default_chunk_rows())))
+        else:
+            ub: Utf8ColumnBuilder = Utf8ColumnBuilder(w, False)
+            c4: int = 0
+            while c4 < w:
+                if tbl.cols[c4].is_null(r):
+                    ub.append_null()
+                else:
+                    ub.append_str(_series_val_as_str(tbl.cols[c4], r))
+                c4 = c4 + 1
+            promoted = dtype_utf8()
+            out_cols.append(series_from_chunked(cnm, ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows())))
+        out_fields.append(FrameField(cnm, promoted, True))
+        r = r + 1
+
+    return RelTable(FrameSchema(out_fields), out_cols, w)
+
+def rel_value_counts(tbl: RelTable, col_name: str, sort_desc: bool = True, normalize: bool = False) -> RelTable:
+    cidx: int = tbl.schema.index_of(col_name)
+    if cidx < 0:
+        raise ColumnNotFoundError("value_counts column not found: '" + col_name + "'")
+    gb: RelTable = rel_group_by_specs(tbl.schema, tbl.cols, tbl.row_count, [col_name], [GroupAggSpec("count", col_name, "count")], False, True, 0)
+    if sort_desc and gb.row_count > 1:
+        ord_i: list[int] = stable_sort_indices_multi([gb.cols[1]], [False], False)
+        gb = RelTable(gb.schema, _take_table_cols(gb.cols, ord_i), gb.row_count)
+    if normalize and tbl.row_count > 0:
+        cnt_s: Series = gb.cols[1]
+        tot: float = float(tbl.row_count)
+        props: list[float] = [0.0] * gb.row_count
+        i: int = 0
+        while i < gb.row_count:
+            props[i] = float(cnt_s.get_int(i)) / tot
+            i = i + 1
+        prop_s: Series = series_floats("proportion", props)
+        return RelTable(FrameSchema([gb.schema.field_at(0), FrameField("proportion", dtype_float64(), False)]), [gb.cols[0], prop_s], gb.row_count)
+    return gb
+
+def rel_rank(s: Series, method: str = "average", descending: bool = False) -> Series:
+    if method != "average" and method != "min" and method != "dense" and method != "ordinal":
+        raise DTypeError("rank method must be average/min/dense/ordinal, got: " + method)
+    n: int = s.len()
+    if n == 0:
+        return series_all_null(s.name() + "_rank", dtype_float64(), 0)
+    ord_idx: list[int] = stable_sort_indices_multi([s], [not descending], False)
+    if method == "ordinal":
+        out_ord: list[float] = [0.0] * n
+        fb_o: FloatColumnBuilder = FloatColumnBuilder(n)
+        ranks_arr: list[float] = [0.0] * n
+        null_flags: list[bool] = [False] * n
+        pos: int = 0
+        cur_r: int = 1
+        while pos < n:
+            orig: int = ord_idx[pos]
+            if s.is_null(orig):
+                null_flags[orig] = True
+            else:
+                ranks_arr[orig] = float(cur_r)
+                cur_r = cur_r + 1
+            pos = pos + 1
+        i0: int = 0
+        while i0 < n:
+            if null_flags[i0]:
+                fb_o.append_null()
+            else:
+                fb_o.append_float(ranks_arr[i0])
+            i0 = i0 + 1
+        return series_from_chunked(s.name() + "_rank", ChunkedArray(dtype_float64(), [fb_o.finish()]).rechunk(default_chunk_rows()))
+
+    # Partition ties among valid values
+    ranks_out: list[float] = [0.0] * n
+    is_null_out: list[bool] = [False] * n
+    i: int = 0
+    dense_r: int = 1
+    valid_pos: int = 1
+    while i < n:
+        r0: int = ord_idx[i]
+        if s.is_null(r0):
+            is_null_out[r0] = True
+            i = i + 1
+            continue
+        j: int = i + 1
+        while j < n:
+            rj: int = ord_idx[j]
+            if s.is_null(rj):
+                break
+            if not keys_equal_rows([s], r0, [s], rj, False, True, False):
+                break
+            j = j + 1
+        tie_cnt: int = j - i
+        r_val: float = float(valid_pos)
+        if method == "average":
+            r_val = float(valid_pos) + (float(tie_cnt - 1) / 2.0)
+        elif method == "dense":
+            r_val = float(dense_r)
+        k: int = i
+        while k < j:
+            ranks_out[ord_idx[k]] = r_val
+            k = k + 1
+        valid_pos = valid_pos + tie_cnt
+        dense_r = dense_r + 1
+        i = j
+
+    fb: FloatColumnBuilder = FloatColumnBuilder(n)
+    p2: int = 0
+    while p2 < n:
+        if is_null_out[p2]:
+            fb.append_null()
+        else:
+            fb.append_float(ranks_out[p2])
+        p2 = p2 + 1
+    return series_from_chunked(s.name() + "_rank", ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+def _next_lcg_u64(state: int) -> int:
+    # Deterministic Park-Miller LCG mod 2147483647 (pure freestanding)
+    s: int = state
+    if s <= 0:
+        s = 1
+    return (s * 48271) % 2147483647
+
+def rel_sample(tbl: RelTable, n: int, seed: int = 1, with_replacement: bool = False, weights: list[float] | None = None) -> RelTable:
+    if n < 0:
+        raise ShapeError("sample n cannot be negative")
+    total: int = tbl.row_count
+    if n == 0 or total == 0:
+        if total == 0 and n > 0 and not with_replacement:
+            raise ShapeError("cannot sample " + str(n) + " without replacement from empty table")
+        return RelTable(tbl.schema, _take_table_cols(tbl.cols, []), 0)
+    if (not with_replacement) and n > total:
+        raise ShapeError("cannot sample " + str(n) + " rows without replacement from height " + str(total))
+
+    chosen: list[int] = [0] * n
+    rng: int = (seed % 2147483646) + 1
+
+    if weights is not None:
+        if len(weights) != total:
+            raise ShapeError("sample weights length mismatch: " + str(len(weights)) + " vs " + str(total))
+        cdf: list[float] = [0.0] * total
+        wsum: float = 0.0
+        wi: int = 0
+        while wi < total:
+            wt: float = weights[wi]
+            if wt < 0.0 or is_nan(wt):
+                raise DTypeError("sample weights must be non-negative finite floats")
+            wsum = wsum + wt
+            cdf[wi] = wsum
+            wi = wi + 1
+        if wsum <= 0.0:
+            raise DTypeError("sample weights total must be positive")
+        if with_replacement:
+            k: int = 0
+            while k < n:
+                rng = _next_lcg_u64(rng)
+                u: float = (float(rng) / 2147483647.0) * wsum
+                lo: int = 0
+                hi: int = total - 1
+                pick: int = hi
+                while lo <= hi:
+                    mid: int = lo + ((hi - lo) // 2)
+                    if cdf[mid] >= u:
+                        pick = mid
+                        hi = mid - 1
+                    else:
+                        lo = mid + 1
+                chosen[k] = pick
+                k = k + 1
+            return RelTable(tbl.schema, _take_table_cols(tbl.cols, chosen), n)
+        # Weighted without replacement: sequential exclusion scan
+        used: list[bool] = [False] * total
+        rem_w: float = wsum
+        k2: int = 0
+        while k2 < n:
+            rng = _next_lcg_u64(rng)
+            u2: float = (float(rng) / 2147483647.0) * rem_w
+            acc: float = 0.0
+            picked: int = total - 1
+            si: int = 0
+            while si < total:
+                if not used[si]:
+                    acc = acc + weights[si]
+                    picked = si
+                    if acc >= u2:
+                        break
+                si = si + 1
+            used[picked] = True
+            rem_w = rem_w - weights[picked]
+            chosen[k2] = picked
+            k2 = k2 + 1
+        return RelTable(tbl.schema, _take_table_cols(tbl.cols, chosen), n)
+
+    if with_replacement:
+        i: int = 0
+        while i < n:
+            rng = _next_lcg_u64(rng)
+            chosen[i] = rng % total
+            i = i + 1
+        return RelTable(tbl.schema, _take_table_cols(tbl.cols, chosen), n)
+
+    # Partial Fisher-Yates without replacement
+    pool: list[int] = [0] * total
+    p: int = 0
+    while p < total:
+        pool[p] = p
+        p = p + 1
+    i2: int = 0
+    while i2 < n:
+        rng = _next_lcg_u64(rng)
+        j: int = i2 + (rng % (total - i2))
+        tmp: int = pool[i2]
+        pool[i2] = pool[j]
+        pool[j] = tmp
+        chosen[i2] = pool[i2]
+        i2 = i2 + 1
+    return RelTable(tbl.schema, _take_table_cols(tbl.cols, chosen), n)
+
+# --- 5. Nested List & Struct Support (Explode & Unnest) ---
+
+class ListColumn:
+    """Arrow-style List<T> column with parent offsets (n+1), child Series, and NullBitmap (Null != [])."""
+    name: str
+    offsets: list[int]
+    child: Series
+    validity: NullBitmap
+    length: int
+
+    def __init__(self: ListColumn, name: str, offsets: list[int], child: Series, validity: NullBitmap) -> None:
+        if name == "":
+            raise SchemaError("ListColumn name cannot be empty")
+        n: int = validity.len()
+        if len(offsets) != n + 1:
+            raise ShapeError("ListColumn offsets must have length n+1")
+        if offsets[0] != 0 or offsets[n] != child.len():
+            raise ShapeError("ListColumn offsets bounds mismatch child Series length")
+        if child.len() > _MAX_CHILD_ELEMENTS:
+            raise ResourceLimitError("ListColumn child elements exceed limit")
+        self.name = name
+        self.offsets = offsets
+        self.child = child
+        self.validity = validity
+        self.length = n
+
+class StructColumn:
+    """Struct column of named equal-length Series fields + parent NullBitmap."""
+    name: str
+    fields: list[Series]
+    validity: NullBitmap
+    length: int
+
+    def __init__(self: StructColumn, name: str, fields: list[Series], validity: NullBitmap) -> None:
+        if name == "":
+            raise SchemaError("StructColumn name cannot be empty")
+        if len(fields) == 0:
+            raise ShapeError("StructColumn requires at least 1 field")
+        n: int = validity.len()
+        seen: dict[str, bool] = {}
+        i: int = 0
+        while i < len(fields):
+            f: Series = fields[i]
+            if f.len() != n:
+                raise ShapeError("StructColumn field '" + f.name() + "' length mismatch")
+            if f.name() in seen:
+                raise SchemaError("duplicate field in StructColumn: '" + f.name() + "'")
+            seen[f.name()] = True
+            i = i + 1
+        self.name = name
+        self.fields = fields
+        self.validity = validity
+        self.length = n
+
+def rel_explode_list(sibling_tbl: RelTable, list_col: ListColumn) -> RelTable:
+    """Explode ListColumn into sibling_tbl: Null list -> 1 row with Null; Empty [] list -> 0 rows."""
+    if sibling_tbl.row_count != list_col.length:
+        raise ShapeError("rel_explode_list row count mismatch")
+    parent_idx: list[int] = []
+    child_idx: list[int] = []  # -1 means emit Null from Null parent list
+    r: int = 0
+    while r < list_col.length:
+        if list_col.validity.is_null(r):
+            parent_idx.append(r)
+            child_idx.append(-1)
+        else:
+            s_off: int = list_col.offsets[r]
+            e_off: int = list_col.offsets[r + 1]
+            c_i: int = s_off
+            while c_i < e_off:
+                parent_idx.append(r)
+                child_idx.append(c_i)
+                c_i = c_i + 1
+        r = r + 1
+
+    if sibling_tbl.schema.has_field(list_col.name):
+        raise SchemaError("explode column name collides with existing column '" + list_col.name + "'")
+
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    i: int = 0
+    while i < len(sibling_tbl.cols):
+        sf: FrameField = sibling_tbl.schema.field_at(i)
+        out_fields.append(sf)
+        out_cols.append(sibling_tbl.cols[i].take(parent_idx))
+        i = i + 1
+
+    exploded: Series = take_padded(list_col.child, child_idx).rename(list_col.name)
+    out_fields.append(FrameField(list_col.name, exploded.dtype(), True))
+    out_cols.append(exploded)
+    return RelTable(FrameSchema(out_fields), out_cols, len(parent_idx))
+
+def rel_unnest_struct(tbl: RelTable, sc: StructColumn, prefix_struct_name: bool = False) -> RelTable:
+    if tbl.row_count != sc.length:
+        raise ShapeError("rel_unnest_struct row count mismatch")
+    valid_idx: list[int] = [0] * sc.length
+    r: int = 0
+    while r < sc.length:
+        valid_idx[r] = r if sc.validity.is_valid(r) else -1
+        r = r + 1
+
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    seen: dict[str, bool] = {}
+    i: int = 0
+    while i < tbl.schema.width():
+        f: FrameField = tbl.schema.field_at(i)
+        out_fields.append(f)
+        out_cols.append(tbl.cols[i])
+        seen[f.name()] = True
+        i = i + 1
+
+    j: int = 0
+    while j < len(sc.fields):
+        fs: Series = sc.fields[j]
+        out_nm: str = (sc.name + "_" + fs.name()) if prefix_struct_name else fs.name()
+        if out_nm in seen:
+            raise SchemaError("unnest column collision on '" + out_nm + "'")
+        seen[out_nm] = True
+        s_pad: Series = take_padded(fs, valid_idx).rename(out_nm)
+        out_fields.append(FrameField(out_nm, s_pad.dtype(), True))
+        out_cols.append(s_pad)
+        j = j + 1
+    return RelTable(FrameSchema(out_fields), out_cols, tbl.row_count)
+
+# --- 6. Columnar Window Functions (Non-Destructive Input Row Order Preserved) ---
+
+class WindowOpSpec:
+    kind: str         # "row_number" | "rank" | "dense_rank" | "lag" | "lead" | "cumsum" | "moving_average"
+    target_col: str
+    output_col: str
+    offset: int
+    window_size: int
+    min_periods: int
+
+    def __init__(self: WindowOpSpec, kind: str, target_col: str, output_col: str, offset: int = 1, window_size: int = 3, min_periods: int = 1) -> None:
+        self.kind = kind
+        self.target_col = target_col
+        self.output_col = output_col
+        self.offset = offset
+        self.window_size = window_size
+        self.min_periods = min_periods
+
+def rel_window_apply(
+    tbl: RelTable,
+    partition_by: list[str] | None,
+    order_by: list[str] | None,
+    ascending: bool,
+    ops: list[WindowOpSpec]
+) -> RelTable:
+    n: int = tbl.row_count
+    if len(ops) == 0:
+        return tbl
+
+    has_part: bool = partition_by is not None and len(partition_by) > 0
+    part_cols: list[Series] = []
+    if partition_by is not None:
+        pi: int = 0
+        while pi < len(partition_by):
+            pidx: int = tbl.schema.index_of(partition_by[pi])
+            if pidx < 0:
+                raise ColumnNotFoundError("window partition column not found: '" + partition_by[pi] + "'")
+            part_cols.append(tbl.cols[pidx])
+            pi = pi + 1
+
+    has_order: bool = order_by is not None and len(order_by) > 0
+    ord_cols: list[Series] = []
+    asc_flags: list[bool] = []
+    if order_by is not None:
+        oi: int = 0
+        while oi < len(order_by):
+            oidx: int = tbl.schema.index_of(order_by[oi])
+            if oidx < 0:
+                raise ColumnNotFoundError("window order column not found: '" + order_by[oi] + "'")
+            ord_cols.append(tbl.cols[oidx])
+            asc_flags.append(ascending)
+            oi = oi + 1
+
+    # Partition rows deterministically in first-seen group order, then sort each partition once
+    part_buckets: dict[str, list[int]] = {}
+    part_groups: list[list[int]] = []
+    if not has_part:
+        all_rows: list[int] = [0] * n
+        ri: int = 0
+        while ri < n:
+            all_rows[ri] = ri
+            ri = ri + 1
+        if n > 0:
+            part_groups.append(all_rows)
+    else:
+        ri2: int = 0
+        while ri2 < n:
+            hk: str = canonical_composite_key(part_cols, ri2, False)
+            gid: int = -1
+            if hk in part_buckets:
+                cands: list[int] = part_buckets[hk]
+                ci: int = 0
+                while ci < len(cands):
+                    gc: int = cands[ci]
+                    if keys_equal_rows(part_cols, ri2, part_cols, part_groups[gc][0], True, True, False):
+                        gid = gc
+                        break
+                    ci = ci + 1
+            if gid < 0:
+                gid = len(part_groups)
+                part_groups.append([ri2])
+                if hk in part_buckets:
+                    br: list[int] = part_buckets[hk]
+                    br.append(gid)
+                    part_buckets[hk] = br
+                else:
+                    part_buckets[hk] = [gid]
+            else:
+                gr: list[int] = part_groups[gid]
+                gr.append(ri2)
+                part_groups[gid] = gr
+            ri2 = ri2 + 1
+
+    if has_order:
+        gi: int = 0
+        while gi < len(part_groups):
+            grp: list[int] = part_groups[gi]
+            if len(grp) > 1:
+                sub_keys: list[Series] = _take_table_cols(ord_cols, grp)
+                local_ord: list[int] = stable_sort_indices_multi(sub_keys, asc_flags, False)
+                sorted_grp: list[int] = [0] * len(grp)
+                si: int = 0
+                while si < len(grp):
+                    sorted_grp[si] = grp[local_ord[si]]
+                    si = si + 1
+                part_groups[gi] = sorted_grp
+            gi = gi + 1
+
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    fi: int = 0
+    while fi < tbl.schema.width():
+        out_fields.append(tbl.schema.field_at(fi))
+        out_cols.append(tbl.cols[fi])
+        fi = fi + 1
+
+    op_i: int = 0
+    while op_i < len(ops):
+        wop: WindowOpSpec = ops[op_i]
+        if tbl.schema.has_field(wop.output_col):
+            raise SchemaError("window output column already exists: '" + wop.output_col + "'")
+        for existing_f in out_fields:
+            if existing_f.name() == wop.output_col:
+                raise SchemaError("duplicate pending window output column: '" + wop.output_col + "'")
+
+        if wop.kind == "row_number" or wop.kind == "rank" or wop.kind == "dense_rank":
+            if (wop.kind == "rank" or wop.kind == "dense_rank") and not has_order:
+                raise SortError(wop.kind + " requires active order_by in Window")
+            res_i: list[int] = [0] * n
+            g_i: int = 0
+            while g_i < len(part_groups):
+                grp2: list[int] = part_groups[g_i]
+                glen: int = len(grp2)
+                pos: int = 0
+                d_rank: int = 1
+                while pos < glen:
+                    orig_r: int = grp2[pos]
+                    if wop.kind == "row_number":
+                        res_i[orig_r] = pos + 1
+                        pos = pos + 1
+                    else:
+                        tie_end: int = pos + 1
+                        while tie_end < glen:
+                            if not keys_equal_rows(ord_cols, orig_r, ord_cols, grp2[tie_end], True, True, False):
+                                break
+                            tie_end = tie_end + 1
+                        r_num: int = (pos + 1) if wop.kind == "rank" else d_rank
+                        tk: int = pos
+                        while tk < tie_end:
+                            res_i[grp2[tk]] = r_num
+                            tk = tk + 1
+                        d_rank = d_rank + 1
+                        pos = tie_end
+                g_i = g_i + 1
+            out_fields.append(FrameField(wop.output_col, dtype_int64(), False))
+            out_cols.append(series_ints(wop.output_col, res_i))
+
+        elif wop.kind == "lag" or wop.kind == "lead":
+            tidx: int = tbl.schema.index_of(wop.target_col)
+            if tidx < 0:
+                raise ColumnNotFoundError("window target column not found: '" + wop.target_col + "'")
+            src_s: Series = tbl.cols[tidx]
+            gather_idx: list[int] = [-1] * n
+            g_i2: int = 0
+            while g_i2 < len(part_groups):
+                grp3: list[int] = part_groups[g_i2]
+                glen3: int = len(grp3)
+                p3: int = 0
+                while p3 < glen3:
+                    src_pos: int = (p3 - wop.offset) if wop.kind == "lag" else (p3 + wop.offset)
+                    if src_pos >= 0 and src_pos < glen3:
+                        gather_idx[grp3[p3]] = grp3[src_pos]
+                    p3 = p3 + 1
+                g_i2 = g_i2 + 1
+            shifted: Series = take_padded(src_s, gather_idx).rename(wop.output_col)
+            out_fields.append(FrameField(wop.output_col, shifted.dtype(), True))
+            out_cols.append(shifted)
+
+        elif wop.kind == "cumsum" or wop.kind == "moving_average":
+            tidx2: int = tbl.schema.index_of(wop.target_col)
+            if tidx2 < 0:
+                raise ColumnNotFoundError("window target column not found: '" + wop.target_col + "'")
+            src_num: Series = tbl.cols[tidx2]
+            if not src_num.dtype().is_numeric() or src_num.dtype().id_code() == 16:
+                raise DTypeError("window " + wop.kind + " requires int/float numeric Series")
+            vals_f: list[float] = [0.0] * n
+            valids: list[bool] = [False] * n
+            g_i3: int = 0
+            while g_i3 < len(part_groups):
+                grp4: list[int] = part_groups[g_i3]
+                glen4: int = len(grp4)
+                if wop.kind == "cumsum":
+                    acc: float = 0.0
+                    p4: int = 0
+                    while p4 < glen4:
+                        orig4: int = grp4[p4]
+                        if src_num.is_valid(orig4):
+                            acc = acc + src_num.get_float(orig4)
+                            vals_f[orig4] = acc
+                            valids[orig4] = True
+                        p4 = p4 + 1
+                else:
+                    if wop.window_size <= 0:
+                        raise ShapeError("moving_average window_size must be > 0")
+                    p5: int = 0
+                    while p5 < glen4:
+                        orig5: int = grp4[p5]
+                        w_start: int = p5 - wop.window_size + 1
+                        if w_start < 0:
+                            w_start = 0
+                        w_sum: float = 0.0
+                        w_cnt: int = 0
+                        wi: int = w_start
+                        while wi <= p5:
+                            wr: int = grp4[wi]
+                            if src_num.is_valid(wr):
+                                w_sum = w_sum + src_num.get_float(wr)
+                                w_cnt = w_cnt + 1
+                            wi = wi + 1
+                        if w_cnt >= wop.min_periods and w_cnt > 0:
+                            vals_f[orig5] = w_sum / float(w_cnt)
+                            valids[orig5] = True
+                        p5 = p5 + 1
+                g_i3 = g_i3 + 1
+            fb_w: FloatColumnBuilder = FloatColumnBuilder(n)
+            pw: int = 0
+            while pw < n:
+                if valids[pw]:
+                    fb_w.append_float(vals_f[pw])
+                else:
+                    fb_w.append_null()
+                pw = pw + 1
+            out_fields.append(FrameField(wop.output_col, dtype_float64(), True))
+            out_cols.append(series_from_chunked(wop.output_col, ChunkedArray(dtype_float64(), [fb_w.finish()]).rechunk(default_chunk_rows())))
+        else:
+            raise DTypeError("unknown window op kind: '" + wop.kind + "'")
+        op_i = op_i + 1
+
+    return RelTable(FrameSchema(out_fields), out_cols, n)

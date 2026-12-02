@@ -1,0 +1,49 @@
+{
+  "phase": "E2.11",
+  "generated_at_utc": "2026-12-02T10:05:27.695505+00:00",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "backend": "llvm --release",
+  "results": [
+    {
+      "mode": "fluent_filter_proj",
+      "rows": 100000,
+      "min_ms": 0.621,
+      "median_ms": 0.642,
+      "p95_ms": 0.764,
+      "max_ms": 0.764,
+      "os_peak_rss_bytes": 19578880,
+      "checksum": 50598991
+    },
+    {
+      "mode": "sql_filter_proj",
+      "rows": 100000,
+      "min_ms": 0.595,
+      "median_ms": 0.61,
+      "p95_ms": 0.624,
+      "max_ms": 0.624,
+      "os_peak_rss_bytes": 19824640,
+      "checksum": 50598991
+    },
+    {
+      "mode": "fluent_groupby_sort",
+      "rows": 100000,
+      "min_ms": 3.832,
+      "median_ms": 4.024,
+      "p95_ms": 4.213,
+      "max_ms": 4.213,
+      "os_peak_rss_bytes": 13729792,
+      "checksum": 28644
+    },
+    {
+      "mode": "sql_groupby_sort",
+      "rows": 100000,
+      "min_ms": 3.409,
+      "median_ms": 3.696,
+      "p95_ms": 3.842,
+      "max_ms": 3.842,
+      "os_peak_rss_bytes": 14090240,
+      "checksum": 28644
+    }
+  ]
+}

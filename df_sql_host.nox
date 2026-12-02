@@ -1,0 +1,169 @@
+# df_sql_host.nox — Expansion II E2.11 Hosted SQLContext & Read-Only `atlas sql` CLI Adapter.
+# Exported via atlas.nox only (never imported by atlas_core.nox or freestanding core).
+
+__all__: list[str] = [
+    "SQLContext", "run_sql_cli"
+]
+
+import nox.strings
+import errors
+from errors import SqlError
+import df_groupby
+from df_groupby import RelTable
+import df_frame
+from df_frame import DataFrame
+import df_lazy
+from df_lazy import LazyFrame
+import df_exec
+from df_exec import CancelToken, ExecutionOptions
+import df_sql_ast
+from df_sql_ast import SqlLimits
+import df_sql
+from df_sql import (
+    SqlParam, SqlRegistry,
+    plan_sql_with_registry, explain_sql_with_registry, execute_sql_with_registry
+)
+import df_io_batch
+from df_io_batch import canonicalize_confined_path, read_csv_frame, read_ndjson_frame
+import df_parquet_io
+from df_parquet_io import read_parquet
+import table
+from table import Table
+import csv_adapter
+from csv_adapter import to_csv
+import json_adapter
+from json_adapter import table_to_json
+
+class SQLContext:
+    """Declarative read-only SQL frontend over registered DataFrames / LazyFrames / RelTables."""
+    _reg: SqlRegistry
+
+    def __init__(self: SQLContext) -> None:
+        self._reg = SqlRegistry()
+
+    def register(self: SQLContext, name: str, df: DataFrame, replace: bool = False) -> None:
+        rt: RelTable = RelTable(df.schema(), df.columns(), df.row_count())
+        self._reg.register_rel(name, rt, replace)
+
+    def register_rel(self: SQLContext, name: str, rt: RelTable, replace: bool = False) -> None:
+        self._reg.register_rel(name, rt, replace)
+
+    def register_lazy(self: SQLContext, name: str, lf: LazyFrame, replace: bool = False) -> None:
+        self._reg.register_plan(name, lf.logical_plan(), replace)
+
+    def unregister(self: SQLContext, name: str) -> None:
+        self._reg.unregister(name)
+
+    def tables(self: SQLContext) -> list[str]:
+        return self._reg.table_names()
+
+    def has_table(self: SQLContext, name: str) -> bool:
+        return self._reg.has_table(name)
+
+    def sql_to_lazy(
+        self: SQLContext,
+        sql: str,
+        params: list[SqlParam] | None = None,
+        named_params: dict[str, SqlParam] | None = None,
+        limits: SqlLimits | None = None
+    ) -> LazyFrame:
+        return LazyFrame(plan_sql_with_registry(self._reg, sql, params, named_params, limits))
+
+    def explain(
+        self: SQLContext,
+        sql: str,
+        params: list[SqlParam] | None = None,
+        named_params: dict[str, SqlParam] | None = None,
+        optimized: bool = True,
+        limits: SqlLimits | None = None
+    ) -> str:
+        return explain_sql_with_registry(self._reg, sql, params, named_params, optimized, limits)
+
+    def execute_rel(
+        self: SQLContext,
+        sql: str,
+        params: list[SqlParam] | None = None,
+        named_params: dict[str, SqlParam] | None = None,
+        exec_opts: ExecutionOptions | None = None,
+        limits: SqlLimits | None = None,
+        cancel_token: CancelToken | None = None
+    ) -> RelTable:
+        return execute_sql_with_registry(self._reg, sql, params, named_params, exec_opts, limits, cancel_token)
+
+    def execute(
+        self: SQLContext,
+        sql: str,
+        params: list[SqlParam] | None = None,
+        named_params: dict[str, SqlParam] | None = None,
+        exec_opts: ExecutionOptions | None = None,
+        limits: SqlLimits | None = None,
+        cancel_token: CancelToken | None = None
+    ) -> DataFrame:
+        rt: RelTable = self.execute_rel(sql, params, named_params, exec_opts, limits, cancel_token)
+        return DataFrame(rt.schema, rt.cols, rt.row_count)
+
+def _load_cli_table(ctx: SQLContext, spec: str, root_dir: str) -> None:
+    eq: int = spec.find("=")
+    if eq <= 0 or eq >= len(spec) - 1:
+        raise SqlError("expected --table name=path, got '" + spec + "'")
+    tname: str = spec[0:eq]
+    raw_path: str = spec[eq + 1:len(spec)]
+    safe_p: str = canonicalize_confined_path(root_dir, raw_path)
+    low: str = nox.strings.lower(safe_p)
+    rt: RelTable = RelTable(df_types.FrameSchema([]), [], 0)
+    if nox.strings.ends_with(low, ".parquet"):
+        rt = read_parquet(safe_p)
+    elif nox.strings.ends_with(low, ".ndjson") or nox.strings.ends_with(low, ".jsonl"):
+        rt = read_ndjson_frame(safe_p)
+    else:
+        rt = read_csv_frame(safe_p)
+    ctx.register_rel(tname, rt, True)
+
+def run_sql_cli(args: list[str]) -> str:
+    """Read-only `atlas sql` CLI runner: explicit --table name=path registration, zero arbitrary file reads."""
+    ctx: SQLContext = SQLContext()
+    root_dir: str = ""
+    table_specs: list[str] = []
+    query: str = ""
+    explain_only: bool = False
+    out_fmt: str = "csv"
+
+    i: int = 0
+    while i < len(args):
+        a: str = args[i]
+        if a == "--root-dir" and i + 1 < len(args):
+            root_dir = args[i + 1]
+            i = i + 2
+        elif a == "--table" and i + 1 < len(args):
+            table_specs.append(args[i + 1])
+            i = i + 2
+        elif (a == "--query" or a == "-q") and i + 1 < len(args):
+            query = args[i + 1]
+            i = i + 2
+        elif a == "--explain":
+            explain_only = True
+            i = i + 1
+        elif a == "--format" and i + 1 < len(args):
+            out_fmt = nox.strings.lower(args[i + 1])
+            i = i + 2
+        else:
+            raise SqlError("unknown or incomplete `atlas sql` CLI argument: '" + a + "'")
+
+    if query == "":
+        raise SqlError("`atlas sql` requires --query \"SELECT ...\"")
+
+    ti: int = 0
+    while ti < len(table_specs):
+        _load_cli_table(ctx, table_specs[ti], root_dir)
+        ti = ti + 1
+
+    if explain_only:
+        return ctx.explain(query, None, None, True)
+
+    df_res: DataFrame = ctx.execute(query)
+    tbl: Table = df_res.to_table()
+    if out_fmt == "json":
+        return table_to_json(tbl)
+    if out_fmt == "csv":
+        return to_csv(tbl)
+    raise SqlError("unsupported `atlas sql` output format: '" + out_fmt + "' (expected csv or json)")

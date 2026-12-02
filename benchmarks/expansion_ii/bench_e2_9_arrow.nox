@@ -1,0 +1,101 @@
+# benchmarks/expansion_ii/bench_e2_9_arrow.nox — E2.9 Pure-Nox Arrow IPC File & Stream Encode/Decode Calibration.
+
+import nox.os
+import nox.time
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_bool, dtype_utf8,
+    FrameField, FrameSchema, Series, RelTable,
+    series_ints, series_floats, series_bools, series_strs,
+    rel_to_arrow_ipc_file_bytes, rel_from_arrow_ipc_file_bytes,
+    rel_to_arrow_ipc_stream_bytes, rel_from_arrow_ipc_stream_bytes
+)
+
+def _build_table(n: int) -> RelTable:
+    ids: list[int] = [0] * n
+    vals: list[float] = [0.0] * n
+    flags: list[bool] = [False] * n
+    labels: list[str] = [""] * n
+    i: int = 0
+    while i < n:
+        ids[i] = i
+        vals[i] = float((i * 17) % 1000) * 0.5
+        flags[i] = (i % 2) == 0
+        labels[i] = "item_" + str(i % 128)
+        i = i + 1
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("val", dtype_float64(), False),
+        FrameField("active", dtype_bool(), False),
+        FrameField("label", dtype_utf8(), False)
+    ])
+    return RelTable(sch, [
+        series_ints("id", ids),
+        series_floats("val", vals),
+        series_bools("active", flags),
+        series_strs("label", labels)
+    ], n)
+
+def _chk_rt(rt: RelTable) -> int:
+    n: int = rt.row_count
+    if n == 0:
+        return 0
+    c_id: Series = rt.cols[0]
+    c_val: Series = rt.cols[1]
+    return (n * 1009 + c_id.get_int(0) + c_id.get_int(n - 1) + int(c_val.get_float(n // 2) * 2.0)) % 1000000007
+
+def _chk_bytes(b: list[u8]) -> int:
+    nb: int = len(b)
+    if nb == 0:
+        return 0
+    return (nb * 31 + int(b[0]) + int(b[nb // 2]) + int(b[nb - 1])) % 1000000007
+
+def run_bench() -> None:
+    mode: str = nox.os.arg(1)
+    n: int = int(nox.os.arg(2))
+    rt: RelTable = _build_table(n)
+
+    if mode == "arrow_file_encode":
+        r: int = 0
+        while r < 6:
+            t0: int = nox.time.monotonic_ns()
+            b: list[u8] = rel_to_arrow_ipc_file_bytes(rt)
+            t1: int = nox.time.monotonic_ns()
+            if r >= 1:
+                print("SAMPLE|arrow_file_encode|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(_chk_bytes(b)) + "|" + str(len(b)))
+            r = r + 1
+    elif mode == "arrow_file_decode":
+        enc: list[u8] = rel_to_arrow_ipc_file_bytes(rt)
+        nb: int = len(enc)
+        r2: int = 0
+        while r2 < 6:
+            t0: int = nox.time.monotonic_ns()
+            out_rt: RelTable = rel_from_arrow_ipc_file_bytes(enc)
+            t1: int = nox.time.monotonic_ns()
+            if r2 >= 1:
+                print("SAMPLE|arrow_file_decode|" + str(n) + "|" + str(r2) + "|" + str(t1 - t0) + "|" + str(_chk_rt(out_rt)) + "|" + str(nb))
+            r2 = r2 + 1
+    elif mode == "arrow_stream_encode":
+        r3: int = 0
+        while r3 < 6:
+            t0: int = nox.time.monotonic_ns()
+            b2: list[u8] = rel_to_arrow_ipc_stream_bytes(rt)
+            t1: int = nox.time.monotonic_ns()
+            if r3 >= 1:
+                print("SAMPLE|arrow_stream_encode|" + str(n) + "|" + str(r3) + "|" + str(t1 - t0) + "|" + str(_chk_bytes(b2)) + "|" + str(len(b2)))
+            r3 = r3 + 1
+    elif mode == "arrow_stream_decode":
+        enc2: list[u8] = rel_to_arrow_ipc_stream_bytes(rt)
+        nb2: int = len(enc2)
+        r4: int = 0
+        while r4 < 6:
+            t0: int = nox.time.monotonic_ns()
+            out_rt2: RelTable = rel_from_arrow_ipc_stream_bytes(enc2)
+            t1: int = nox.time.monotonic_ns()
+            if r4 >= 1:
+                print("SAMPLE|arrow_stream_decode|" + str(n) + "|" + str(r4) + "|" + str(t1 - t0) + "|" + str(_chk_rt(out_rt2)) + "|" + str(nb2))
+            r4 = r4 + 1
+    else:
+        raise ValueError("unknown benchmark mode: " + mode)
+
+run_bench()

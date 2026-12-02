@@ -1,0 +1,103 @@
+# df_arrow_io.nox — Expansion II E2.9 Hosted Atomic File Adapters for Apache Arrow IPC (File & Stream).
+# Hosted-only module exported via atlas.nox only (never imported by atlas_core.nox or freestanding core).
+
+__all__: list[str] = [
+    "ArrowWriteOptions",
+    "write_ipc_file", "read_ipc_file",
+    "write_ipc_stream_file", "read_ipc_stream_file",
+    "write_ipc_nested_file", "read_ipc_nested_file"
+]
+
+import nox.fs
+from nox.fs import FileWriter, FsError
+import nox.bytes
+import errors
+from errors import FormatError, ResourceLimitError, CsvImportError
+import df_groupby
+from df_groupby import RelTable
+import df_io_batch
+from df_io_batch import canonicalize_confined_path
+import df_arrow_ipc
+from df_arrow_ipc import (
+    ArrowIpcLimits, ArrowNestedBatch,
+    rel_to_arrow_ipc_file_bytes, rel_from_arrow_ipc_file_bytes,
+    rel_to_arrow_ipc_stream_bytes, rel_from_arrow_ipc_stream_bytes,
+    encode_arrow_nested_file, decode_arrow_nested_file
+)
+
+class ArrowWriteOptions:
+    overwrite: bool
+    root_dir: str
+
+    def __init__(self: ArrowWriteOptions, overwrite: bool = False, root_dir: str = "") -> None:
+        self.overwrite = overwrite
+        self.root_dir = root_dir
+
+def _read_file_u8(path: str, root_dir: str, lim: ArrowIpcLimits) -> list[u8]:
+    safe_p: str = canonicalize_confined_path(root_dir, path)
+    try:
+        sz: int = nox.fs.metadata(safe_p).size
+        if sz > lim.max_body_bytes + lim.max_metadata_bytes:
+            raise ResourceLimitError("Arrow IPC file size " + str(sz) + " exceeds limit")
+        raw_s: str = nox.fs.read_to_string(safe_p)
+    except FsError as fe:
+        raise FormatError("could not read Arrow IPC file '" + safe_p + "': " + str(fe)) from fe
+    ints: list[int] = nox.bytes.list_from_str(raw_s)
+    out: list[u8] = [u8(0)] * len(ints)
+    i: int = 0
+    while i < len(ints):
+        out[i] = u8(ints[i])
+        i = i + 1
+    return out
+
+def _write_file_u8_atomic(path: str, raw: list[u8], opts: ArrowWriteOptions) -> int:
+    safe_p: str = canonicalize_confined_path(opts.root_dir, path)
+    if (not opts.overwrite) and nox.fs.exists(safe_p):
+        raise CsvImportError("Arrow IPC destination already exists (overwrite=False): '" + safe_p + "'")
+    ints: list[int] = [0] * len(raw)
+    i: int = 0
+    while i < len(raw):
+        ints[i] = int(raw[i])
+        i = i + 1
+    payload: str = nox.bytes.str_from_list(ints)
+    tmp_p: str = safe_p + ".atlas-tmp"
+    fw: FileWriter | None = None
+    try:
+        fw_open: FileWriter = nox.fs.open_write(tmp_p)
+        fw = fw_open
+        fw_open.write(payload)
+        fw_open.close()
+        fw = None
+        nox.fs.rename(tmp_p, safe_p)
+    except Exception as e:
+        fw_cur: FileWriter | None = fw
+        if fw_cur != None:
+            fw_cur.close()
+        if nox.fs.exists(tmp_p):
+            nox.fs.remove_file(tmp_p)
+        raise e
+    return len(raw)
+
+def write_ipc_file(rt: RelTable, path: str, opts: ArrowWriteOptions | None = None) -> int:
+    use_opts: ArrowWriteOptions = ArrowWriteOptions() if opts == None else opts
+    return _write_file_u8_atomic(path, rel_to_arrow_ipc_file_bytes(rt), use_opts)
+
+def read_ipc_file(path: str, limits: ArrowIpcLimits | None = None, root_dir: str = "") -> RelTable:
+    lim: ArrowIpcLimits = ArrowIpcLimits() if limits == None else limits
+    return rel_from_arrow_ipc_file_bytes(_read_file_u8(path, root_dir, lim), lim)
+
+def write_ipc_stream_file(rt: RelTable, path: str, opts: ArrowWriteOptions | None = None) -> int:
+    use_opts: ArrowWriteOptions = ArrowWriteOptions() if opts == None else opts
+    return _write_file_u8_atomic(path, rel_to_arrow_ipc_stream_bytes(rt), use_opts)
+
+def read_ipc_stream_file(path: str, limits: ArrowIpcLimits | None = None, root_dir: str = "") -> RelTable:
+    lim: ArrowIpcLimits = ArrowIpcLimits() if limits == None else limits
+    return rel_from_arrow_ipc_stream_bytes(_read_file_u8(path, root_dir, lim), lim)
+
+def write_ipc_nested_file(nb: ArrowNestedBatch, path: str, opts: ArrowWriteOptions | None = None) -> int:
+    use_opts: ArrowWriteOptions = ArrowWriteOptions() if opts == None else opts
+    return _write_file_u8_atomic(path, encode_arrow_nested_file(nb), use_opts)
+
+def read_ipc_nested_file(path: str, limits: ArrowIpcLimits | None = None, root_dir: str = "") -> ArrowNestedBatch:
+    lim: ArrowIpcLimits = ArrowIpcLimits() if limits == None else limits
+    return decode_arrow_nested_file(_read_file_u8(path, root_dir, lim), lim)

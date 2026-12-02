@@ -1,0 +1,209 @@
+# benchmarks/expansion_ii/bench_e2_3_relational.nox
+# E2.3 Benchmark:
+# 1) 100k GroupBy (legacy group_by+agg vs columnar DataFrame.group_by)
+# 2) 25k x 2.5k Inner Join (legacy join_inner vs columnar DataFrame.join)
+# 3) 1,000,000 rows skewed GroupBy stress test (hot-key + distinct tail)
+
+import nox.os
+import nox.time
+import atlas
+from atlas import (
+    Table, Schema, ColumnDef, Cell, cell_int, cell_str, TYPE_INT, TYPE_STR,
+    group_by, agg_sum, agg_count, join_inner,
+    DataFrame, Series, series_ints, series_strs, dataframe_from_series,
+    GroupAggSpec
+)
+
+def mk_gb_table(n: int) -> Table:
+    s: Schema = Schema([
+        ColumnDef("k", TYPE_STR, False),
+        ColumnDef("v", TYPE_INT, False)
+    ])
+    rows: list[list[Cell]] = []
+    i: int = 0
+    while i < n:
+        rows.append([cell_str("g_" + str(i % 100)), cell_int((i * 13 + 7) % 1000)])
+        i = i + 1
+    return Table(s, rows)
+
+def mk_gb_df(n: int) -> DataFrame:
+    ks: list[str] = [""] * n
+    vs: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        ks[i] = "g_" + str(i % 100)
+        vs[i] = (i * 13 + 7) % 1000
+        i = i + 1
+    return dataframe_from_series([series_strs("k", ks), series_ints("v", vs)])
+
+def mk_join_legacy_l(n: int) -> Table:
+    s: Schema = Schema([ColumnDef("id", TYPE_INT, False), ColumnDef("lv", TYPE_INT, False)])
+    rows: list[list[Cell]] = []
+    i: int = 0
+    while i < n:
+        rows.append([cell_int(i % 2500), cell_int(i)])
+        i = i + 1
+    return Table(s, rows)
+
+def mk_join_legacy_r(m: int) -> Table:
+    s: Schema = Schema([ColumnDef("id", TYPE_INT, False), ColumnDef("rv", TYPE_INT, False)])
+    rows: list[list[Cell]] = []
+    i: int = 0
+    while i < m:
+        rows.append([cell_int(i), cell_int(i * 3 + 1)])
+        i = i + 1
+    return Table(s, rows)
+
+def mk_join_df_l(n: int) -> DataFrame:
+    ids: list[int] = [0] * n
+    lvs: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        ids[i] = i % 2500
+        lvs[i] = i
+        i = i + 1
+    return dataframe_from_series([series_ints("id", ids), series_ints("lv", lvs)])
+
+def mk_join_df_r(m: int) -> DataFrame:
+    ids: list[int] = [0] * m
+    rvs: list[int] = [0] * m
+    i: int = 0
+    while i < m:
+        ids[i] = i
+        rvs[i] = i * 3 + 1
+        i = i + 1
+    return dataframe_from_series([series_ints("id", ids), series_ints("rv", rvs)])
+
+def run_leg_gb(t: Table) -> int:
+    g: Table = group_by(t, ["k"]).aggregate([agg_sum("v", "v_sum"), agg_count("cnt")])
+    return int(g.sum_val("v_sum")) + int(g.sum_val("cnt")) + g.row_count()
+
+def run_col_gb(df: DataFrame) -> int:
+    g: DataFrame = df.group_by(["k"]).agg_specs([
+        GroupAggSpec("sum", "v", "v_sum"),
+        GroupAggSpec("count", "", "cnt")
+    ])
+    return g.column("v_sum").sum_int() + g.column("cnt").sum_int() + g.height()
+
+def run_leg_join(lt: Table, rt: Table) -> int:
+    j: Table = join_inner(lt, rt, ["id"])
+    return int(j.sum_val("lv")) + int(j.sum_val("rv")) + j.row_count()
+
+def run_col_join(ld: DataFrame, rd: DataFrame) -> int:
+    j: DataFrame = ld.join(rd, ["id"], None, None, "inner")
+    return j.column("lv").sum_int() + j.column("rv").sum_int() + j.height()
+
+def mk_skew_1m(n: int) -> DataFrame:
+    ks: list[str] = [""] * n
+    vs: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        rem: int = i % 100
+        if rem < 80:
+            ks[i] = "hot_0"
+        elif rem < 99:
+            ks[i] = "med_" + str(rem % 10)
+        else:
+            ks[i] = "tail_" + str(i % 1000)
+        vs[i] = (i * 5) % 97
+        i = i + 1
+    return dataframe_from_series([series_strs("k", ks), series_ints("v", vs)])
+
+def run_bench() -> None:
+    argc: int = nox.os.arg_count()
+    mode: str = "check"
+    if argc >= 2:
+        mode = nox.os.arg(1)
+
+    if mode == "check":
+        tg: Table = mk_gb_table(2000)
+        dg: DataFrame = mk_gb_df(2000)
+        assert run_leg_gb(tg) == run_col_gb(dg), "GroupBy parity mismatch"
+        lt: Table = mk_join_legacy_l(2500)
+        rt: Table = mk_join_legacy_r(500)
+        # Filter ld/rd to matching sizes for parity test: use full 2500 mod 2500 matched against 2500
+        rt2: Table = mk_join_legacy_r(2500)
+        ld: DataFrame = mk_join_df_l(2500)
+        rd: DataFrame = mk_join_df_r(2500)
+        assert run_leg_join(lt, rt2) == run_col_join(ld, rd), "Join parity mismatch"
+        print("E2_3_CHECK_OK|" + str(run_col_gb(dg)) + "|" + str(run_col_join(ld, rd)))
+        return
+
+    if mode == "legacy_gb":
+        tg2: Table = mk_gb_table(100000)
+        w: int = 0
+        while w < 2:
+            _w0: int = run_leg_gb(tg2)
+            w = w + 1
+        r: int = 0
+        while r < 7:
+            t0: int = nox.time.monotonic_ns()
+            c: int = run_leg_gb(tg2)
+            t1: int = nox.time.monotonic_ns()
+            print("SAMPLE|legacy_gb_100k|" + str(r) + "|" + str(t1 - t0) + "|" + str(c))
+            r = r + 1
+        return
+
+    if mode == "col_gb":
+        dg2: DataFrame = mk_gb_df(100000)
+        w2: int = 0
+        while w2 < 2:
+            _w1: int = run_col_gb(dg2)
+            w2 = w2 + 1
+        r2: int = 0
+        while r2 < 7:
+            t02: int = nox.time.monotonic_ns()
+            c2: int = run_col_gb(dg2)
+            t12: int = nox.time.monotonic_ns()
+            print("SAMPLE|col_gb_100k|" + str(r2) + "|" + str(t12 - t02) + "|" + str(dg2.logical_bytes()) + "|" + str(c2))
+            r2 = r2 + 1
+        return
+
+    if mode == "legacy_join":
+        lt2: Table = mk_join_legacy_l(25000)
+        rt3: Table = mk_join_legacy_r(2500)
+        w3: int = 0
+        while w3 < 2:
+            _w2: int = run_leg_join(lt2, rt3)
+            w3 = w3 + 1
+        r3: int = 0
+        while r3 < 7:
+            t03: int = nox.time.monotonic_ns()
+            c3: int = run_leg_join(lt2, rt3)
+            t13: int = nox.time.monotonic_ns()
+            print("SAMPLE|legacy_join_25k|" + str(r3) + "|" + str(t13 - t03) + "|" + str(c3))
+            r3 = r3 + 1
+        return
+
+    if mode == "col_join":
+        ld2: DataFrame = mk_join_df_l(25000)
+        rd2: DataFrame = mk_join_df_r(2500)
+        w4: int = 0
+        while w4 < 2:
+            _w3: int = run_col_join(ld2, rd2)
+            w4 = w4 + 1
+        r4: int = 0
+        while r4 < 7:
+            t04: int = nox.time.monotonic_ns()
+            c4: int = run_col_join(ld2, rd2)
+            t14: int = nox.time.monotonic_ns()
+            print("SAMPLE|col_join_25k|" + str(r4) + "|" + str(t14 - t04) + "|" + str(ld2.logical_bytes() + rd2.logical_bytes()) + "|" + str(c4))
+            r4 = r4 + 1
+        return
+
+    if mode == "col_skew_1m":
+        d1m: DataFrame = mk_skew_1m(1000000)
+        w5: int = 0
+        while w5 < 2:
+            _w4: int = run_col_gb(d1m)
+            w5 = w5 + 1
+        r5: int = 0
+        while r5 < 5:
+            t05: int = nox.time.monotonic_ns()
+            c5: int = run_col_gb(d1m)
+            t15: int = nox.time.monotonic_ns()
+            print("SAMPLE|col_skew_gb_1m|" + str(r5) + "|" + str(t15 - t05) + "|" + str(d1m.logical_bytes()) + "|" + str(c5))
+            r5 = r5 + 1
+        return
+
+run_bench()

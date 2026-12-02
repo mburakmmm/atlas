@@ -1,0 +1,55 @@
+# examples/arrow_ipc_workflow.nox — End-to-End E2.9 Pure-Nox Apache Arrow IPC Workflow.
+
+import nox.fs
+import nox.tempfile
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8, dtype_bool,
+    FrameField, FrameSchema, RelTable,
+    series_ints, series_floats, series_opt_strs, series_bools,
+    ArrowWriteOptions, ArrowNestedBatch,
+    write_ipc_file, read_ipc_file,
+    write_ipc_stream_file, read_ipc_stream_file,
+    read_ipc_nested_file, write_ipc_nested_file
+)
+
+tmp: str = nox.tempfile.mkdtemp("atlas_e29_ex_")
+try:
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("score", dtype_float64(), False),
+        FrameField("city", dtype_utf8(), True),
+        FrameField("active", dtype_bool(), False)
+    ])
+    rt: RelTable = RelTable(sch, [
+        series_ints("id", [101, 102, 103]),
+        series_floats("score", [98.5, -0.0, 87.25]),
+        series_opt_strs("city", ["Istanbul", "", "Ankara"], [True, False, True]),
+        series_bools("active", [True, False, True])
+    ], 3)
+
+    arrow_path: str = "metrics.arrow"
+    stream_path: str = "metrics.arrows"
+    n1: int = write_ipc_file(rt, arrow_path, ArrowWriteOptions(False, tmp))
+    n2: int = write_ipc_stream_file(rt, stream_path, ArrowWriteOptions(False, tmp))
+
+    rt_file: RelTable = read_ipc_file(arrow_path, None, tmp)
+    rt_stream: RelTable = read_ipc_stream_file(stream_path, None, tmp)
+    print(
+        "Arrow File bytes=" + str(n1)
+        + " rows=" + str(rt_file.row_count)
+        + " | Stream bytes=" + str(n2)
+        + " rows=" + str(rt_stream.row_count)
+    )
+
+    nb: ArrowNestedBatch = read_ipc_nested_file("tests/expansion_ii/fixtures/arrow_ipc/nested_list_struct.arrow")
+    nested_out: str = "nested_copy.arrow"
+    n3: int = write_ipc_nested_file(nb, nested_out, ArrowWriteOptions(False, tmp))
+    print(
+        "Nested Arrow bytes=" + str(n3)
+        + " flat_rows=" + str(nb.flat.row_count)
+        + " list_cols=" + str(len(nb.list_cols))
+        + " struct_cols=" + str(len(nb.struct_cols))
+    )
+finally:
+    nox.fs.remove_dir_all(tmp)

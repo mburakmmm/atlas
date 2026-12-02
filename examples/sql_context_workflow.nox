@@ -1,0 +1,35 @@
+# examples/sql_context_workflow.nox — End-to-End E2.11 Declarative SQLContext Workflow.
+
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8,
+    FrameField, FrameSchema, RelTable, DataFrame,
+    series_ints, series_floats, series_strs,
+    SQLContext, sql_param_str, sql_param_float
+)
+
+ctx: SQLContext = SQLContext()
+users: RelTable = RelTable(
+    FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("name", dtype_utf8(), False),
+        FrameField("dept", dtype_utf8(), False),
+        FrameField("salary", dtype_float64(), False)
+    ]),
+    [
+        series_ints("id", [1, 2, 3, 4]),
+        series_strs("name", ["Ada", "Baris", "Cem", "Deniz"]),
+        series_strs("dept", ["Eng", "Eng", "Sales", "Eng"]),
+        series_floats("salary", [95000.0, 82000.0, 71000.0, 112000.0])
+    ],
+    4
+)
+ctx.register_rel("users", users)
+
+res: DataFrame = ctx.execute(
+    "WITH top_staff AS (SELECT id, name, dept, salary FROM users WHERE dept = :dept AND salary >= :min_sal) "
+    "SELECT dept, COUNT(*) AS cnt, AVG(salary) AS avg_sal FROM top_staff GROUP BY dept",
+    None,
+    {"dept": sql_param_str("Eng"), "min_sal": sql_param_float(90000.0)}
+)
+print("SQLContext rows=" + str(res.row_count()) + " cnt=" + str(res.columns()[1].get_int(0)) + " avg=" + str(res.columns()[2].get_float(0)))

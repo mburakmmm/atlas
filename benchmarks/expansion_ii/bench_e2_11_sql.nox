@@ -1,0 +1,96 @@
+# benchmarks/expansion_ii/bench_e2_11_sql.nox — E2.11 SQL Frontend vs Fluent LazyFrame Calibration.
+
+import nox.os
+import nox.time
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8,
+    FrameField, FrameSchema, RelTable, DataFrame,
+    series_ints, series_floats, series_strs,
+    col, lit_int, expr_gt, GroupAggSpec, lazy_frame,
+    SQLContext
+)
+
+def _build_df(n: int) -> DataFrame:
+    ids: list[int] = [0] * n
+    grps: list[str] = [""] * n
+    vals: list[float] = [0.0] * n
+    i: int = 0
+    while i < n:
+        ids[i] = i
+        grps[i] = "G" + str(i % 16)
+        vals[i] = float((i * 17) % 1000) * 0.5
+        i = i + 1
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("grp", dtype_utf8(), False),
+        FrameField("val", dtype_float64(), False)
+    ])
+    return DataFrame(sch, [
+        series_ints("id", ids),
+        series_strs("grp", grps),
+        series_floats("val", vals)
+    ], n)
+
+def _chk_df(df: DataFrame) -> int:
+    n: int = df.row_count()
+    if n == 0:
+        return 0
+    return (n * 1009 + df.columns()[0].get_int(0) + df.columns()[0].get_int(n - 1)) % 1000000007
+
+def _chk_grp(df: DataFrame) -> int:
+    n: int = df.row_count()
+    if n == 0:
+        return 0
+    return (n * 1009 + df.columns()[1].get_int(0) + df.columns()[1].get_int(n - 1)) % 1000000007
+
+def run_bench() -> None:
+    mode: str = nox.os.arg(1)
+    n: int = int(nox.os.arg(2))
+    df: DataFrame = _build_df(n)
+    ctx: SQLContext = SQLContext()
+    ctx.register("t", df)
+
+    if mode == "fluent_filter_proj":
+        thresh: int = n // 2
+        r: int = 0
+        while r < 6:
+            t0: int = nox.time.monotonic_ns()
+            out: DataFrame = lazy_frame(df).filter(expr_gt(col("id"), lit_int(thresh))).select([col("id"), col("val")]).collect()
+            t1: int = nox.time.monotonic_ns()
+            if r >= 1:
+                print("SAMPLE|fluent_filter_proj|" + str(n) + "|" + str(r) + "|" + str(t1 - t0) + "|" + str(_chk_df(out)))
+            r = r + 1
+    elif mode == "sql_filter_proj":
+        sql_f: str = "SELECT id, val FROM t WHERE id > " + str(n // 2)
+        r2: int = 0
+        while r2 < 6:
+            t0: int = nox.time.monotonic_ns()
+            out2: DataFrame = ctx.execute(sql_f)
+            t1: int = nox.time.monotonic_ns()
+            if r2 >= 1:
+                print("SAMPLE|sql_filter_proj|" + str(n) + "|" + str(r2) + "|" + str(t1 - t0) + "|" + str(_chk_df(out2)))
+            r2 = r2 + 1
+    elif mode == "fluent_groupby_sort":
+        r3: int = 0
+        while r3 < 6:
+            t0: int = nox.time.monotonic_ns()
+            out3: DataFrame = lazy_frame(df).group_by(["grp"]).agg_specs([GroupAggSpec("count", "", "cnt"), GroupAggSpec("sum", "val", "tot")]).sort(["grp"], [True]).collect()
+            t1: int = nox.time.monotonic_ns()
+            if r3 >= 1:
+                print("SAMPLE|fluent_groupby_sort|" + str(n) + "|" + str(r3) + "|" + str(t1 - t0) + "|" + str(_chk_grp(out3)))
+            r3 = r3 + 1
+    elif mode == "sql_groupby_sort":
+        sql_g: str = "SELECT grp, COUNT(*) AS cnt, SUM(val) AS tot FROM t GROUP BY grp ORDER BY grp ASC"
+        r4: int = 0
+        while r4 < 6:
+            t0: int = nox.time.monotonic_ns()
+            out4: DataFrame = ctx.execute(sql_g)
+            t1: int = nox.time.monotonic_ns()
+            if r4 >= 1:
+                print("SAMPLE|sql_groupby_sort|" + str(n) + "|" + str(r4) + "|" + str(t1 - t0) + "|" + str(_chk_grp(out4)))
+            r4 = r4 + 1
+    else:
+        raise ValueError("unknown benchmark mode: " + mode)
+
+run_bench()

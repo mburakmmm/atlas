@@ -1,0 +1,41 @@
+# examples/ergonomics_analytics_workflow.nox — End-to-End E2.12 Ergonomics, Feature Engineering & OLS.
+
+import atlas
+from atlas import (
+    Series, RelTable, series_strs, series_floats,
+    FrameField, FrameSchema, dtype_utf8, dtype_float64,
+    IndexedFrame, indexed_from_rel,
+    SplitResult, one_hot_encode_rel, train_test_split_rel,
+    OlsResult, ols_fit_rel, chart_scatter_json
+)
+
+rt: RelTable = RelTable(
+    FrameSchema([
+        FrameField("id", dtype_utf8(), False),
+        FrameField("region", dtype_utf8(), False),
+        FrameField("x", dtype_float64(), False),
+        FrameField("y", dtype_float64(), False)
+    ]),
+    [
+        series_strs("id", ["r1", "r2", "r3", "r4", "r5"]),
+        series_strs("region", ["TR", "EU", "TR", "EU", "TR"]),
+        series_floats("x", [1.0, 2.0, 3.0, 4.0, 5.0]),
+        series_floats("y", [3.1, 4.9, 7.0, 9.1, 10.9])
+    ],
+    5
+)
+
+ifr: IndexedFrame = indexed_from_rel(rt, "id", True)
+sub: IndexedFrame = ifr.loc_slice("r2", "r4")
+ohe: RelTable = one_hot_encode_rel(rt, "region")
+sp: SplitResult = train_test_split_rel(ohe, 0.2, 42)
+ols: OlsResult = ols_fit_rel(rt, ["x"], "y", True)
+chart: str = chart_scatter_json(rt, "x", "y", "X vs Y")
+
+print(
+    "loc_slice_rows=" + str(sub.row_count())
+    + " ohe_cols=" + str(ohe.schema.width())
+    + " split=" + str(sp.train.row_count) + "/" + str(sp.test.row_count)
+    + " ols_r2=" + str(ols.r_squared)
+    + " chart_len=" + str(len(chart))
+)

@@ -2,8 +2,10 @@
 
 __all__: list[str] = [
     "AtlasError", "SchemaError", "ColumnNotFoundError", "TypeConversionError",
-    "MissingValueError", "CsvImportError", "JsonImportError", "ShapeError",
-    "AggregationError", "SortError", "ResourceLimitError", "UnsupportedFeatureError"
+    "DTypeError", "MissingValueError", "CsvImportError", "JsonImportError", "ShapeError",
+    "AggregationError", "SortError", "ResourceLimitError", "UnsupportedFeatureError",
+    "PlanError", "ExecutionError", "CancelledQueryError", "BudgetExceededError", "FormatError",
+    "SqlError"
 ]
 
 class AtlasError(Exception):
@@ -16,6 +18,9 @@ class ColumnNotFoundError(AtlasError):
     pass
 
 class TypeConversionError(AtlasError):
+    pass
+
+class DTypeError(AtlasError):
     pass
 
 class MissingValueError(AtlasError):
@@ -40,4 +45,22 @@ class ResourceLimitError(AtlasError):
     pass
 
 class UnsupportedFeatureError(AtlasError):
+    pass
+
+class PlanError(AtlasError):
+    pass
+
+class ExecutionError(AtlasError):
+    pass
+
+class CancelledQueryError(ExecutionError):
+    pass
+
+class BudgetExceededError(ResourceLimitError):
+    pass
+
+class FormatError(AtlasError):
+    pass
+
+class SqlError(AtlasError):
     pass

@@ -1,0 +1,392 @@
+# tests/exec_streaming_test.nox — Expansion II E2.5 Streaming Pull Pipeline, ExecutionOptions & Memory Budget Suite.
+# Imports atlas_core (no nox.tasks/thread/noxclibs) -> portable across LLVM, QBE, and wasm32-wasi/wasmtime.
+
+import nox.test
+import atlas_core
+from atlas_core import (
+    DType, dtype_int64, dtype_float64, dtype_bool, dtype_utf8,
+    FrameField, FrameSchema,
+    Series, DataFrame, RelTable, GroupAggSpec, WindowOpSpec,
+    series_ints, series_floats, series_bools, series_strs,
+    series_opt_ints, series_opt_floats, series_opt_strs,
+    dataframe_from_series,
+    col, lit_int, lit_float, lit_bool, lit_str,
+    expr_add, expr_mul, expr_eq, expr_sum, expr_mean, expr_mod, udf_expr, UdfSpec,
+    ScanSourceSpec, PlanNode, LogicalPlan, make_scan_spec,
+    OptimizerConfig, ExecutionProfile, PlanExecResult, optimize_plan,
+    LazyCollectResult, LazyFrame, lazy_frame, scan_lazy_source,
+    CancelToken, ExecutionOptions, execution_options_unbounded,
+    QueryMetrics, QueryContext, RecordBatch, BatchPullResult, BoundedBatchQueue,
+    BatchSource, BatchSink,
+    check_plan_streaming_eligibility, execute_plan_streaming, execute_plan_with_context,
+    AtlasError, PlanError, ExecutionError, CancelledQueryError, BudgetExceededError,
+    FormatError, ResourceLimitError, DTypeError
+)
+
+# --- 1. ExecutionOptions Upfront Validation & Unbounded Opt-In ---
+
+def test_execution_options_validation() -> None:
+    def _bad_budget() -> None:
+        _o1: ExecutionOptions = ExecutionOptions(0, 0, 0, 0, 0, 0, 65536, 8388608, 0, True, False, "", True, "auto", 50000, False, False)
+
+    def _bad_batch_rows() -> None:
+        _o2: ExecutionOptions = ExecutionOptions(1048576, 0, 0, 0, 0, 0, 0)
+
+    def _bad_batch_bytes() -> None:
+        _o3: ExecutionOptions = ExecutionOptions(1048576, 0, 0, 0, 0, 0, 1024, 0)
+
+    def _bad_engine() -> None:
+        _o4: ExecutionOptions = ExecutionOptions(1048576, 0, 0, 0, 0, 0, 1024, 65536, 0, True, False, "", True, "spark")
+
+    def _bad_threads() -> None:
+        _o5: ExecutionOptions = ExecutionOptions(1048576, 0, 0, 0, 0, 999)
+
+    caught1: bool = False
+    try:
+        _bad_budget()
+    except PlanError:
+        caught1 = True
+    nox.test.assert_true(caught1, "budget=0 without unbounded raises PlanError")
+
+    caught2: bool = False
+    try:
+        _bad_batch_rows()
+    except PlanError:
+        caught2 = True
+    nox.test.assert_true(caught2, "batch_rows=0 raises PlanError")
+
+    caught3: bool = False
+    try:
+        _bad_batch_bytes()
+    except PlanError:
+        caught3 = True
+    nox.test.assert_true(caught3, "batch_bytes=0 raises PlanError")
+
+    caught4: bool = False
+    try:
+        _bad_engine()
+    except PlanError:
+        caught4 = True
+    nox.test.assert_true(caught4, "invalid engine raises PlanError")
+
+    caught5: bool = False
+    try:
+        _bad_threads()
+    except PlanError:
+        caught5 = True
+    nox.test.assert_true(caught5, "threads>256 raises PlanError")
+
+    unb: ExecutionOptions = execution_options_unbounded(1024, "auto", 2)
+    nox.test.assert_true(unb.unbounded, "execution_options_unbounded sets unbounded=True")
+    nox.test.assert_eq_int(unb.batch_rows, 1024, "unbounded batch_rows preserved")
+    nox.test.assert_eq_int(unb.max_threads, 2, "unbounded max_threads preserved")
+
+    # FormatError hierarchy smoke check
+    caught_fmt: bool = False
+    try:
+        raise FormatError("bad header")
+    except AtlasError:
+        caught_fmt = True
+    nox.test.assert_true(caught_fmt, "FormatError inherits from AtlasError")
+
+# --- 2. BatchSource / BatchSink / BoundedBatchQueue Contracts ---
+
+def test_batch_source_sink_and_queue_contracts() -> None:
+    ids: list[int] = []
+    vals: list[int] = []
+    i: int = 0
+    while i < 100:
+        ids.append(i)
+        vals.append(i * 3)
+        i = i + 1
+    rel: RelTable = RelTable(
+        FrameSchema([FrameField("id", dtype_int64(), False), FrameField("val", dtype_int64(), False)]),
+        [series_ints("id", ids), series_ints("val", vals)],
+        100
+    )
+
+    # Empty batch vs EOS distinction via pushed predicate excluding batch 0 ([0..39])
+    opts_q: ExecutionOptions = ExecutionOptions(1048576, 0, 0, 0, 0, 1, 40, 8388608, 0, True, False, "", True, "streaming_required")
+    ctx_q: QueryContext = QueryContext(opts_q, 10)
+    src: BatchSource = BatchSource(rel, None, col("id").gt(lit_int(45)), -1)
+    src.open(ctx_q)
+    # Idempotent open
+    src.open(ctx_q)
+
+    r0: BatchPullResult = src.next_batch(ctx_q, 0)
+    nox.test.assert_true(r0.is_empty(), "slice [0..39] with id>45 returns EMPTY, not EOS")
+    nox.test.assert_true(not r0.is_eos(), "empty filtered slice is not EOS")
+
+    r1: BatchPullResult = src.next_batch(ctx_q, 0)
+    nox.test.assert_true(r1.has_batch(), "slice [40..79] returns batch id 46..79")
+    rb1: RecordBatch = r1.unwrap()
+    nox.test.assert_eq_int(rb1.row_count, 34, "batch 1 has rows 46..79 -> 34 rows")
+
+    r2: BatchPullResult = src.next_batch(ctx_q, 0)
+    nox.test.assert_true(r2.has_batch(), "slice [80..99] returns batch 80..99")
+    rb2: RecordBatch = r2.unwrap()
+    nox.test.assert_eq_int(rb2.row_count, 20, "batch 2 has 20 rows")
+
+    r3: BatchPullResult = src.next_batch(ctx_q, 0)
+    nox.test.assert_true(r3.is_eos(), "exhausted BatchSource returns EOS")
+
+    # BoundedBatchQueue capacity limit & FIFO order
+    q: BoundedBatchQueue = BoundedBatchQueue(1, 1000000)
+    nox.test.assert_true(q.try_push(rb1), "queue capacity 1 accepts rb1")
+    nox.test.assert_true(not q.try_push(rb2), "queue capacity 1 rejects rb2 without deadlock")
+    p1: BatchPullResult = q.try_pop()
+    nox.test.assert_true(p1.has_batch(), "queue pops rb1")
+    nox.test.assert_eq_int(p1.unwrap().row_count, 34, "FIFO order preserved")
+    nox.test.assert_true(q.try_pop().is_empty(), "open empty queue returns empty")
+    q.close()
+    nox.test.assert_true(q.try_pop().is_eos(), "closed empty queue returns eos")
+    nox.test.assert_true(not q.try_push(rb2), "closed queue rejects push")
+
+    # Idempotent source close & sink abort
+    src.close(ctx_q)
+    src.close(ctx_q)
+    sink: BatchSink = BatchSink("memory_collect")
+    sink.abort(ctx_q)
+    sink.abort(ctx_q)
+    ctx_q.close()
+    ctx_q.close()
+    nox.test.assert_eq_int(ctx_q.metrics.cleanup_calls, 1, "QueryContext close is idempotent cleanup count=1")
+
+def test_batch_bytes_capping() -> None:
+    xs: list[int] = []
+    i: int = 0
+    while i < 500:
+        xs.append(i)
+        i = i + 1
+    rel: RelTable = RelTable(FrameSchema([FrameField("x", dtype_int64(), False)]), [series_ints("x", xs)], 500)
+    # Huge batch_rows=10000, tight batch_bytes=400 -> slices into smaller batches by bytes!
+    opts_b: ExecutionOptions = ExecutionOptions(1048576, 0, 0, 0, 0, 1, 10000, 400)
+    ctx_b: QueryContext = QueryContext(opts_b, 20)
+    src_b: BatchSource = BatchSource(rel)
+    batches: int = 0
+    total_seen: int = 0
+    while True:
+        pr: BatchPullResult = src_b.next_batch(ctx_b, 0)
+        if pr.is_eos():
+            break
+        if pr.has_batch():
+            b: RecordBatch = pr.unwrap()
+            batches = batches + 1
+            total_seen = total_seen + b.row_count
+            ctx_b.release_bytes(b.logical_bytes())
+    nox.test.assert_true(batches > 1, "tight batch_bytes splits 500 rows into multiple batches")
+    nox.test.assert_eq_int(total_seen, 500, "all 500 rows pulled cleanly under byte cap")
+
+# --- 3. Streaming Eligibility, Fallback & Blocking Rejections ---
+
+def test_streaming_required_and_auto_fallback() -> None:
+    df: DataFrame = dataframe_from_series([
+        series_strs("k", ["b", "a", "b", "c", "a"]),
+        series_ints("v", [10, 20, 30, 40, 50])
+    ])
+
+    opts_req: ExecutionOptions = ExecutionOptions(67108864, 0, 0, 0, 0, 1, 2, 8388608, 0, True, False, "", True, "streaming_required")
+    opts_auto: ExecutionOptions = ExecutionOptions(67108864, 0, 0, 0, 0, 1, 2, 8388608, 0, True, False, "", True, "auto")
+
+    # Sort, Distinct, Join, Aggregate, Window, UdfBarrier must fail under streaming_required
+    lf_sort: LazyFrame = lazy_frame(df).sort(["v"])
+    c_sort: bool = False
+    try:
+        _r_s: LazyCollectResult = lf_sort.collect_with_options(opts_req)
+    except PlanError:
+        c_sort = True
+    nox.test.assert_true(c_sort, "Sort raises PlanError under engine=streaming_required")
+
+    res_sort_auto: LazyCollectResult = lf_sort.collect_with_options(opts_auto)
+    nox.test.assert_eq_str(res_sort_auto.profile.engine_used, "in_memory", "engine=auto falls back to in_memory for Sort")
+    nox.test.assert_eq_int(res_sort_auto.frame.column("v").get_int(0), 10, "auto fallback Sort produces exact order")
+
+    lf_agg: LazyFrame = lazy_frame(df).group_by(["k"]).agg([expr_sum(col("v")).alias("s")])
+    c_agg: bool = False
+    try:
+        _r_a: LazyCollectResult = lf_agg.collect_with_options(opts_req)
+    except PlanError:
+        c_agg = True
+    nox.test.assert_true(c_agg, "Aggregate raises PlanError under engine=streaming_required")
+
+    lf_join: LazyFrame = lazy_frame(df).join(lazy_frame(df), ["k"], None, None, "inner", "_r")
+    c_join: bool = False
+    try:
+        _r_j: LazyCollectResult = lf_join.collect_with_options(opts_req)
+    except PlanError:
+        c_join = True
+    nox.test.assert_true(c_join, "Join raises PlanError under engine=streaming_required")
+
+    lf_dist: LazyFrame = lazy_frame(df).unique(["k"])
+    c_dist: bool = False
+    try:
+        _r_d: LazyCollectResult = lf_dist.collect_with_options(opts_req)
+    except PlanError:
+        c_dist = True
+    nox.test.assert_true(c_dist, "Distinct raises PlanError under engine=streaming_required")
+
+    lf_win: LazyFrame = lazy_frame(df).window(["k"], ["v"], True, [WindowOpSpec("row_number", "", "rn")])
+    c_win: bool = False
+    try:
+        _r_w: LazyCollectResult = lf_win.collect_with_options(opts_req)
+    except PlanError:
+        c_win = True
+    nox.test.assert_true(c_win, "Window raises PlanError under engine=streaming_required")
+
+    def _id_udf(args: list[Series]) -> Series:
+        return args[0]
+    u_spec: UdfSpec = UdfSpec("id_udf", [dtype_int64()], dtype_int64(), _id_udf, True, True, False, True)
+    lf_udf: LazyFrame = lazy_frame(df).with_udf_barrier(u_spec, ["v"])
+    c_udf: bool = False
+    try:
+        _r_u: LazyCollectResult = lf_udf.collect_with_options(opts_req)
+    except PlanError:
+        c_udf = True
+    nox.test.assert_true(c_udf, "UdfBarrier raises PlanError under engine=streaming_required")
+
+    # Eligible linear pipeline (Scan/Source -> Filter -> WithColumns -> Projection -> Limit -> Sink) works under streaming_required!
+    lf_lin: LazyFrame = (
+        lazy_frame(df)
+        .filter(col("v").gte(lit_int(20)))
+        .with_columns([expr_add(col("v"), lit_int(1)).alias("v1")])
+        .select([col("k"), col("v1")])
+        .limit(3)
+    )
+    res_lin: LazyCollectResult = lf_lin.collect_streaming(opts_req)
+    nox.test.assert_eq_str(res_lin.profile.engine_used, "streaming", "linear pipeline uses streaming engine")
+    nox.test.assert_true(res_lin.profile.batches_processed >= 2, "batch_rows=2 processed multiple batches")
+    nox.test.assert_eq_int(res_lin.frame.height(), 3, "limit 3 honored across batches")
+    nox.test.assert_eq_int(res_lin.frame.column("v1").get_int(0), 21, "streaming filter+with_columns exact value")
+
+# --- 4. Budget Enforcement (100k Streaming Sink vs In-Memory OOM Guard) ---
+
+def test_memory_budget_streaming_vs_in_memory() -> None:
+    n: int = 100000
+    xs: list[int] = [0] * n
+    ys: list[int] = [0] * n
+    expected_sum: int = 0
+    expected_cnt: int = 0
+    i: int = 0
+    while i < n:
+        xs[i] = i
+        y: int = (i % 100) + 1
+        ys[i] = y
+        if i % 2 == 0:
+            expected_cnt = expected_cnt + 1
+            expected_sum = expected_sum + (y * 2)
+        i = i + 1
+
+    df_big: DataFrame = dataframe_from_series([series_ints("x", xs), series_ints("y", ys)])
+    # 256 KiB memory budget: 100k x 2 x 8 bytes = ~1.6 MiB exceeds 256 KiB cleanly!
+    budget_256k: int = 262144
+    opts_inmem: ExecutionOptions = ExecutionOptions(budget_256k, 0, 0, 0, 0, 1, 2048, 8388608, 0, True, False, "", True, "in_memory")
+    # Trigger Sort + WithColumns in_memory over 1.6 MiB under 256 KiB budget
+    lf_mem: LazyFrame = lazy_frame(df_big).with_columns([expr_mul(col("y"), lit_int(2)).alias("y2")]).sort(["x"])
+    caught_bgt: bool = False
+    caught_as_res_limit: bool = False
+    try:
+        _r_fail: LazyCollectResult = lf_mem.collect_with_options(opts_inmem)
+    except BudgetExceededError:
+        caught_bgt = True
+        caught_as_res_limit = True
+    nox.test.assert_true(caught_bgt, "in-memory 1.6MiB table fails with BudgetExceededError under 256KiB cap")
+
+    # Verify catchable via base ResourceLimitError
+    caught_rl: bool = False
+    try:
+        _r_fail2: LazyCollectResult = lf_mem.collect_with_options(opts_inmem)
+    except ResourceLimitError:
+        caught_rl = True
+    nox.test.assert_true(caught_rl and caught_as_res_limit, "BudgetExceededError is catchable as ResourceLimitError")
+
+    # Streaming sink_streaming with batch_rows=2048 (~32 KiB per batch!) succeeds on the SAME 100k table under 256 KiB!
+    opts_st: ExecutionOptions = ExecutionOptions(budget_256k, 0, 0, 0, 0, 1, 2048, 8388608, 0, True, False, "", True, "streaming_required")
+    lf_st: LazyFrame = (
+        lazy_frame(df_big)
+        .filter(expr_eq(expr_mod(col("x"), lit_int(2)), lit_int(0)))
+        .with_columns([expr_mul(col("y"), lit_int(2)).alias("y2")])
+        .select([col("y2")])
+    )
+    sink_agg: BatchSink = BatchSink("count_sum_agg", "y2")
+    prof_st: ExecutionProfile = lf_st.sink_streaming(sink_agg, opts_st)
+    nox.test.assert_eq_str(prof_st.engine_used, "streaming", "sink_streaming used streaming engine")
+    nox.test.assert_true(prof_st.peak_tracked_bytes <= budget_256k, "streaming peak_tracked_bytes stayed <= 256 KiB")
+    nox.test.assert_true(prof_st.batches_processed >= 40, "100k rows processed in >= 40 batches")
+    res_tbl: RelTable = sink_agg.finish(QueryContext(opts_st))
+    nox.test.assert_eq_int(res_tbl.cols[0].get_int(0), expected_cnt, "streaming sink count matches exact filtered count")
+    nox.test.assert_eq_int(res_tbl.cols[1].get_int(0), expected_sum, "streaming sink sum matches exact y*2 sum")
+
+# --- 5. Cooperative CancelToken, Deadline, Partial Cancel & Nested Context ---
+
+def test_cancellation_partial_and_nested_context() -> None:
+    xs: list[int] = []
+    i: int = 0
+    while i < 1000:
+        xs.append(i)
+        i = i + 1
+    rel: RelTable = RelTable(FrameSchema([FrameField("x", dtype_int64(), False)]), [series_ints("x", xs)], 1000)
+    plan: LogicalPlan = optimize_plan(lazy_frame(DataFrame(rel.schema, rel.cols, rel.row_count)).select([col("x")]).logical_plan())
+
+    # Strict cancellation (allow_partial_on_cancel=False)
+    tok1: CancelToken = CancelToken()
+    opts_strict: ExecutionOptions = ExecutionOptions(1048576, 0, 0, 0, 0, 1, 100, 8388608, 0, True, False, "", True, "streaming_required", 50000, False, False)
+    ctx1: QueryContext = QueryContext(opts_strict, 101, tok1)
+    src1: BatchSource = BatchSource(rel)
+    sink1: BatchSink = BatchSink("memory_collect")
+    # Pull batch 0 then cancel token before next batch -> simulate mid-query cancel cleanly
+    b0: RecordBatch = src1.next_batch(ctx1, 0).unwrap()
+    sink1.write_batch(ctx1, b0, 0)
+    tok1.cancel("user abort test")
+    caught_cancel: bool = False
+    try:
+        _b1: BatchPullResult = src1.next_batch(ctx1, 0)
+    except CancelledQueryError:
+        caught_cancel = True
+        sink1.abort(ctx1)
+        ctx1.close()
+    nox.test.assert_true(caught_cancel, "cancelled CancelToken raises CancelledQueryError")
+    nox.test.assert_eq_int(ctx1.metrics.cleanup_calls, 1, "cleanup_calls recorded cleanly on cancel")
+
+    # allow_partial_on_cancel=True on full pre-cancelled execute_plan_streaming returns status="partial"
+    tok2: CancelToken = CancelToken()
+    tok2.cancel("partial abort")
+    opts_part: ExecutionOptions = ExecutionOptions(1048576, 0, 0, 0, 0, 1, 100, 8388608, 0, True, False, "", True, "streaming_required", 50000, False, True)
+    ctx2: QueryContext = QueryContext(opts_part, 102, tok2)
+    res_p: PlanExecResult = execute_plan_streaming(plan, ctx2, BatchSink("memory_collect"), 0)
+    nox.test.assert_eq_str(res_p.profile.status, "partial", "allow_partial_on_cancel returns status=partial")
+    nox.test.assert_eq_int(res_p.table.row_count, 0, "0 rows returned on pre-cancelled partial sink")
+
+    # Deadline exceedance
+    opts_dl: ExecutionOptions = ExecutionOptions(1048576, 0, 0, 0, 0, 1, 100, 8388608, 5, True, False, "", True, "streaming_required", 50000, False, False)
+    ctx_dl: QueryContext = QueryContext(opts_dl, 103, None, "", 1000000)
+    caught_dl: bool = False
+    try:
+        # 10ms past start_ns violates 5ms deadline
+        _res_dl: PlanExecResult = execute_plan_streaming(plan, ctx_dl, BatchSink("memory_collect"), 11000000)
+    except CancelledQueryError:
+        caught_dl = True
+    nox.test.assert_true(caught_dl, "expired deadline_ms raises CancelledQueryError")
+    nox.test.assert_eq_int(ctx_dl.metrics.cleanup_calls, 1, "deadline cleanup recorded")
+
+    # Nested child_context clamps max_threads=1 and enforces max_depth
+    opts_par: ExecutionOptions = ExecutionOptions(1048576, 0, 0, 0, 0, 4, 100, 8388608)
+    parent: QueryContext = QueryContext(opts_par, 200)
+    child: QueryContext = parent.child_context(0, 2)
+    nox.test.assert_eq_int(child.nesting_depth, 1, "child nesting_depth=1")
+    nox.test.assert_eq_int(child.options.max_threads, 1, "child context clamps max_threads=1")
+    grand: QueryContext = child.child_context(0, 2)
+    nox.test.assert_eq_int(grand.nesting_depth, 2, "grandchild nesting_depth=2")
+    caught_depth: bool = False
+    try:
+        _too_deep: QueryContext = grand.child_context(0, 2)
+    except ResourceLimitError:
+        caught_depth = True
+    nox.test.assert_true(caught_depth, "child_context exceeding max_depth raises ResourceLimitError")
+
+test_execution_options_validation()
+test_batch_source_sink_and_queue_contracts()
+test_batch_bytes_capping()
+test_streaming_required_and_auto_fallback()
+test_memory_budget_streaming_vs_in_memory()
+test_cancellation_partial_and_nested_context()
+print("exec_streaming_test passed")

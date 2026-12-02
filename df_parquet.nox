@@ -1,0 +1,2747 @@
+# df_parquet.nox — Expansion II E2.10 Pure-Nox Apache Parquet Reader/Writer + Pushdown.
+# 100% --profile freestanding & wasm32-wasi portable (zero native FFI, zero C/C++ dependencies).
+# Implements bounded Thrift Compact Protocol, pure-Nox Snappy block codec, DataPage V1/V2 & Dictionary
+# decoding, flat nullable DTypes, safe statistics, projection pushdown, and conservative RG pruning.
+
+__all__: list[str] = [
+    "ParquetLimits", "ParquetExtCodec", "ParquetWriteOptions", "ParquetScanOptions",
+    "ParquetColumnStats", "ParquetColumnChunkMeta", "ParquetRowGroupMeta", "ParquetFileMeta",
+    "ParquetScanStats", "ParquetReadResult", "ParquetBatchReader",
+    "parquet_supported_features",
+    "snappy_compress", "snappy_decompress",
+    "encode_parquet_bytes", "decode_parquet_metadata",
+    "decode_parquet_bytes", "open_parquet_batch_reader"
+]
+
+import nox.decimal
+from nox.decimal import Decimal
+import nox.strings
+import errors
+from errors import (
+    DTypeError, SchemaError, ShapeError, ColumnNotFoundError,
+    ResourceLimitError, UnsupportedFeatureError, FormatError
+)
+import values
+from values import (
+    is_nan, is_inf, float_nan, float_inf, float_neg_inf,
+    checked_add_int64, INT64_MIN
+)
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, NullBitmap, NullBitmapBuilder,
+    checked_mul_nonneg, checked_add_nonneg,
+    validate_utf8_bytes, utf8_str_from_bytes, utf8_bytes_from_str,
+    dtype_null, dtype_bool, dtype_int8, dtype_int16, dtype_int32, dtype_int64,
+    dtype_uint8, dtype_uint16, dtype_uint32, dtype_uint64,
+    dtype_float64, dtype_utf8, dtype_binary,
+    dtype_date, dtype_datetime, dtype_decimal
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray,
+    IntColumnBuilder, UInt64ColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, BinaryColumnBuilder, DecimalColumnBuilder
+)
+import df_series
+from df_series import (
+    Series, series_from_chunked, series_all_null,
+    series_ints, series_u64s, series_floats, series_bools, series_strs, series_bytes,
+    series_decimals, series_opt_ints, series_opt_floats, series_opt_bools, series_opt_strs
+)
+import df_expr
+from df_expr import ColExpr, eval_expr_columns
+import df_kernels
+from df_kernels import mask_to_selection_indices
+import df_groupby
+from df_groupby import RelTable
+import df_exec
+from df_exec import RecordBatch, BatchPullResult
+import df_arrow_ipc
+from df_arrow_ipc import f64_to_ieee_bits, f64_from_ieee_bits
+
+# --- 1. Public Options, Metadata & Capability Matrix ---
+
+class ParquetLimits:
+    max_footer_bytes: int
+    max_rows: int
+    max_cols: int
+    max_row_groups: int
+    max_page_bytes: int
+    max_compression_ratio: float
+    max_depth: int
+
+    def __init__(
+        self: ParquetLimits,
+        max_footer_bytes: int = 16777216,
+        max_rows: int = 100000000,
+        max_cols: int = 4096,
+        max_row_groups: int = 65536,
+        max_page_bytes: int = 134217728,
+        max_compression_ratio: float = 100.0,
+        max_depth: int = 32
+    ) -> None:
+        if max_footer_bytes <= 0 or max_rows <= 0 or max_cols <= 0 or max_row_groups <= 0 or max_page_bytes <= 0 or max_depth <= 0:
+            raise ShapeError("ParquetLimits integer fields must be positive")
+        if max_compression_ratio <= 0.0:
+            raise ShapeError("ParquetLimits max_compression_ratio must be positive")
+        self.max_footer_bytes = max_footer_bytes
+        self.max_rows = max_rows
+        self.max_cols = max_cols
+        self.max_row_groups = max_row_groups
+        self.max_page_bytes = max_page_bytes
+        self.max_compression_ratio = max_compression_ratio
+        self.max_depth = max_depth
+
+class ParquetExtCodec:
+    """Optional codec bridge (e.g. hosted nox.gzip / nox.zstd) keeping df_parquet 100% freestanding."""
+    decompress: (int, list[u8], int) -> list[u8]
+    compress: (int, list[u8]) -> list[u8]
+
+    def __init__(
+        self: ParquetExtCodec,
+        decompress: (int, list[u8], int) -> list[u8],
+        compress: (int, list[u8]) -> list[u8]
+    ) -> None:
+        self.decompress = decompress
+        self.compress = compress
+
+class ParquetWriteOptions:
+    row_group_rows: int
+    page_rows: int
+    compression: str     # "uncompressed" | "snappy" | "gzip" | "zstd"
+    use_dictionary: bool
+    write_statistics: bool
+    overwrite: bool
+    root_dir: str
+
+    def __init__(
+        self: ParquetWriteOptions,
+        row_group_rows: int = 65536,
+        page_rows: int = 16384,
+        compression: str = "snappy",
+        use_dictionary: bool = True,
+        write_statistics: bool = True,
+        overwrite: bool = False,
+        root_dir: str = ""
+    ) -> None:
+        if row_group_rows <= 0 or page_rows <= 0:
+            raise ShapeError("row_group_rows and page_rows must be positive")
+        c: str = nox.strings.lower(compression)
+        if c != "uncompressed" and c != "none" and c != "snappy" and c != "gzip" and c != "zstd":
+            raise UnsupportedFeatureError("unsupported Parquet compression: '" + compression + "'")
+        self.row_group_rows = row_group_rows
+        self.page_rows = page_rows
+        self.compression = "uncompressed" if c == "none" else c
+        self.use_dictionary = use_dictionary
+        self.write_statistics = write_statistics
+        self.overwrite = overwrite
+        self.root_dir = root_dir
+
+class ParquetScanOptions:
+    columns: list[str] | None
+    filter_expr: ColExpr | None
+    enable_pruning: bool
+
+    def __init__(
+        self: ParquetScanOptions,
+        columns: list[str] | None = None,
+        filter_expr: ColExpr | None = None,
+        enable_pruning: bool = True
+    ) -> None:
+        self.columns = columns
+        self.filter_expr = filter_expr
+        self.enable_pruning = enable_pruning
+
+class ParquetColumnStats:
+    has_null_count: bool
+    null_count: int
+    has_min_max: bool
+    min_bytes: list[u8]
+    max_bytes: list[u8]
+
+    def __init__(
+        self: ParquetColumnStats,
+        has_null_count: bool,
+        null_count: int,
+        has_min_max: bool,
+        min_bytes: list[u8],
+        max_bytes: list[u8]
+    ) -> None:
+        self.has_null_count = has_null_count
+        self.null_count = null_count
+        self.has_min_max = has_min_max
+        self.min_bytes = min_bytes
+        self.max_bytes = max_bytes
+
+class ParquetColumnChunkMeta:
+    name: str
+    physical_type: int
+    type_length: int
+    codec: int
+    num_values: int
+    total_compressed_size: int
+    total_uncompressed_size: int
+    data_page_offset: int
+    has_dictionary_page: bool
+    dictionary_page_offset: int
+    stats: ParquetColumnStats
+
+    def __init__(
+        self: ParquetColumnChunkMeta,
+        name: str,
+        physical_type: int,
+        type_length: int,
+        codec: int,
+        num_values: int,
+        total_compressed_size: int,
+        total_uncompressed_size: int,
+        data_page_offset: int,
+        has_dictionary_page: bool,
+        dictionary_page_offset: int,
+        stats: ParquetColumnStats
+    ) -> None:
+        self.name = name
+        self.physical_type = physical_type
+        self.type_length = type_length
+        self.codec = codec
+        self.num_values = num_values
+        self.total_compressed_size = total_compressed_size
+        self.total_uncompressed_size = total_uncompressed_size
+        self.data_page_offset = data_page_offset
+        self.has_dictionary_page = has_dictionary_page
+        self.dictionary_page_offset = dictionary_page_offset
+        self.stats = stats
+
+class ParquetRowGroupMeta:
+    num_rows: int
+    columns: list[ParquetColumnChunkMeta]
+
+    def __init__(self: ParquetRowGroupMeta, num_rows: int, columns: list[ParquetColumnChunkMeta]) -> None:
+        self.num_rows = num_rows
+        self.columns = columns
+
+class _ParquetSchemaLeaf:
+    name: str
+    physical_type: int
+    type_length: int
+    repetition_type: int
+    converted_type: int
+    has_converted: bool
+    scale: int
+    precision: int
+    logical_kind: str
+    ts_utc: bool
+    ts_unit: str
+    int_bits: int
+    int_signed: bool
+    dtype: DType
+    nullable: bool
+
+    def __init__(
+        self: _ParquetSchemaLeaf,
+        name: str,
+        physical_type: int,
+        type_length: int,
+        repetition_type: int,
+        converted_type: int,
+        has_converted: bool,
+        scale: int,
+        precision: int,
+        logical_kind: str,
+        ts_utc: bool,
+        ts_unit: str,
+        int_bits: int,
+        int_signed: bool,
+        dtype: DType,
+        nullable: bool
+    ) -> None:
+        self.name = name
+        self.physical_type = physical_type
+        self.type_length = type_length
+        self.repetition_type = repetition_type
+        self.converted_type = converted_type
+        self.has_converted = has_converted
+        self.scale = scale
+        self.precision = precision
+        self.logical_kind = logical_kind
+        self.ts_utc = ts_utc
+        self.ts_unit = ts_unit
+        self.int_bits = int_bits
+        self.int_signed = int_signed
+        self.dtype = dtype
+        self.nullable = nullable
+
+class ParquetFileMeta:
+    version: int
+    num_rows: int
+    schema: FrameSchema
+    created_by: str
+    row_groups: list[ParquetRowGroupMeta]
+    _leaves: list[_ParquetSchemaLeaf]
+
+    def __init__(
+        self: ParquetFileMeta,
+        version: int,
+        num_rows: int,
+        fschema: FrameSchema,
+        created_by: str,
+        row_groups: list[ParquetRowGroupMeta],
+        leaves: list[_ParquetSchemaLeaf]
+    ) -> None:
+        self.version = version
+        self.num_rows = num_rows
+        self.schema = fschema
+        self.created_by = created_by
+        self.row_groups = row_groups
+        self._leaves = leaves
+
+class ParquetScanStats:
+    row_groups_total: int
+    row_groups_read: int
+    row_groups_pruned: int
+    rows_read: int
+    columns_decoded: int
+
+    def __init__(
+        self: ParquetScanStats,
+        row_groups_total: int = 0,
+        row_groups_read: int = 0,
+        row_groups_pruned: int = 0,
+        rows_read: int = 0,
+        columns_decoded: int = 0
+    ) -> None:
+        self.row_groups_total = row_groups_total
+        self.row_groups_read = row_groups_read
+        self.row_groups_pruned = row_groups_pruned
+        self.rows_read = rows_read
+        self.columns_decoded = columns_decoded
+
+class ParquetReadResult:
+    table: RelTable
+    stats: ParquetScanStats
+    meta: ParquetFileMeta
+
+    def __init__(self: ParquetReadResult, table: RelTable, stats: ParquetScanStats, pmeta: ParquetFileMeta) -> None:
+        self.table = table
+        self.stats = stats
+        self.meta = pmeta
+
+def parquet_supported_features() -> dict[str, str]:
+    """Explicit Apache Parquet support matrix (unsupported features raise UnsupportedFeatureError)."""
+    return {
+        "Bool": "supported (PLAIN bit-packed & RLE)",
+        "Int8/16/32/64": "supported",
+        "UInt8/16/32/64": "supported",
+        "Float64": "supported (IEEE-754 LE)",
+        "Utf8/Binary": "supported (PLAIN + Dictionary)",
+        "Date": "supported (INT32 DATE)",
+        "DateTime": "supported (INT64 TIMESTAMP ms/us/ns UTC or naive)",
+        "Decimal": "supported (Decimal128 FIXED_LEN_BYTE_ARRAY<=16, INT32, INT64)",
+        "Pages": "supported (DataPage V1, DataPage V2 read, DictionaryPage)",
+        "Codecs": "supported (Uncompressed, pure-Nox Snappy; Gzip/Zstd via hosted ParquetExtCodec)",
+        "Pushdown": "supported (Projection pushdown + conservative NaN-safe RowGroup pruning)",
+        "Float32/Float16/INT96": "unsupported (UnsupportedFeatureError)",
+        "NestedListStructMap/RepLevel>0": "unsupported (UnsupportedFeatureError)",
+        "Time/Interval/UUID": "unsupported (UnsupportedFeatureError)",
+        "Delta/ByteStreamSplit/Brotli/LZ4/LZO/Encrypted": "unsupported (UnsupportedFeatureError)"
+    }
+
+# --- 2. Low-Level Little-Endian & Big-Endian Helpers (Negative-Safe for u64) ---
+
+def _read_u32_le(buf: list[u8], off: int) -> int:
+    if off < 0 or off + 4 > len(buf):
+        raise FormatError("truncated u32 LE in Parquet stream")
+    b0: int = int(buf[off])
+    b1: int = int(buf[off + 1])
+    b2: int = int(buf[off + 2])
+    b3: int = int(buf[off + 3])
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+def _read_i32_le(buf: list[u8], off: int) -> int:
+    u: int = _read_u32_le(buf, off)
+    if u >= 2147483648:
+        return u - 4294967296
+    return u
+
+def _read_u64_le(buf: list[u8], off: int) -> u64:
+    if off < 0 or off + 8 > len(buf):
+        raise FormatError("truncated u64 LE in Parquet stream")
+    v: u64 = u64(0)
+    k: int = 0
+    while k < 8:
+        v = v | (u64(int(buf[off + k])) << (k * 8))
+        k = k + 1
+    return v
+
+def _read_i64_le(buf: list[u8], off: int) -> int:
+    u: u64 = _read_u64_le(buf, off)
+    if (u >> 63) == u64(0):
+        return int(u)
+    all_ones: u64 = (u64(4294967295) << 32) | u64(4294967295)
+    inv: u64 = all_ones ^ u
+    return -int(inv) - 1
+
+def _push_u32_le(out: list[u8], v: int) -> None:
+    out.append(u8(v & 255))
+    out.append(u8((v >> 8) & 255))
+    out.append(u8((v >> 16) & 255))
+    out.append(u8((v >> 24) & 255))
+
+def _push_i32_le(out: list[u8], v: int) -> None:
+    uv: int = v if v >= 0 else 4294967296 + v
+    _push_u32_le(out, uv)
+
+def _push_u64_le(out: list[u8], v: u64) -> None:
+    k: int = 0
+    while k < 8:
+        out.append(u8(int((v >> (k * 8)) & u64(255))))
+        k = k + 1
+
+def _push_i64_le(out: list[u8], v: int) -> None:
+    if v >= 0:
+        _push_u64_le(out, u64(v))
+    else:
+        # Avoid negative int -> u64 trap via two's complement
+        mag: u64 = u64(-(v + 1))
+        all_ones: u64 = (u64(4294967295) << (32)) | u64(4294967295)
+        bits: u64 = (all_ones ^ mag)
+        _push_u64_le(out, bits)
+
+def _slice_u8(buf: list[u8], start: int, length: int) -> list[u8]:
+    if start < 0 or length < 0 or start + length > len(buf):
+        raise FormatError("Parquet slice out of bounds")
+    out: list[u8] = [u8(0)] * length
+    i: int = 0
+    while i < length:
+        out[i] = buf[start + i]
+        i = i + 1
+    return out
+
+def _append_u8(dst: list[u8], src: list[u8]) -> None:
+    i: int = 0
+    n: int = len(src)
+    while i < n:
+        dst.append(src[i])
+        i = i + 1
+
+def _bytes_eq(a: list[u8], b: list[u8]) -> bool:
+    if len(a) != len(b):
+        return False
+    i: int = 0
+    while i < len(a):
+        if a[i] != b[i]:
+            return False
+        i = i + 1
+    return True
+
+def _cmp_unsigned_bytes(a: list[u8], b: list[u8]) -> int:
+    na: int = len(a)
+    nb: int = len(b)
+    n: int = na if na < nb else nb
+    i: int = 0
+    while i < n:
+        va: int = int(a[i])
+        vb: int = int(b[i])
+        if va < vb:
+            return -1
+        if va > vb:
+            return 1
+        i = i + 1
+    if na < nb:
+        return -1
+    if na > nb:
+        return 1
+    return 0
+
+# --- 3. Decimal Big-Endian Two's Complement (1..16 bytes) ---
+
+def _decimal_from_be_twos(raw: list[u8], off: int, length: int, scale: int) -> Decimal:
+    if length <= 0 or length > 16 or off < 0 or off + length > len(raw):
+        raise UnsupportedFeatureError("unsupported Parquet Decimal byte length: " + str(length))
+    neg: bool = int(raw[off]) >= 128
+    # Convert big-endian two's complement to magnitude bytes (BE)
+    mag: list[int] = [0] * length
+    if not neg:
+        i: int = 0
+        while i < length:
+            mag[i] = int(raw[off + i])
+            i = i + 1
+    else:
+        carry: int = 1
+        i2: int = length - 1
+        while i2 >= 0:
+            inv: int = (255 - int(raw[off + i2])) + carry
+            mag[i2] = inv & 255
+            carry = inv >> 8
+            i2 = i2 - 1
+    # Convert BE base-256 magnitude to decimal digits via repeated div-10
+    digits: list[int] = []
+    while True:
+        nonzero: bool = False
+        rem: int = 0
+        j: int = 0
+        while j < length:
+            cur: int = rem * 256 + mag[j]
+            mag[j] = cur // 10
+            rem = cur % 10
+            if mag[j] != 0:
+                nonzero = True
+            j = j + 1
+        digits.append(rem)
+        if not nonzero:
+            break
+    # Reconstruct decimal string
+    nd: int = len(digits)
+    if nd == 1 and digits[0] == 0:
+        neg = False
+    chars: list[str] = []
+    if neg:
+        chars.append("-")
+    if scale <= 0:
+        k: int = nd - 1
+        while k >= 0:
+            chars.append(str(digits[k]))
+            k = k - 1
+        z: int = 0
+        while z < (-scale):
+            chars.append("0")
+            z = z + 1
+    else:
+        total_digits: int = nd if nd > scale else (scale + 1)
+        idx_d: int = total_digits - 1
+        while idx_d >= 0:
+            if idx_d == scale - 1:
+                chars.append(".")
+            dval: int = digits[idx_d] if idx_d < nd else 0
+            chars.append(str(dval))
+            idx_d = idx_d - 1
+    return nox.decimal.parse(nox.strings.join(chars, ""))
+
+def _decimal_to_be16(d: Decimal, scale: int) -> list[u8]:
+    s: str = str(d)
+    neg: bool = False
+    pos: int = 0
+    if len(s) > 0 and s[0] == "-":
+        neg = True
+        pos = 1
+    dot_pos: int = -1
+    k: int = pos
+    while k < len(s):
+        if s[k] == ".":
+            dot_pos = k
+            break
+        k = k + 1
+    int_part: str = s[pos:dot_pos] if dot_pos >= 0 else s[pos:len(s)]
+    frac_part: str = s[dot_pos + 1:len(s)] if dot_pos >= 0 else ""
+    if len(frac_part) > scale:
+        frac_part = frac_part[0:scale]
+    while len(frac_part) < scale:
+        frac_part = frac_part + "0"
+    all_digits: str = int_part + frac_part
+
+    # Accumulate big-endian 16-byte unsigned magnitude
+    mag: list[int] = [0] * 16
+    di: int = 0
+    while di < len(all_digits):
+        ch: str = all_digits[di]
+        dv: int = int(ch)
+        carry: int = dv
+        bi: int = 15
+        while bi >= 0:
+            cur: int = mag[bi] * 10 + carry
+            mag[bi] = cur & 255
+            carry = cur >> 8
+            bi = bi - 1
+        if carry != 0:
+            raise FormatError("Decimal128 overflow writing Parquet value")
+        di = di + 1
+
+    out: list[u8] = [u8(0)] * 16
+    if not neg:
+        if mag[0] >= 128:
+            raise FormatError("Decimal128 signed 128-bit overflow")
+        bi2: int = 0
+        while bi2 < 16:
+            out[bi2] = u8(mag[bi2])
+            bi2 = bi2 + 1
+    else:
+        carry2: int = 1
+        bi3: int = 15
+        while bi3 >= 0:
+            inv: int = (255 - mag[bi3]) + carry2
+            out[bi3] = u8(inv & 255)
+            carry2 = inv >> 8
+            bi3 = bi3 - 1
+    return out
+
+# --- 4. Pure-Nox Snappy Block Codec ---
+
+def snappy_compress(raw: list[u8]) -> list[u8]:
+    n: int = len(raw)
+    out: list[u8] = []
+    # Varint uncompressed length
+    uv: int = n
+    while uv >= 128:
+        out.append(u8((uv & 127) | 128))
+        uv = uv >> 7
+    out.append(u8(uv))
+    if n == 0:
+        return out
+
+    ht: list[int] = [-1] * 4096
+    ip: int = 0
+    next_emit: int = 0
+    while ip + 4 <= n:
+        v: int = int(raw[ip]) | (int(raw[ip + 1]) << 8) | (int(raw[ip + 2]) << 16) | (int(raw[ip + 3]) << 24)
+        h: int = ((v * 506832829) >> 20) & 4095
+        cand: int = ht[h]
+        ht[h] = ip
+        if cand >= 0 and (ip - cand) <= 65535 and raw[cand] == raw[ip] and raw[cand + 1] == raw[ip + 1] and raw[cand + 2] == raw[ip + 2] and raw[cand + 3] == raw[ip + 3]:
+            # Emit pending literal
+            if ip > next_emit:
+                lit_len: int = ip - next_emit
+                lm1: int = lit_len - 1
+                if lm1 < 60:
+                    out.append(u8(lm1 << 2))
+                elif lm1 < 256:
+                    out.append(u8(60 << 2))
+                    out.append(u8(lm1))
+                elif lm1 < 65536:
+                    out.append(u8(61 << 2))
+                    out.append(u8(lm1 & 255))
+                    out.append(u8((lm1 >> 8) & 255))
+                else:
+                    out.append(u8(62 << 2))
+                    out.append(u8(lm1 & 255))
+                    out.append(u8((lm1 >> 8) & 255))
+                    out.append(u8((lm1 >> 16) & 255))
+                li: int = next_emit
+                while li < ip:
+                    out.append(raw[li])
+                    li = li + 1
+            # Extend match up to 64 bytes per copy token
+            mlen: int = 4
+            while mlen < 64 and (ip + mlen) < n and raw[cand + mlen] == raw[ip + mlen]:
+                mlen = mlen + 1
+            offset: int = ip - cand
+            if mlen <= 11 and offset < 2048:
+                out.append(u8(1 | ((mlen - 4) << 2) | ((offset >> 8) << 5)))
+                out.append(u8(offset & 255))
+            else:
+                out.append(u8(2 | ((mlen - 1) << 2)))
+                out.append(u8(offset & 255))
+                out.append(u8((offset >> 8) & 255))
+            ip = ip + mlen
+            next_emit = ip
+        else:
+            ip = ip + 1
+
+    # Emit trailing literal
+    if next_emit < n:
+        lit_len2: int = n - next_emit
+        lm12: int = lit_len2 - 1
+        if lm12 < 60:
+            out.append(u8(lm12 << 2))
+        elif lm12 < 256:
+            out.append(u8(60 << 2))
+            out.append(u8(lm12))
+        elif lm12 < 65536:
+            out.append(u8(61 << 2))
+            out.append(u8(lm12 & 255))
+            out.append(u8((lm12 >> 8) & 255))
+        else:
+            out.append(u8(62 << 2))
+            out.append(u8(lm12 & 255))
+            out.append(u8((lm12 >> 8) & 255))
+            out.append(u8((lm12 >> 16) & 255))
+        li2: int = next_emit
+        while li2 < n:
+            out.append(raw[li2])
+            li2 = li2 + 1
+    return out
+
+def snappy_decompress(src: list[u8], max_out: int, max_ratio: float) -> list[u8]:
+    ns: int = len(src)
+    if ns == 0:
+        raise FormatError("empty Snappy stream")
+    pos: int = 0
+    ulen: int = 0
+    shift: int = 0
+    while True:
+        if pos >= ns or shift >= 35:
+            raise FormatError("invalid Snappy uncompressed length varint")
+        b: int = int(src[pos])
+        pos = pos + 1
+        ulen = ulen | ((b & 127) << shift)
+        if (b & 128) == 0:
+            break
+        shift = shift + 7
+    if ulen < 0 or ulen > max_out:
+        raise ResourceLimitError("Snappy uncompressed length " + str(ulen) + " exceeds max_out=" + str(max_out))
+    if ulen > 4096 and float(ulen) > float(ns + 1) * max_ratio:
+        raise ResourceLimitError("Snappy decompression ratio exceeds limit")
+    out: list[u8] = [u8(0)] * ulen
+    op: int = 0
+    while pos < ns:
+        tag: int = int(src[pos])
+        pos = pos + 1
+        kind: int = tag & 3
+        if kind == 0:
+            lval: int = (tag >> 2) + 1
+            if lval > 60:
+                extra: int = lval - 60
+                if pos + extra > ns:
+                    raise FormatError("truncated Snappy literal length")
+                lval = 0
+                ei: int = 0
+                while ei < extra:
+                    lval = lval | (int(src[pos + ei]) << (ei * 8))
+                    ei = ei + 1
+                pos = pos + extra
+                lval = lval + 1
+            if lval <= 0 or pos + lval > ns or op + lval > ulen:
+                raise FormatError("Snappy literal out of bounds")
+            k: int = 0
+            while k < lval:
+                out[op + k] = src[pos + k]
+                k = k + 1
+            pos = pos + lval
+            op = op + lval
+        elif kind == 1:
+            if pos >= ns:
+                raise FormatError("truncated Snappy 1-byte copy")
+            clen: int = ((tag >> 2) & 7) + 4
+            off: int = ((tag >> 5) << 8) | int(src[pos])
+            pos = pos + 1
+            if off <= 0 or off > op or op + clen > ulen:
+                raise FormatError("Snappy copy-1 out of bounds")
+            k1: int = 0
+            while k1 < clen:
+                out[op + k1] = out[op + k1 - off]
+                k1 = k1 + 1
+            op = op + clen
+        elif kind == 2:
+            if pos + 2 > ns:
+                raise FormatError("truncated Snappy 2-byte copy")
+            clen2: int = (tag >> 2) + 1
+            off2: int = int(src[pos]) | (int(src[pos + 1]) << 8)
+            pos = pos + 2
+            if off2 <= 0 or off2 > op or op + clen2 > ulen:
+                raise FormatError("Snappy copy-2 out of bounds")
+            k2: int = 0
+            while k2 < clen2:
+                out[op + k2] = out[op + k2 - off2]
+                k2 = k2 + 1
+            op = op + clen2
+        else:
+            if pos + 4 > ns:
+                raise FormatError("truncated Snappy 4-byte copy")
+            clen3: int = (tag >> 2) + 1
+            off3: int = _read_u32_le(src, pos)
+            pos = pos + 4
+            if off3 <= 0 or off3 > op or op + clen3 > ulen:
+                raise FormatError("Snappy copy-4 out of bounds")
+            k3: int = 0
+            while k3 < clen3:
+                out[op + k3] = out[op + k3 - off3]
+                k3 = k3 + 1
+            op = op + clen3
+    if op != ulen:
+        raise FormatError("Snappy length mismatch: decoded " + str(op) + " != expected " + str(ulen))
+    return out
+
+# --- 5. Bounded Thrift Compact Protocol Reader & Writer ---
+
+def _zz_encode_i32(v: int) -> u64:
+    if v >= 0:
+        return u64(v) << (1)
+    return (u64(-v) << (1)) - u64(1)
+
+def _zz_decode_i32(u: u64) -> int:
+    half: int = int(u >> (1))
+    if (u & u64(1)) == u64(0):
+        return half
+    return -half - 1
+
+def _zz_encode_i64(v: int) -> u64:
+    if v >= 0:
+        return u64(v) << (1)
+    return (u64(-(v + 1)) << (1)) | u64(1)
+
+def _zz_decode_i64(u: u64) -> int:
+    half: u64 = u >> (1)
+    if (u & u64(1)) == u64(0):
+        return int(half)
+    return -int(half) - 1
+
+class _TCompactWriter:
+    buf: list[u8]
+
+    def __init__(self: _TCompactWriter) -> None:
+        self.buf = []
+
+    def write_varint(self: _TCompactWriter, u: u64) -> None:
+        cur: u64 = u
+        while cur >= u64(128):
+            self.buf.append(u8(int(cur & u64(127)) | 128))
+            cur = cur >> (7)
+        self.buf.append(u8(int(cur)))
+
+    def write_field_header(self: _TCompactWriter, last_fid: int, fid: int, ttype: int) -> int:
+        delta: int = fid - last_fid
+        if delta > 0 and delta <= 15:
+            self.buf.append(u8((delta << 4) | ttype))
+        else:
+            self.buf.append(u8(ttype))
+            self.write_varint(_zz_encode_i32(fid))
+        return fid
+
+    def write_stop(self: _TCompactWriter) -> None:
+        self.buf.append(u8(0))
+
+    def write_bool_field(self: _TCompactWriter, last_fid: int, fid: int, val: bool) -> int:
+        return self.write_field_header(last_fid, fid, 1 if val else 2)
+
+    def write_i32_field(self: _TCompactWriter, last_fid: int, fid: int, val: int) -> int:
+        nf: int = self.write_field_header(last_fid, fid, 5)
+        self.write_varint(_zz_encode_i32(val))
+        return nf
+
+    def write_i64_field(self: _TCompactWriter, last_fid: int, fid: int, val: int) -> int:
+        nf: int = self.write_field_header(last_fid, fid, 6)
+        self.write_varint(_zz_encode_i64(val))
+        return nf
+
+    def write_binary_field(self: _TCompactWriter, last_fid: int, fid: int, data: list[u8]) -> int:
+        nf: int = self.write_field_header(last_fid, fid, 8)
+        self.write_varint(u64(len(data)))
+        _append_u8(self.buf, data)
+        return nf
+
+    def write_str_field(self: _TCompactWriter, last_fid: int, fid: int, s: str) -> int:
+        return self.write_binary_field(last_fid, fid, utf8_bytes_from_str(s))
+
+    def write_list_header(self: _TCompactWriter, elem_type: int, size: int) -> None:
+        if size < 15:
+            self.buf.append(u8((size << 4) | elem_type))
+        else:
+            self.buf.append(u8(240 | elem_type))
+            self.write_varint(u64(size))
+
+class _TCompactReader:
+    buf: list[u8]
+    pos: int
+    end: int
+    max_depth: int
+
+    def __init__(self: _TCompactReader, buf: list[u8], start: int, end: int, max_depth: int = 32) -> None:
+        self.buf = buf
+        self.pos = start
+        self.end = end
+        self.max_depth = max_depth
+
+    def read_u8(self: _TCompactReader) -> int:
+        if self.pos >= self.end:
+            raise FormatError("unexpected EOF in Thrift Compact stream")
+        v: int = int(self.buf[self.pos])
+        self.pos = self.pos + 1
+        return v
+
+    def read_varint(self: _TCompactReader) -> u64:
+        res: u64 = u64(0)
+        shift: int = 0
+        while True:
+            if shift >= 70:
+                raise FormatError("Thrift varint overflow")
+            b: int = self.read_u8()
+            res = res | (u64(b & 127) << (shift))
+            if (b & 128) == 0:
+                return res
+            shift = shift + 7
+        return res
+
+    def read_i32(self: _TCompactReader) -> int:
+        return _zz_decode_i32(self.read_varint())
+
+    def read_i64(self: _TCompactReader) -> int:
+        return _zz_decode_i64(self.read_varint())
+
+    def read_binary(self: _TCompactReader, max_len: int) -> list[u8]:
+        ln: int = int(self.read_varint())
+        if ln < 0 or ln > max_len or self.pos + ln > self.end:
+            raise FormatError("Thrift binary field length out of bounds: " + str(ln))
+        res: list[u8] = _slice_u8(self.buf, self.pos, ln)
+        self.pos = self.pos + ln
+        return res
+
+    def read_str(self: _TCompactReader, max_len: int) -> str:
+        raw: list[u8] = self.read_binary(max_len)
+        return utf8_str_from_bytes(raw, 0, len(raw))
+
+    def read_field_begin(self: _TCompactReader, last_fid: int) -> list[int]:
+        """Returns [field_id, field_type]. field_type == 0 means STOP."""
+        b: int = self.read_u8()
+        if b == 0:
+            return [0, 0]
+        ttype: int = b & 15
+        delta: int = (b >> 4) & 15
+        fid: int = (last_fid + delta) if delta != 0 else self.read_i32()
+        return [fid, ttype]
+
+    def read_list_begin(self: _TCompactReader) -> list[int]:
+        """Returns [elem_type, size]."""
+        b: int = self.read_u8()
+        sz: int = (b >> 4) & 15
+        etype: int = b & 15
+        if sz == 15:
+            sz = int(self.read_varint())
+        if sz < 0 or self.pos + sz > self.end:
+            raise FormatError("Thrift list size out of bounds: " + str(sz))
+        return [etype, sz]
+
+    def skip_field(self: _TCompactReader, ttype: int, depth: int = 0) -> None:
+        if depth > self.max_depth:
+            raise ResourceLimitError("Thrift Compact nesting exceeds max_depth")
+        if ttype == 1 or ttype == 2:
+            return
+        elif ttype == 3:
+            _b: int = self.read_u8()
+        elif ttype == 4 or ttype == 5 or ttype == 6:
+            _v: u64 = self.read_varint()
+        elif ttype == 7:
+            if self.pos + 8 > self.end:
+                raise FormatError("truncated Thrift DOUBLE")
+            self.pos = self.pos + 8
+        elif ttype == 8:
+            ln: int = int(self.read_varint())
+            if ln < 0 or self.pos + ln > self.end:
+                raise FormatError("truncated Thrift BINARY")
+            self.pos = self.pos + ln
+        elif ttype == 9 or ttype == 10:
+            lh: list[int] = self.read_list_begin()
+            i: int = 0
+            while i < lh[1]:
+                self.skip_field(lh[0], depth + 1)
+                i = i + 1
+        elif ttype == 11:
+            sz: int = int(self.read_varint())
+            if sz > 0:
+                kv: int = self.read_u8()
+                kt: int = (kv >> 4) & 15
+                vt: int = kv & 15
+                if sz > self.end - self.pos:
+                    raise FormatError("Thrift map size out of bounds")
+                i2: int = 0
+                while i2 < sz:
+                    self.skip_field(kt, depth + 1)
+                    self.skip_field(vt, depth + 1)
+                    i2 = i2 + 1
+        elif ttype == 12:
+            lf: int = 0
+            while True:
+                fh: list[int] = self.read_field_begin(lf)
+                if fh[1] == 0:
+                    break
+                lf = fh[0]
+                self.skip_field(fh[1], depth + 1)
+        else:
+            raise FormatError("unknown Thrift Compact type: " + str(ttype))
+
+# --- 6. Thrift Metadata Parsing (FileMetaData & PageHeader) ---
+
+def _parse_logical_type(tr: _TCompactReader) -> list[str]:
+    """Returns [kind, utc_flag, unit, bits, signed, scale, prec]."""
+    kind: str = ""
+    utc: str = "1"
+    unit: str = "ms"
+    bits: str = "64"
+    signed: str = "1"
+    scale: str = "0"
+    prec: str = "0"
+    lf: int = 0
+    while True:
+        fh: list[int] = tr.read_field_begin(lf)
+        if fh[1] == 0:
+            break
+        fid: int = fh[0]
+        ft: int = fh[1]
+        lf = fid
+        if fid == 1 and ft == 12:
+            kind = "STRING"
+            tr.skip_field(ft, 1)
+        elif fid == 5 and ft == 12:
+            kind = "DECIMAL"
+            lf2: int = 0
+            while True:
+                f2: list[int] = tr.read_field_begin(lf2)
+                if f2[1] == 0:
+                    break
+                lf2 = f2[0]
+                if f2[0] == 1 and f2[1] == 5:
+                    scale = str(tr.read_i32())
+                elif f2[0] == 2 and f2[1] == 5:
+                    prec = str(tr.read_i32())
+                else:
+                    tr.skip_field(f2[1], 2)
+        elif fid == 6 and ft == 12:
+            kind = "DATE"
+            tr.skip_field(ft, 1)
+        elif fid == 7 and ft == 12:
+            raise UnsupportedFeatureError("Parquet TIME logical type is unsupported")
+        elif fid == 8 and ft == 12:
+            kind = "TIMESTAMP"
+            lf3: int = 0
+            while True:
+                f3: list[int] = tr.read_field_begin(lf3)
+                if f3[1] == 0:
+                    break
+                lf3 = f3[0]
+                if f3[0] == 1 and (f3[1] == 1 or f3[1] == 2):
+                    utc = "1" if f3[1] == 1 else "0"
+                elif f3[0] == 2 and f3[1] == 12:
+                    lf4: int = 0
+                    while True:
+                        f4: list[int] = tr.read_field_begin(lf4)
+                        if f4[1] == 0:
+                            break
+                        lf4 = f4[0]
+                        if f4[0] == 1 and f4[1] == 12:
+                            unit = "ms"
+                        elif f4[0] == 2 and f4[1] == 12:
+                            unit = "us"
+                        elif f4[0] == 3 and f4[1] == 12:
+                            unit = "ns"
+                        tr.skip_field(f4[1], 3)
+                else:
+                    tr.skip_field(f3[1], 2)
+        elif fid == 10 and ft == 12:
+            kind = "INT"
+            lf5: int = 0
+            while True:
+                f5: list[int] = tr.read_field_begin(lf5)
+                if f5[1] == 0:
+                    break
+                lf5 = f5[0]
+                if f5[0] == 1 and f5[1] == 3:
+                    bits = str(tr.read_u8())
+                elif f5[0] == 2 and (f5[1] == 1 or f5[1] == 2):
+                    signed = "1" if f5[1] == 1 else "0"
+                else:
+                    tr.skip_field(f5[1], 2)
+        elif fid == 11 and ft == 12:
+            kind = "UNKNOWN"
+            tr.skip_field(ft, 1)
+        elif fid == 12 and ft == 12:
+            kind = "JSON"
+            tr.skip_field(ft, 1)
+        elif fid == 14 and ft == 12:
+            raise UnsupportedFeatureError("Parquet UUID logical type is unsupported")
+        elif fid == 15 and ft == 12:
+            raise UnsupportedFeatureError("Parquet FLOAT16 logical type is unsupported")
+        else:
+            tr.skip_field(ft, 1)
+    return [kind, utc, unit, bits, signed, scale, prec]
+
+def _resolve_leaf_dtype(
+    phys: int,
+    type_len: int,
+    conv: int,
+    has_conv: bool,
+    scale: int,
+    prec: int,
+    lkind: str,
+    ts_unit: str,
+    int_bits: int,
+    int_signed: bool
+) -> DType:
+    if phys == 3:
+        raise UnsupportedFeatureError("Parquet INT96 physical type is unsupported")
+    if phys == 4:
+        raise UnsupportedFeatureError("Parquet FLOAT (Float32) physical type is unsupported")
+    if lkind == "DECIMAL" or (has_conv and conv == 5):
+        return dtype_decimal(prec if prec > 0 else 38, scale)
+    if lkind == "DATE" or (has_conv and conv == 6):
+        return dtype_date()
+    if lkind == "TIMESTAMP" or (has_conv and (conv == 9 or conv == 10)):
+        u: str = ts_unit
+        if lkind == "" and has_conv:
+            u = "ms" if conv == 9 else "us"
+        return dtype_datetime(u, "UTC")
+    if lkind == "STRING" or (has_conv and conv == 0):
+        return dtype_utf8()
+    if lkind == "INT":
+        if int_signed:
+            if int_bits == 8:
+                return dtype_int8()
+            elif int_bits == 16:
+                return dtype_int16()
+            elif int_bits == 32:
+                return dtype_int32()
+            return dtype_int64()
+        else:
+            if int_bits == 8:
+                return dtype_uint8()
+            elif int_bits == 16:
+                return dtype_uint16()
+            elif int_bits == 32:
+                return dtype_uint32()
+            return dtype_uint64()
+    if has_conv:
+        if conv == 15:
+            return dtype_int8()
+        elif conv == 16:
+            return dtype_int16()
+        elif conv == 17:
+            return dtype_int32()
+        elif conv == 18:
+            return dtype_int64()
+        elif conv == 11:
+            return dtype_uint8()
+        elif conv == 12:
+            return dtype_uint16()
+        elif conv == 13:
+            return dtype_uint32()
+        elif conv == 14:
+            return dtype_uint64()
+        elif conv == 7 or conv == 8 or conv == 21:
+            raise UnsupportedFeatureError("Parquet TIME/INTERVAL converted type is unsupported")
+    if phys == 0:
+        return dtype_bool()
+    elif phys == 1:
+        return dtype_int32()
+    elif phys == 2:
+        return dtype_int64()
+    elif phys == 5:
+        return dtype_float64()
+    elif phys == 6:
+        return dtype_binary()
+    elif phys == 7:
+        raise UnsupportedFeatureError("Parquet non-Decimal FIXED_LEN_BYTE_ARRAY is unsupported")
+    raise UnsupportedFeatureError("unsupported Parquet physical type: " + str(phys))
+
+def _parse_statistics(tr: _TCompactReader, max_len: int) -> ParquetColumnStats:
+    has_null: bool = False
+    null_cnt: int = 0
+    has_mm: bool = False
+    min_b: list[u8] = []
+    max_b: list[u8] = []
+    # Note: legacy fields 1 (max) & 2 (min) are intentionally ignored for safe pruning;
+    # only modern fields 5 (max_value) & 6 (min_value) are used.
+    lf: int = 0
+    while True:
+        fh: list[int] = tr.read_field_begin(lf)
+        if fh[1] == 0:
+            break
+        fid: int = fh[0]
+        ft: int = fh[1]
+        lf = fid
+        if fid == 3 and ft == 6:
+            has_null = True
+            null_cnt = tr.read_i64()
+        elif fid == 5 and ft == 8:
+            max_b = tr.read_binary(max_len)
+        elif fid == 6 and ft == 8:
+            min_b = tr.read_binary(max_len)
+        else:
+            tr.skip_field(ft, 1)
+    if len(min_b) > 0 and len(max_b) > 0:
+        has_mm = True
+    return ParquetColumnStats(has_null, null_cnt, has_mm, min_b, max_b)
+
+def decode_parquet_metadata(raw: list[u8], limits: ParquetLimits | None = None) -> ParquetFileMeta:
+    lim: ParquetLimits = ParquetLimits() if limits == None else limits
+    n: int = len(raw)
+    if n < 12:
+        raise FormatError("Parquet file too small (< 12 bytes)")
+    if raw[0] == u8(80) and raw[1] == u8(65) and raw[2] == u8(82) and raw[3] == u8(69):
+        raise UnsupportedFeatureError("encrypted Parquet files (PARE) are unsupported")
+    if not (raw[0] == u8(80) and raw[1] == u8(65) and raw[2] == u8(82) and raw[3] == u8(49)):
+        raise FormatError("invalid Parquet header magic (expected PAR1)")
+    if not (raw[n - 4] == u8(80) and raw[n - 3] == u8(65) and raw[n - 2] == u8(82) and raw[n - 1] == u8(49)):
+        raise FormatError("invalid Parquet footer magic (expected PAR1)")
+    flen: int = _read_i32_le(raw, n - 8)
+    if flen <= 0 or flen > lim.max_footer_bytes or flen > n - 12:
+        if flen > lim.max_footer_bytes:
+            raise ResourceLimitError("Parquet footer length " + str(flen) + " exceeds max_footer_bytes")
+        raise FormatError("invalid Parquet footer length: " + str(flen))
+
+    fstart: int = n - 8 - flen
+    tr: _TCompactReader = _TCompactReader(raw, fstart, n - 8, lim.max_depth)
+
+    version: int = 1
+    num_rows: int = 0
+    created_by: str = ""
+    leaves: list[_ParquetSchemaLeaf] = []
+    rgs: list[ParquetRowGroupMeta] = []
+
+    lf: int = 0
+    while True:
+        fh: list[int] = tr.read_field_begin(lf)
+        if fh[1] == 0:
+            break
+        fid: int = fh[0]
+        ft: int = fh[1]
+        lf = fid
+        if fid == 1 and ft == 5:
+            version = tr.read_i32()
+        elif fid == 2 and ft == 9:
+            lh: list[int] = tr.read_list_begin()
+            if lh[1] > lim.max_cols + 1:
+                raise ResourceLimitError("Parquet schema elements exceed max_cols")
+            si: int = 0
+            while si < lh[1]:
+                phys: int = -1
+                tlen: int = 0
+                rep: int = -1
+                sname: str = ""
+                nchild: int = -1
+                conv: int = 0
+                has_conv: bool = False
+                scale: int = 0
+                prec: int = 0
+                linfo: list[str] = ["", "1", "ms", "64", "1", "0", "0"]
+                lf_s: int = 0
+                while True:
+                    fhs: list[int] = tr.read_field_begin(lf_s)
+                    if fhs[1] == 0:
+                        break
+                    sfid: int = fhs[0]
+                    sft: int = fhs[1]
+                    lf_s = sfid
+                    if sfid == 1 and sft == 5:
+                        phys = tr.read_i32()
+                    elif sfid == 2 and sft == 5:
+                        tlen = tr.read_i32()
+                    elif sfid == 3 and sft == 5:
+                        rep = tr.read_i32()
+                    elif sfid == 4 and sft == 8:
+                        sname = tr.read_str(4096)
+                    elif sfid == 5 and sft == 5:
+                        nchild = tr.read_i32()
+                    elif sfid == 6 and sft == 5:
+                        conv = tr.read_i32()
+                        has_conv = True
+                    elif sfid == 7 and sft == 5:
+                        scale = tr.read_i32()
+                    elif sfid == 8 and sft == 5:
+                        prec = tr.read_i32()
+                    elif sfid == 10 and sft == 12:
+                        linfo = _parse_logical_type(tr)
+                    else:
+                        tr.skip_field(sft, 1)
+                if si == 0:
+                    if nchild < 0:
+                        raise FormatError("Parquet root SchemaElement missing num_children")
+                else:
+                    if rep == 2 or nchild > 0:
+                        raise UnsupportedFeatureError("nested/repeated Parquet schemas are unsupported: '" + sname + "'")
+                    if phys < 0:
+                        raise UnsupportedFeatureError("Parquet group/nested column unsupported: '" + sname + "'")
+                    if linfo[0] == "DECIMAL":
+                        scale = int(linfo[5])
+                        prec = int(linfo[6])
+                    dt: DType = _resolve_leaf_dtype(
+                        phys, tlen, conv, has_conv, scale, prec,
+                        linfo[0], linfo[2], int(linfo[3]), linfo[4] == "1"
+                    )
+                    nullable: bool = (rep != 0)
+                    leaves.append(_ParquetSchemaLeaf(
+                        sname, phys, tlen, rep, conv, has_conv, scale, prec,
+                        linfo[0], linfo[1] == "1", linfo[2], int(linfo[3]), linfo[4] == "1",
+                        dt, nullable
+                    ))
+                si = si + 1
+        elif fid == 3 and ft == 6:
+            num_rows = tr.read_i64()
+            if num_rows < 0 or num_rows > lim.max_rows:
+                raise ResourceLimitError("Parquet num_rows out of bounds: " + str(num_rows))
+        elif fid == 4 and ft == 9:
+            rgh: list[int] = tr.read_list_begin()
+            if rgh[1] > lim.max_row_groups:
+                raise ResourceLimitError("Parquet row groups exceed max_row_groups")
+            ri: int = 0
+            while ri < rgh[1]:
+                rg_rows: int = 0
+                rg_cols: list[ParquetColumnChunkMeta] = []
+                lf_rg: int = 0
+                while True:
+                    fhr: list[int] = tr.read_field_begin(lf_rg)
+                    if fhr[1] == 0:
+                        break
+                    rfid: int = fhr[0]
+                    rft: int = fhr[1]
+                    lf_rg = rfid
+                    if rfid == 1 and rft == 9:
+                        ch: list[int] = tr.read_list_begin()
+                        ci: int = 0
+                        while ci < ch[1]:
+                            c_phys: int = 0
+                            c_codec: int = 0
+                            c_nvals: int = 0
+                            c_comp_sz: int = 0
+                            c_uncomp_sz: int = 0
+                            c_data_off: int = 0
+                            c_has_dict: bool = False
+                            c_dict_off: int = 0
+                            c_stats: ParquetColumnStats = ParquetColumnStats(False, 0, False, [], [])
+                            lf_cc: int = 0
+                            while True:
+                                fhc: list[int] = tr.read_field_begin(lf_cc)
+                                if fhc[1] == 0:
+                                    break
+                                lf_cc = fhc[0]
+                                if fhc[0] == 3 and fhc[1] == 12:
+                                    lf_cm: int = 0
+                                    while True:
+                                        fhm: list[int] = tr.read_field_begin(lf_cm)
+                                        if fhm[1] == 0:
+                                            break
+                                        mfid: int = fhm[0]
+                                        mft: int = fhm[1]
+                                        lf_cm = mfid
+                                        if mfid == 1 and mft == 5:
+                                            c_phys = tr.read_i32()
+                                        elif mfid == 4 and mft == 5:
+                                            c_codec = tr.read_i32()
+                                        elif mfid == 5 and mft == 6:
+                                            c_nvals = tr.read_i64()
+                                        elif mfid == 6 and mft == 6:
+                                            c_uncomp_sz = tr.read_i64()
+                                        elif mfid == 7 and mft == 6:
+                                            c_comp_sz = tr.read_i64()
+                                        elif mfid == 9 and mft == 6:
+                                            c_data_off = tr.read_i64()
+                                        elif mfid == 11 and mft == 6:
+                                            c_has_dict = True
+                                            c_dict_off = tr.read_i64()
+                                        elif mfid == 12 and mft == 12:
+                                            c_stats = _parse_statistics(tr, lim.max_page_bytes)
+                                        else:
+                                            tr.skip_field(mft, 2)
+                                else:
+                                    tr.skip_field(fhc[1], 1)
+                            cname: str = leaves[ci].name if ci < len(leaves) else ("col_" + str(ci))
+                            ctlen: int = leaves[ci].type_length if ci < len(leaves) else 0
+                            rg_cols.append(ParquetColumnChunkMeta(
+                                cname, c_phys, ctlen, c_codec, c_nvals,
+                                c_comp_sz, c_uncomp_sz, c_data_off,
+                                c_has_dict, c_dict_off, c_stats
+                            ))
+                            ci = ci + 1
+                    elif rfid == 3 and rft == 6:
+                        rg_rows = tr.read_i64()
+                    else:
+                        tr.skip_field(rft, 1)
+                rgs.append(ParquetRowGroupMeta(rg_rows, rg_cols))
+                ri = ri + 1
+        elif fid == 6 and ft == 8:
+            created_by = tr.read_str(4096)
+        elif fid == 8 and ft == 12:
+            raise UnsupportedFeatureError("encrypted Parquet metadata is unsupported")
+        else:
+            tr.skip_field(ft, 0)
+
+    fields: list[FrameField] = []
+    li: int = 0
+    while li < len(leaves):
+        fields.append(FrameField(leaves[li].name, leaves[li].dtype, leaves[li].nullable))
+        li = li + 1
+    return ParquetFileMeta(version, num_rows, FrameSchema(fields), created_by, rgs, leaves)
+
+# --- 7. Page Decompression, RLE/Bit-Packed Hybrid & Column Decoding ---
+
+def _decompress_page(
+    codec: int,
+    comp: list[u8],
+    uncomp_size: int,
+    lim: ParquetLimits,
+    ext_codec: ParquetExtCodec | None
+) -> list[u8]:
+    if uncomp_size < 0 or uncomp_size > lim.max_page_bytes:
+        raise ResourceLimitError("Parquet page uncompressed_size " + str(uncomp_size) + " exceeds limit")
+    if codec == 0:
+        if len(comp) != uncomp_size:
+            raise FormatError("uncompressed Parquet page size mismatch")
+        return comp
+    elif codec == 1:
+        dec: list[u8] = snappy_decompress(comp, lim.max_page_bytes, lim.max_compression_ratio)
+        if len(dec) != uncomp_size:
+            raise FormatError("Snappy page size mismatch: " + str(len(dec)) + " != " + str(uncomp_size))
+        return dec
+    elif codec == 2 or codec == 6:
+        if ext_codec == None:
+            cname: str = "GZIP" if codec == 2 else "ZSTD"
+            raise UnsupportedFeatureError("Parquet " + cname + " codec requires hosted ParquetExtCodec")
+        if uncomp_size > 4096 and float(uncomp_size) > float(len(comp) + 1) * lim.max_compression_ratio:
+            raise ResourceLimitError("Parquet page decompression ratio exceeds limit")
+        ext_c: ParquetExtCodec = ext_codec
+        dec2: list[u8] = ext_c.decompress(codec, comp, uncomp_size)
+        if len(dec2) != uncomp_size:
+            raise FormatError("decompressed Parquet page size mismatch")
+        return dec2
+    raise UnsupportedFeatureError("unsupported Parquet compression codec id: " + str(codec))
+
+def _decode_rle_hybrid(src: list[u8], start: int, end: int, bit_width: int, count: int) -> list[int]:
+    """Decodes Parquet RLE/bit-packed hybrid integers."""
+    out: list[int] = [0] * count
+    if count == 0:
+        return out
+    if bit_width == 0:
+        return out
+    if bit_width > 32:
+        raise UnsupportedFeatureError("Parquet RLE bit_width > 32 unsupported: " + str(bit_width))
+    pos: int = start
+    op: int = 0
+    byte_w: int = (bit_width + 7) // 8
+    mask: int = (1 << bit_width) - 1 if bit_width < 32 else 4294967295
+    while op < count:
+        if pos >= end:
+            raise FormatError("truncated RLE hybrid stream")
+        # Read varint header
+        hdr: int = 0
+        shift: int = 0
+        while True:
+            if pos >= end or shift >= 35:
+                raise FormatError("invalid RLE hybrid header varint")
+            b: int = int(src[pos])
+            pos = pos + 1
+            hdr = hdr | ((b & 127) << shift)
+            if (b & 128) == 0:
+                break
+            shift = shift + 7
+        if (hdr & 1) == 0:
+            run_len: int = hdr >> 1
+            if pos + byte_w > end:
+                raise FormatError("truncated RLE run value")
+            val: int = 0
+            k: int = 0
+            while k < byte_w:
+                val = val | (int(src[pos + k]) << (k * 8))
+                k = k + 1
+            pos = pos + byte_w
+            val = val & mask
+            r: int = 0
+            while r < run_len and op < count:
+                out[op] = val
+                op = op + 1
+                r = r + 1
+        else:
+            groups: int = hdr >> 1
+            total_vals: int = groups * 8
+            total_bytes: int = (total_vals * bit_width + 7) // 8
+            if pos + total_bytes > end:
+                raise FormatError("truncated bit-packed run")
+            bit_pos: int = 0
+            vi: int = 0
+            while vi < total_vals and op < count:
+                v2: int = 0
+                bi: int = 0
+                while bi < bit_width:
+                    abs_bit: int = bit_pos + bi
+                    byte_i: int = pos + (abs_bit >> 3)
+                    bit_i: int = abs_bit & 7
+                    if ((int(src[byte_i]) >> bit_i) & 1) != 0:
+                        v2 = v2 | (1 << bi)
+                    bi = bi + 1
+                out[op] = v2
+                op = op + 1
+                bit_pos = bit_pos + bit_width
+                vi = vi + 1
+            pos = pos + total_bytes
+    return out
+
+def _decode_dict_page_into(
+    dbytes: list[u8],
+    p_num_vals: int,
+    leaf: _ParquetSchemaLeaf,
+    dt_code: int,
+    dict_i: list[int],
+    dict_f: list[float],
+    dict_s: list[str],
+    dict_b: list[list[u8]],
+    dict_d: list[Decimal]
+) -> None:
+    dp: int = 0
+    di: int = 0
+    while di < p_num_vals:
+        if leaf.physical_type == 1:
+            dict_i.append(_read_i32_le(dbytes, dp))
+            dp = dp + 4
+        elif leaf.physical_type == 2:
+            if dt_code == 16:
+                dict_d.append(_decimal_from_be_twos(_slice_u8(dbytes, dp, 8), 0, 8, leaf.scale))
+            else:
+                dict_i.append(_read_i64_le(dbytes, dp))
+            dp = dp + 8
+        elif leaf.physical_type == 5:
+            dict_f.append(f64_from_ieee_bits(_read_u64_le(dbytes, dp)))
+            dp = dp + 8
+        elif leaf.physical_type == 6:
+            slen: int = _read_i32_le(dbytes, dp)
+            dp = dp + 4
+            if slen < 0 or dp + slen > len(dbytes):
+                raise FormatError("dictionary BYTE_ARRAY length out of bounds")
+            sb: list[u8] = _slice_u8(dbytes, dp, slen)
+            dp = dp + slen
+            if dt_code == 12:
+                dict_s.append(utf8_str_from_bytes(sb, 0, len(sb)))
+            else:
+                dict_b.append(sb)
+        elif leaf.physical_type == 7:
+            dict_d.append(_decimal_from_be_twos(dbytes, dp, leaf.type_length, leaf.scale))
+            dp = dp + leaf.type_length
+        di = di + 1
+
+def _decode_page_dict_indices(
+    val_bytes: list[u8],
+    vp: int,
+    p_num_vals: int,
+    n_valid: int,
+    row_cursor: int,
+    def_levels: list[int],
+    leaf: _ParquetSchemaLeaf,
+    dt_code: int,
+    dict_i: list[int],
+    dict_f: list[float],
+    dict_s: list[str],
+    dict_b: list[list[u8]],
+    dict_d: list[Decimal],
+    valid_flags: list[bool],
+    vals_i: list[int],
+    vals_u64: list[u64],
+    vals_f: list[float],
+    vals_s: list[str],
+    vals_bin: list[list[u8]],
+    vals_d: list[Decimal]
+) -> None:
+    if vp >= len(val_bytes):
+        if n_valid > 0:
+            raise FormatError("empty dictionary index stream for non-empty page")
+        return
+    bw: int = int(val_bytes[vp])
+    didxs: list[int] = _decode_rle_hybrid(val_bytes, vp + 1, len(val_bytes), bw, n_valid)
+    di_p: int = 0
+    ri: int = 0
+    while ri < p_num_vals:
+        out_idx: int = row_cursor + ri
+        if def_levels[ri] == 0:
+            valid_flags[out_idx] = False
+        else:
+            didx: int = didxs[di_p]
+            di_p = di_p + 1
+            if leaf.physical_type == 1 or (leaf.physical_type == 2 and dt_code != 16):
+                if didx < 0 or didx >= len(dict_i):
+                    raise FormatError("Parquet dict int index out of bounds")
+                if dt_code == 9:
+                    iv: int = dict_i[didx]
+                    all_ones2: u64 = (u64(4294967295) << 32) | u64(4294967295)
+                    vals_u64[out_idx] = u64(iv) if iv >= 0 else (all_ones2 ^ u64(-(iv + 1)))
+                elif dt_code == 8:
+                    iv32u: int = dict_i[didx]
+                    vals_i[out_idx] = iv32u if iv32u >= 0 else 4294967296 + iv32u
+                else:
+                    vals_i[out_idx] = dict_i[didx]
+            elif leaf.physical_type == 5:
+                if didx < 0 or didx >= len(dict_f):
+                    raise FormatError("Parquet dict float index out of bounds")
+                vals_f[out_idx] = dict_f[didx]
+            elif leaf.physical_type == 6 and dt_code == 12:
+                if didx < 0 or didx >= len(dict_s):
+                    raise FormatError("Parquet dict str index out of bounds")
+                vals_s[out_idx] = dict_s[didx]
+            elif leaf.physical_type == 6:
+                if didx < 0 or didx >= len(dict_b):
+                    raise FormatError("Parquet dict binary index out of bounds")
+                vals_bin[out_idx] = dict_b[didx]
+            elif dt_code == 16:
+                if didx < 0 or didx >= len(dict_d):
+                    raise FormatError("Parquet dict decimal index out of bounds")
+                vals_d[out_idx] = dict_d[didx]
+        ri = ri + 1
+
+def _decode_page_plain_values(
+    val_bytes: list[u8],
+    vp_in: int,
+    p_num_vals: int,
+    row_cursor: int,
+    def_levels: list[int],
+    leaf: _ParquetSchemaLeaf,
+    dt_code: int,
+    valid_flags: list[bool],
+    vals_b: list[bool],
+    vals_i: list[int],
+    vals_u64: list[u64],
+    vals_f: list[float],
+    vals_s: list[str],
+    vals_bin: list[list[u8]],
+    vals_d: list[Decimal]
+) -> None:
+    vp: int = vp_in
+    if leaf.physical_type == 0:
+        bit_i: int = 0
+        ri2: int = 0
+        while ri2 < p_num_vals:
+            out_idx2: int = row_cursor + ri2
+            if def_levels[ri2] == 0:
+                valid_flags[out_idx2] = False
+            else:
+                bidx: int = vp + (bit_i >> 3)
+                if bidx >= len(val_bytes):
+                    raise FormatError("truncated PLAIN Boolean buffer")
+                vals_b[out_idx2] = ((int(val_bytes[bidx]) >> (bit_i & 7)) & 1) != 0
+                bit_i = bit_i + 1
+            ri2 = ri2 + 1
+    elif leaf.physical_type == 1:
+        ri3: int = 0
+        while ri3 < p_num_vals:
+            out_idx3: int = row_cursor + ri3
+            if def_levels[ri3] == 0:
+                valid_flags[out_idx3] = False
+            else:
+                iv32: int = _read_i32_le(val_bytes, vp)
+                vp = vp + 4
+                if dt_code == 16:
+                    neg32: bool = iv32 < 0
+                    mag32: int = -iv32 if neg32 else iv32
+                    s32: str = str(mag32)
+                    while len(s32) <= leaf.scale:
+                        s32 = "0" + s32
+                    if leaf.scale > 0:
+                        split_p: int = len(s32) - leaf.scale
+                        s32 = s32[0:split_p] + "." + s32[split_p:len(s32)]
+                    if neg32:
+                        s32 = "-" + s32
+                    vals_d[out_idx3] = nox.decimal.parse(s32)
+                elif dt_code == 8:
+                    vals_i[out_idx3] = iv32 if iv32 >= 0 else 4294967296 + iv32
+                elif dt_code == 6:
+                    vals_i[out_idx3] = iv32 & 255
+                elif dt_code == 7:
+                    vals_i[out_idx3] = iv32 & 65535
+                else:
+                    vals_i[out_idx3] = iv32
+            ri3 = ri3 + 1
+    elif leaf.physical_type == 2:
+        ri4: int = 0
+        while ri4 < p_num_vals:
+            out_idx4: int = row_cursor + ri4
+            if def_levels[ri4] == 0:
+                valid_flags[out_idx4] = False
+            else:
+                if dt_code == 9:
+                    vals_u64[out_idx4] = _read_u64_le(val_bytes, vp)
+                else:
+                    vals_i[out_idx4] = _read_i64_le(val_bytes, vp)
+                vp = vp + 8
+            ri4 = ri4 + 1
+    elif leaf.physical_type == 5:
+        ri5: int = 0
+        while ri5 < p_num_vals:
+            out_idx5: int = row_cursor + ri5
+            if def_levels[ri5] == 0:
+                valid_flags[out_idx5] = False
+            else:
+                vals_f[out_idx5] = f64_from_ieee_bits(_read_u64_le(val_bytes, vp))
+                vp = vp + 8
+            ri5 = ri5 + 1
+    elif leaf.physical_type == 6:
+        ri6: int = 0
+        while ri6 < p_num_vals:
+            out_idx6: int = row_cursor + ri6
+            if def_levels[ri6] == 0:
+                valid_flags[out_idx6] = False
+            else:
+                blen: int = _read_i32_le(val_bytes, vp)
+                vp = vp + 4
+                if blen < 0 or vp + blen > len(val_bytes):
+                    raise FormatError("truncated PLAIN BYTE_ARRAY")
+                bb: list[u8] = _slice_u8(val_bytes, vp, blen)
+                vp = vp + blen
+                if dt_code == 12:
+                    vals_s[out_idx6] = utf8_str_from_bytes(bb, 0, len(bb))
+                else:
+                    vals_bin[out_idx6] = bb
+            ri6 = ri6 + 1
+    elif leaf.physical_type == 7:
+        ri7: int = 0
+        while ri7 < p_num_vals:
+            out_idx7: int = row_cursor + ri7
+            if def_levels[ri7] == 0:
+                valid_flags[out_idx7] = False
+            else:
+                vals_d[out_idx7] = _decimal_from_be_twos(val_bytes, vp, leaf.type_length, leaf.scale)
+                vp = vp + leaf.type_length
+            ri7 = ri7 + 1
+
+def _materialize_parquet_series(
+    leaf: _ParquetSchemaLeaf,
+    dt_code: int,
+    num_rows: int,
+    valid_flags: list[bool],
+    vals_b: list[bool],
+    vals_i: list[int],
+    vals_u64: list[u64],
+    vals_f: list[float],
+    vals_s: list[str],
+    vals_bin: list[list[u8]],
+    vals_d: list[Decimal]
+) -> Series:
+    if dt_code == 1:
+        return series_opt_bools(leaf.name, vals_b, valid_flags)
+    elif dt_code == 2 or dt_code == 3 or dt_code == 4 or dt_code == 5 or dt_code == 6 or dt_code == 7 or dt_code == 8 or dt_code == 14 or dt_code == 15 or dt_code == 18:
+        return series_opt_ints(leaf.name, vals_i, valid_flags, leaf.dtype)
+    elif dt_code == 9:
+        ub: UInt64ColumnBuilder = UInt64ColumnBuilder(num_rows)
+        ui: int = 0
+        while ui < num_rows:
+            if valid_flags[ui]:
+                ub.append_u64(vals_u64[ui])
+            else:
+                ub.append_null()
+            ui = ui + 1
+        return series_from_chunked(leaf.name, ChunkedArray(dtype_uint64(), [ub.finish()]))
+    elif dt_code == 11:
+        return series_opt_floats(leaf.name, vals_f, valid_flags)
+    elif dt_code == 12:
+        return series_opt_strs(leaf.name, vals_s, valid_flags)
+    elif dt_code == 13:
+        bb_b: BinaryColumnBuilder = BinaryColumnBuilder(num_rows)
+        bi2: int = 0
+        while bi2 < num_rows:
+            if valid_flags[bi2]:
+                bb_b.append_bytes(vals_bin[bi2])
+            else:
+                bb_b.append_null()
+            bi2 = bi2 + 1
+        return series_from_chunked(leaf.name, ChunkedArray(dtype_binary(), [bb_b.finish()]))
+    elif dt_code == 16:
+        db: DecimalColumnBuilder = DecimalColumnBuilder(leaf.dtype, num_rows)
+        di2: int = 0
+        while di2 < num_rows:
+            if valid_flags[di2]:
+                db.append_decimal(vals_d[di2])
+            else:
+                db.append_null()
+            di2 = di2 + 1
+        return series_from_chunked(leaf.name, ChunkedArray(leaf.dtype, [db.finish()]))
+    raise UnsupportedFeatureError("unsupported Parquet materialized dtype: " + leaf.dtype.name())
+
+def _decode_column_chunk(
+    raw: list[u8],
+    cc: ParquetColumnChunkMeta,
+    leaf: _ParquetSchemaLeaf,
+    num_rows: int,
+    lim: ParquetLimits,
+    ext_codec: ParquetExtCodec | None
+) -> Series:
+    start_off: int = cc.data_page_offset
+    if cc.has_dictionary_page and cc.dictionary_page_offset > 0 and cc.dictionary_page_offset < start_off:
+        start_off = cc.dictionary_page_offset
+    end_off: int = start_off + cc.total_compressed_size
+    if start_off < 0 or end_off > len(raw):
+        raise FormatError("Parquet column chunk offset/size out of bounds for '" + leaf.name + "'")
+
+    # Dictionary storage (populated if DictionaryPage is present)
+    has_dict: bool = False
+    dict_i: list[int] = []
+    dict_f: list[float] = []
+    dict_s: list[str] = []
+    dict_b: list[list[u8]] = []
+    dict_d: list[Decimal] = []
+
+    # Value accumulators across pages
+    valid_flags: list[bool] = [True] * num_rows
+    vals_i: list[int] = [0] * num_rows
+    vals_u64: list[u64] = [u64(0)] * num_rows
+    vals_f: list[float] = [0.0] * num_rows
+    vals_b: list[bool] = [False] * num_rows
+    vals_s: list[str] = [""] * num_rows
+    vals_bin: list[list[u8]] = []
+    vals_d: list[Decimal] = []
+    if leaf.dtype.id_code() == 13:
+        vi_b: int = 0
+        while vi_b < num_rows:
+            vals_bin.append([])
+            vi_b = vi_b + 1
+    if leaf.dtype.id_code() == 16:
+        z_dec: Decimal = nox.decimal.from_int(0)
+        vi_d: int = 0
+        while vi_d < num_rows:
+            vals_d.append(z_dec)
+            vi_d = vi_d + 1
+
+    pos: int = start_off
+    row_cursor: int = 0
+    dt_code: int = leaf.dtype.id_code()
+
+    while pos < end_off and row_cursor < num_rows:
+        tr: _TCompactReader = _TCompactReader(raw, pos, end_off, lim.max_depth)
+        ptype: int = 0
+        uncomp_sz: int = 0
+        comp_sz: int = 0
+        # V1 / V2 / Dict header fields
+        p_num_vals: int = 0
+        p_enc: int = 0
+        p_def_enc: int = 3
+        p_rep_enc: int = 3
+        v2_def_len: int = 0
+        v2_rep_len: int = 0
+        v2_is_comp: bool = True
+
+        lf: int = 0
+        while True:
+            fh: list[int] = tr.read_field_begin(lf)
+            if fh[1] == 0:
+                break
+            fid: int = fh[0]
+            ft: int = fh[1]
+            lf = fid
+            if fid == 1 and ft == 5:
+                ptype = tr.read_i32()
+            elif fid == 2 and ft == 5:
+                uncomp_sz = tr.read_i32()
+            elif fid == 3 and ft == 5:
+                comp_sz = tr.read_i32()
+            elif fid == 5 and ft == 12:
+                # DataPageHeader V1
+                lf1: int = 0
+                while True:
+                    f1: list[int] = tr.read_field_begin(lf1)
+                    if f1[1] == 0:
+                        break
+                    lf1 = f1[0]
+                    if f1[0] == 1 and f1[1] == 5:
+                        p_num_vals = tr.read_i32()
+                    elif f1[0] == 2 and f1[1] == 5:
+                        p_enc = tr.read_i32()
+                    elif f1[0] == 3 and f1[1] == 5:
+                        p_def_enc = tr.read_i32()
+                    elif f1[0] == 4 and f1[1] == 5:
+                        p_rep_enc = tr.read_i32()
+                    else:
+                        tr.skip_field(f1[1], 2)
+            elif fid == 7 and ft == 12:
+                # DictionaryPageHeader
+                lfd: int = 0
+                while True:
+                    fd: list[int] = tr.read_field_begin(lfd)
+                    if fd[1] == 0:
+                        break
+                    lfd = fd[0]
+                    if fd[0] == 1 and fd[1] == 5:
+                        p_num_vals = tr.read_i32()
+                    elif fd[0] == 2 and fd[1] == 5:
+                        p_enc = tr.read_i32()
+                    else:
+                        tr.skip_field(fd[1], 2)
+            elif fid == 8 and ft == 12:
+                # DataPageHeaderV2
+                lf2: int = 0
+                while True:
+                    f2: list[int] = tr.read_field_begin(lf2)
+                    if f2[1] == 0:
+                        break
+                    lf2 = f2[0]
+                    if f2[0] == 1 and f2[1] == 5:
+                        p_num_vals = tr.read_i32()
+                    elif f2[0] == 4 and f2[1] == 5:
+                        p_enc = tr.read_i32()
+                    elif f2[0] == 5 and f2[1] == 5:
+                        v2_def_len = tr.read_i32()
+                    elif f2[0] == 6 and f2[1] == 5:
+                        v2_rep_len = tr.read_i32()
+                    elif f2[0] == 7 and (f2[1] == 1 or f2[1] == 2):
+                        v2_is_comp = (f2[1] == 1)
+                    else:
+                        tr.skip_field(f2[1], 2)
+            else:
+                tr.skip_field(ft, 1)
+
+        pos = tr.pos
+        if comp_sz < 0 or pos + comp_sz > end_off:
+            raise FormatError("Parquet page compressed size out of bounds")
+
+        if ptype == 2:
+            if p_enc != 0 and p_enc != 2:
+                raise UnsupportedFeatureError("unsupported Parquet dictionary encoding: " + str(p_enc))
+            dbytes: list[u8] = _decompress_page(cc.codec, _slice_u8(raw, pos, comp_sz), uncomp_sz, lim, ext_codec)
+            pos = pos + comp_sz
+            has_dict = True
+            _decode_dict_page_into(dbytes, p_num_vals, leaf, dt_code, dict_i, dict_f, dict_s, dict_b, dict_d)
+            continue
+
+        if ptype != 0 and ptype != 3:
+            pos = pos + comp_sz
+            continue
+
+        # DataPage V1 (ptype == 0) or V2 (ptype == 3)
+        if p_num_vals < 0 or row_cursor + p_num_vals > num_rows:
+            raise FormatError("Parquet page num_values exceeds row_group num_rows")
+
+        val_bytes: list[u8] = []
+        vp: int = 0
+        def_levels: list[int] = []
+
+        if ptype == 0:
+            pbytes: list[u8] = _decompress_page(cc.codec, _slice_u8(raw, pos, comp_sz), uncomp_sz, lim, ext_codec)
+            pos = pos + comp_sz
+            if leaf.nullable:
+                if p_def_enc != 3:
+                    raise UnsupportedFeatureError("unsupported Parquet definition level encoding: " + str(p_def_enc))
+                rle_len: int = _read_i32_le(pbytes, 0)
+                if rle_len < 0 or 4 + rle_len > len(pbytes):
+                    raise FormatError("invalid Parquet V1 def-levels RLE length")
+                def_levels = _decode_rle_hybrid(pbytes, 4, 4 + rle_len, 1, p_num_vals)
+                vp = 4 + rle_len
+            else:
+                def_levels = [1] * p_num_vals
+            val_bytes = pbytes
+        else:
+            # DataPage V2
+            if v2_rep_len < 0 or v2_def_len < 0 or v2_rep_len + v2_def_len > comp_sz:
+                raise FormatError("invalid Parquet V2 level lengths")
+            if leaf.nullable:
+                def_levels = _decode_rle_hybrid(raw, pos + v2_rep_len, pos + v2_rep_len + v2_def_len, 1, p_num_vals)
+            else:
+                def_levels = [1] * p_num_vals
+            comp_val_off: int = pos + v2_rep_len + v2_def_len
+            comp_val_len: int = comp_sz - v2_rep_len - v2_def_len
+            uncomp_val_len: int = uncomp_sz - v2_rep_len - v2_def_len
+            val_bytes = _decompress_page(
+                cc.codec if v2_is_comp else 0,
+                _slice_u8(raw, comp_val_off, comp_val_len),
+                uncomp_val_len, lim, ext_codec
+            )
+            pos = pos + comp_sz
+            vp = 0
+
+        # Count non-nulls in page
+        n_valid: int = 0
+        j: int = 0
+        while j < p_num_vals:
+            if def_levels[j] == 1:
+                n_valid = n_valid + 1
+            j = j + 1
+
+        if p_enc == 8 or p_enc == 2:
+            if not has_dict:
+                raise FormatError("RLE_DICTIONARY page without prior DictionaryPage")
+            _decode_page_dict_indices(
+                val_bytes, vp, p_num_vals, n_valid, row_cursor, def_levels,
+                leaf, dt_code, dict_i, dict_f, dict_s, dict_b, dict_d,
+                valid_flags, vals_i, vals_u64, vals_f, vals_s, vals_bin, vals_d
+            )
+        elif p_enc == 0:
+            _decode_page_plain_values(
+                val_bytes, vp, p_num_vals, row_cursor, def_levels,
+                leaf, dt_code, valid_flags, vals_b, vals_i, vals_u64, vals_f, vals_s, vals_bin, vals_d
+            )
+        elif p_enc == 3 and leaf.physical_type == 0:
+            blen_rle: int = _read_i32_le(val_bytes, vp)
+            bints: list[int] = _decode_rle_hybrid(val_bytes, vp + 4, vp + 4 + blen_rle, 1, n_valid)
+            bi_p: int = 0
+            ri8: int = 0
+            while ri8 < p_num_vals:
+                out_idx8: int = row_cursor + ri8
+                if def_levels[ri8] == 0:
+                    valid_flags[out_idx8] = False
+                else:
+                    vals_b[out_idx8] = bints[bi_p] != 0
+                    bi_p = bi_p + 1
+                ri8 = ri8 + 1
+        else:
+            raise UnsupportedFeatureError("unsupported Parquet page encoding: " + str(p_enc))
+
+        row_cursor = row_cursor + p_num_vals
+
+    return _materialize_parquet_series(
+        leaf, dt_code, num_rows, valid_flags, vals_b, vals_i, vals_u64, vals_f, vals_s, vals_bin, vals_d
+    )
+
+# --- 8. Conservative NaN-Safe Row-Group Pruning & Projection Pushdown ---
+
+def _stats_float(b: list[u8]) -> float:
+    return f64_from_ieee_bits(_read_u64_le(b, 0))
+
+def _stats_i64(b: list[u8], phys: int, is_signed: bool) -> int:
+    if phys == 1:
+        if is_signed:
+            return _read_i32_le(b, 0)
+        return _read_u32_le(b, 0)
+    return _read_i64_le(b, 0)
+
+def _stats_u64(b: list[u8]) -> u64:
+    return _read_u64_le(b, 0)
+
+def _eval_rg_pruning(
+    expr: ColExpr,
+    rg: ParquetRowGroupMeta,
+    leaves: list[_ParquetSchemaLeaf],
+    name_to_idx: dict[str, int]
+) -> bool:
+    """Returns True if row group MAY contain matching rows; False ONLY if provably 0 rows match."""
+    k: str = expr.kind
+    op: str = expr.op
+    if k == "and":
+        return _eval_rg_pruning(expr.args[0], rg, leaves, name_to_idx) and _eval_rg_pruning(expr.args[1], rg, leaves, name_to_idx)
+    if k == "or":
+        return _eval_rg_pruning(expr.args[0], rg, leaves, name_to_idx) or _eval_rg_pruning(expr.args[1], rg, leaves, name_to_idx)
+
+    # Check single-column null / comparison predicates
+    if k == "is_null" or k == "is_not_null":
+        ch: ColExpr = expr.args[0]
+        if ch.kind != "col" or (ch.col_name not in name_to_idx):
+            return True
+        cidx: int = name_to_idx[ch.col_name]
+        st: ParquetColumnStats = rg.columns[cidx].stats
+        if not st.has_null_count:
+            return True
+        if k == "is_null" and st.null_count == 0:
+            return False
+        if k == "is_not_null" and st.null_count == rg.num_rows:
+            return False
+        return True
+
+    if k != "cmp":
+        return True
+    if op != "eq" and op != "lt" and op != "lte" and op != "le" and op != "gt" and op != "gte" and op != "ge":
+        return True
+
+    lhs: ColExpr = expr.args[0]
+    rhs: ColExpr = expr.args[1]
+    lhs_is_lit: bool = (lhs.kind == "lit_int" or lhs.kind == "lit_float" or lhs.kind == "lit_str")
+    rhs_is_lit: bool = (rhs.kind == "lit_int" or rhs.kind == "lit_float" or rhs.kind == "lit_str")
+    eff_op: str = op
+    if op == "lte":
+        eff_op = "le"
+    elif op == "gte":
+        eff_op = "ge"
+    if lhs.kind == "col" and rhs_is_lit:
+        pass
+    elif lhs_is_lit and rhs.kind == "col":
+        if eff_op == "lt":
+            eff_op = "gt"
+        elif eff_op == "le":
+            eff_op = "ge"
+        elif eff_op == "gt":
+            eff_op = "lt"
+        elif eff_op == "ge":
+            eff_op = "le"
+    else:
+        return True
+
+    ce: ColExpr = lhs if lhs.kind == "col" else rhs
+    le: ColExpr = rhs if lhs.kind == "col" else lhs
+    if ce.col_name not in name_to_idx:
+        return True
+    cidx2: int = name_to_idx[ce.col_name]
+    cc: ParquetColumnChunkMeta = rg.columns[cidx2]
+    st2: ParquetColumnStats = cc.stats
+    if not st2.has_min_max:
+        return True
+    leaf: _ParquetSchemaLeaf = leaves[cidx2]
+    dt_code: int = leaf.dtype.id_code()
+
+    # Integer / Date / DateTime (signed <= 64-bit)
+    if (dt_code == 2 or dt_code == 3 or dt_code == 4 or dt_code == 5 or dt_code == 6 or dt_code == 7 or dt_code == 8 or dt_code == 14 or dt_code == 15 or dt_code == 18) and le.target_dtype.id_code() == 5:
+        is_sig: bool = not (dt_code == 6 or dt_code == 7 or dt_code == 8)
+        smin: int = _stats_i64(st2.min_bytes, leaf.physical_type, is_sig)
+        smax: int = _stats_i64(st2.max_bytes, leaf.physical_type, is_sig)
+        lv: int = le.lit_i
+        if eff_op == "eq":
+            return lv >= smin and lv <= smax
+        elif eff_op == "lt":
+            return smin < lv
+        elif eff_op == "le":
+            return smin <= lv
+        elif eff_op == "gt":
+            return smax > lv
+        elif eff_op == "ge":
+            return smax >= lv
+        return True
+
+    # Float64 (never prune if NaN in stats or literal)
+    if dt_code == 11 and (le.target_dtype.id_code() == 11 or le.target_dtype.id_code() == 5):
+        fmin: float = _stats_float(st2.min_bytes)
+        fmax: float = _stats_float(st2.max_bytes)
+        flv: float = le.lit_f if le.target_dtype.id_code() == 11 else float(le.lit_i)
+        if is_nan(fmin) or is_nan(fmax) or is_nan(flv):
+            return True
+        if eff_op == "eq":
+            return flv >= fmin and flv <= fmax
+        elif eff_op == "lt":
+            return fmin < flv
+        elif eff_op == "le":
+            return fmin <= flv
+        elif eff_op == "gt":
+            return fmax > flv
+        elif eff_op == "ge":
+            return fmax >= flv
+        return True
+
+    # Utf8 (unsigned byte lexicographic order)
+    if dt_code == 12 and le.target_dtype.id_code() == 12:
+        lb: list[u8] = utf8_bytes_from_str(le.lit_s)
+        c_min: int = _cmp_unsigned_bytes(lb, st2.min_bytes)
+        c_max: int = _cmp_unsigned_bytes(lb, st2.max_bytes)
+        if eff_op == "eq":
+            return c_min >= 0 and c_max <= 0
+        elif eff_op == "lt":
+            return _cmp_unsigned_bytes(st2.min_bytes, lb) < 0
+        elif eff_op == "le":
+            return _cmp_unsigned_bytes(st2.min_bytes, lb) <= 0
+        elif eff_op == "gt":
+            return _cmp_unsigned_bytes(st2.max_bytes, lb) > 0
+        elif eff_op == "ge":
+            return _cmp_unsigned_bytes(st2.max_bytes, lb) >= 0
+        return True
+
+    return True
+
+def _collect_expr_cols(expr: ColExpr, seen: dict[str, bool], out: list[str]) -> None:
+    if expr.kind == "col":
+        if expr.col_name not in seen:
+            seen[expr.col_name] = True
+            out.append(expr.col_name)
+    i: int = 0
+    while i < len(expr.args):
+        _collect_expr_cols(expr.args[i], seen, out)
+        i = i + 1
+
+# --- 9. Streaming ParquetBatchReader & Full Table Decode ---
+
+class ParquetBatchReader:
+    _raw: list[u8]
+    _meta: ParquetFileMeta
+    _limits: ParquetLimits
+    _ext_codec: ParquetExtCodec | None
+    _opts: ParquetScanOptions
+    _rg_idx: int
+    _name_to_idx: dict[str, int]
+    _decode_idxs: list[int]
+    _out_cols: list[str]
+    _stats: ParquetScanStats
+    _closed: bool
+
+    def __init__(
+        self: ParquetBatchReader,
+        raw: list[u8],
+        pmeta: ParquetFileMeta,
+        opts: ParquetScanOptions,
+        lim: ParquetLimits,
+        ext_codec: ParquetExtCodec | None
+    ) -> None:
+        self._raw = raw
+        self._meta = pmeta
+        self._limits = lim
+        self._ext_codec = ext_codec
+        self._opts = opts
+        self._rg_idx = 0
+        self._closed = False
+        self._name_to_idx = {}
+        i: int = 0
+        while i < len(pmeta._leaves):
+            self._name_to_idx[pmeta._leaves[i].name] = i
+            i = i + 1
+
+        # Projection + filter pushdown column set
+        out_cols: list[str] = []
+        cols_opt: list[str] | None = opts.columns
+        if cols_opt != None:
+            req: list[str] = cols_opt
+            ri: int = 0
+            while ri < len(req):
+                if req[ri] not in self._name_to_idx:
+                    raise ColumnNotFoundError("Parquet column not found: '" + req[ri] + "'")
+                out_cols.append(req[ri])
+                ri = ri + 1
+        else:
+            li: int = 0
+            while li < len(pmeta._leaves):
+                out_cols.append(pmeta._leaves[li].name)
+                li = li + 1
+        self._out_cols = out_cols
+
+        dec_seen: dict[str, bool] = {}
+        dec_names: list[str] = []
+        oi: int = 0
+        while oi < len(out_cols):
+            if out_cols[oi] not in dec_seen:
+                dec_seen[out_cols[oi]] = True
+                dec_names.append(out_cols[oi])
+            oi = oi + 1
+        f_opt: ColExpr | None = opts.filter_expr
+        if f_opt != None:
+            _collect_expr_cols(f_opt, dec_seen, dec_names)
+        self._decode_idxs = []
+        di: int = 0
+        while di < len(dec_names):
+            if dec_names[di] not in self._name_to_idx:
+                raise ColumnNotFoundError("Parquet filter column not found: '" + dec_names[di] + "'")
+            self._decode_idxs.append(self._name_to_idx[dec_names[di]])
+            di = di + 1
+
+        self._stats = ParquetScanStats(len(pmeta.row_groups), 0, 0, 0, len(self._decode_idxs))
+
+    def has_next(self: ParquetBatchReader) -> bool:
+        return (not self._closed) and (self._rg_idx < len(self._meta.row_groups))
+
+    def stats(self: ParquetBatchReader) -> ParquetScanStats:
+        return self._stats
+
+    def meta(self: ParquetBatchReader) -> ParquetFileMeta:
+        return self._meta
+
+    def next_batch(self: ParquetBatchReader) -> BatchPullResult:
+        while self._rg_idx < len(self._meta.row_groups):
+            rg: ParquetRowGroupMeta = self._meta.row_groups[self._rg_idx]
+            self._rg_idx = self._rg_idx + 1
+            f_cur: ColExpr | None = self._opts.filter_expr
+            if self._opts.enable_pruning and f_cur != None:
+                if not _eval_rg_pruning(f_cur, rg, self._meta._leaves, self._name_to_idx):
+                    self._stats.row_groups_pruned = self._stats.row_groups_pruned + 1
+                    continue
+            self._stats.row_groups_read = self._stats.row_groups_read + 1
+            dec_series: list[Series] = []
+            dec_fields: list[FrameField] = []
+            ci: int = 0
+            while ci < len(self._decode_idxs):
+                cidx: int = self._decode_idxs[ci]
+                leaf: _ParquetSchemaLeaf = self._meta._leaves[cidx]
+                s: Series = _decode_column_chunk(
+                    self._raw, rg.columns[cidx], leaf, rg.num_rows,
+                    self._limits, self._ext_codec
+                )
+                dec_series.append(s)
+                dec_fields.append(FrameField(s.name(), s.dtype(), leaf.nullable))
+                ci = ci + 1
+            rt_dec: RelTable = RelTable(FrameSchema(dec_fields), dec_series, rg.num_rows)
+
+            f_cur2: ColExpr | None = self._opts.filter_expr
+            if f_cur2 != None:
+                mask: Series = eval_expr_columns(f_cur2, rt_dec.schema, rt_dec.cols, rt_dec.row_count)
+                idxs: list[int] = mask_to_selection_indices(mask)
+                if len(idxs) == 0:
+                    continue
+                filt_cols: list[Series] = []
+                fi: int = 0
+                while fi < len(rt_dec.cols):
+                    filt_cols.append(rt_dec.cols[fi].take(idxs))
+                    fi = fi + 1
+                rt_dec = RelTable(rt_dec.schema, filt_cols, len(idxs))
+
+            # Project requested output columns
+            proj_cols: list[Series] = []
+            proj_fields: list[FrameField] = []
+            pi: int = 0
+            while pi < len(self._out_cols):
+                oname: str = self._out_cols[pi]
+                s_idx: int = rt_dec.schema.index_of(oname)
+                ps: Series = rt_dec.cols[s_idx]
+                proj_cols.append(ps)
+                proj_fields.append(rt_dec.schema.field(oname))
+                pi = pi + 1
+            self._stats.rows_read = self._stats.rows_read + rt_dec.row_count
+            return BatchPullResult("batch", RecordBatch(FrameSchema(proj_fields), proj_cols, rt_dec.row_count))
+        self._closed = True
+        return BatchPullResult("eos", None)
+
+def open_parquet_batch_reader(
+    raw: list[u8],
+    opts: ParquetScanOptions | None = None,
+    limits: ParquetLimits | None = None,
+    ext_codec: ParquetExtCodec | None = None
+) -> ParquetBatchReader:
+    lim: ParquetLimits = ParquetLimits() if limits == None else limits
+    use_opts: ParquetScanOptions = ParquetScanOptions() if opts == None else opts
+    pmeta: ParquetFileMeta = decode_parquet_metadata(raw, lim)
+    return ParquetBatchReader(raw, pmeta, use_opts, lim, ext_codec)
+
+def decode_parquet_bytes(
+    raw: list[u8],
+    opts: ParquetScanOptions | None = None,
+    limits: ParquetLimits | None = None,
+    ext_codec: ParquetExtCodec | None = None
+) -> ParquetReadResult:
+    rdr: ParquetBatchReader = open_parquet_batch_reader(raw, opts, limits, ext_codec)
+    batches: list[RecordBatch] = []
+    while rdr.has_next():
+        pr: BatchPullResult = rdr.next_batch()
+        if pr.kind == "batch" and pr.batch != None:
+            b_ok: RecordBatch = pr.batch
+            batches.append(b_ok)
+    pmeta: ParquetFileMeta = rdr.meta()
+    use_cols: list[str] = rdr._out_cols
+    if len(batches) == 0:
+        empty_cols: list[Series] = []
+        empty_fields: list[FrameField] = []
+        i: int = 0
+        while i < len(use_cols):
+            leaf: _ParquetSchemaLeaf = pmeta._leaves[rdr._name_to_idx[use_cols[i]]]
+            empty_cols.append(series_all_null(leaf.name, leaf.dtype, 0))
+            empty_fields.append(FrameField(leaf.name, leaf.dtype, leaf.nullable))
+            i = i + 1
+        return ParquetReadResult(RelTable(FrameSchema(empty_fields), empty_cols, 0), rdr.stats(), pmeta)
+
+    ncols: int = len(use_cols)
+    out_cols: list[Series] = []
+    total_rows: int = 0
+    ci: int = 0
+    while ci < ncols:
+        acc: Series = batches[0].cols[ci]
+        bi: int = 1
+        while bi < len(batches):
+            acc = acc.concat(batches[bi].cols[ci])
+            bi = bi + 1
+        out_cols.append(acc)
+        if ci == 0:
+            total_rows = acc.len()
+        ci = ci + 1
+    return ParquetReadResult(RelTable(batches[0].schema, out_cols, total_rows), rdr.stats(), pmeta)
+
+# --- 10. Pure-Nox Parquet Writer (DataPage V1, RLE DefLevels, Safe Stats, Multi-RG) ---
+
+def _encode_rle_hybrid_ones(flags: list[bool]) -> list[u8]:
+    """Encodes boolean definition levels (0 or 1) using Parquet RLE/bit-packed hybrid (bit_width=1)."""
+    n: int = len(flags)
+    out: list[u8] = []
+    if n == 0:
+        return out
+    i: int = 0
+    while i < n:
+        v: bool = flags[i]
+        run: int = 1
+        while (i + run) < n and flags[i + run] == v and run < 1073741823:
+            run = run + 1
+        hdr: int = run << 1
+        cur: int = hdr
+        while cur >= 128:
+            out.append(u8((cur & 127) | 128))
+            cur = cur >> 7
+        out.append(u8(cur))
+        out.append(u8(1 if v else 0))
+        i = i + run
+    return out
+
+def _codec_id_from_name(c: str) -> int:
+    if c == "uncompressed":
+        return 0
+    if c == "snappy":
+        return 1
+    if c == "gzip":
+        return 2
+    if c == "zstd":
+        return 6
+    raise UnsupportedFeatureError("unsupported Parquet write codec: " + c)
+
+def _compress_page_payload(codec_id: int, raw: list[u8], ext_codec: ParquetExtCodec | None) -> list[u8]:
+    if codec_id == 0:
+        return raw
+    if codec_id == 1:
+        return snappy_compress(raw)
+    if codec_id == 2 or codec_id == 6:
+        if ext_codec == None:
+            cname: str = "GZIP" if codec_id == 2 else "ZSTD"
+            raise UnsupportedFeatureError("Parquet write codec " + cname + " requires hosted ParquetExtCodec")
+        ext_c: ParquetExtCodec = ext_codec
+        return ext_c.compress(codec_id, raw)
+    raise UnsupportedFeatureError("unsupported Parquet write codec id: " + str(codec_id))
+
+def _write_statistics_struct(tw: _TCompactWriter, st: ParquetColumnStats) -> None:
+    lf: int = 0
+    if st.has_null_count:
+        lf = tw.write_i64_field(lf, 3, st.null_count)
+    if st.has_min_max:
+        lf = tw.write_binary_field(lf, 5, st.max_bytes)
+        lf = tw.write_binary_field(lf, 6, st.min_bytes)
+    tw.write_stop()
+
+def _dtype_to_parquet_phys(dt: DType) -> int:
+    c: int = dt.id_code()
+    if c == 1:
+        return 0
+    if c == 2 or c == 3 or c == 4 or c == 6 or c == 7 or c == 8 or c == 14:
+        return 1
+    if c == 5 or c == 9 or c == 15 or c == 18:
+        return 2
+    if c == 11:
+        return 5
+    if c == 12 or c == 13 or c == 17:
+        return 6
+    if c == 16:
+        return 7
+    raise UnsupportedFeatureError("Parquet write unsupported for DType: " + dt.name())
+
+def _write_schema_element(tw: _TCompactWriter, f: FrameField, nullable: bool) -> None:
+    dt: DType = f.dtype()
+    c: int = dt.id_code()
+    phys: int = _dtype_to_parquet_phys(dt)
+    lf: int = 0
+    lf = tw.write_i32_field(lf, 1, phys)
+    if c == 16:
+        lf = tw.write_i32_field(lf, 2, 16) # FIXED_LEN_BYTE_ARRAY(16)
+    lf = tw.write_i32_field(lf, 3, 1 if nullable else 0)
+    lf = tw.write_str_field(lf, 4, f.name())
+    # ConvertedType + LogicalType for full PyArrow / DuckDB compatibility
+    if c == 12 or c == 17:
+        lf = tw.write_i32_field(lf, 6, 0) # UTF8
+    elif c == 2:
+        lf = tw.write_i32_field(lf, 6, 15) # INT_8
+    elif c == 3:
+        lf = tw.write_i32_field(lf, 6, 16) # INT_16
+    elif c == 4:
+        lf = tw.write_i32_field(lf, 6, 17) # INT_32
+    elif c == 6:
+        lf = tw.write_i32_field(lf, 6, 11) # UINT_8
+    elif c == 7:
+        lf = tw.write_i32_field(lf, 6, 12) # UINT_16
+    elif c == 8:
+        lf = tw.write_i32_field(lf, 6, 13) # UINT_32
+    elif c == 9:
+        lf = tw.write_i32_field(lf, 6, 14) # UINT_64
+    elif c == 14:
+        lf = tw.write_i32_field(lf, 6, 6)  # DATE
+    elif c == 15:
+        tu: str = dt.time_unit()
+        if tu == "ms":
+            lf = tw.write_i32_field(lf, 6, 9) # TIMESTAMP_MILLIS
+        elif tu == "us":
+            lf = tw.write_i32_field(lf, 6, 10) # TIMESTAMP_MICROS
+    elif c == 16:
+        lf = tw.write_i32_field(lf, 6, 5) # DECIMAL
+        lf = tw.write_i32_field(lf, 7, dt.scale())
+        lf = tw.write_i32_field(lf, 8, dt.precision())
+
+    # Modern LogicalType (field 10) for TIMESTAMP(ns) / STRING / DATE / INT / DECIMAL
+    if c == 12 or c == 17 or c == 14 or c == 15 or c == 16 or c == 2 or c == 3 or c == 6 or c == 7 or c == 8 or c == 9:
+        lf = tw.write_field_header(lf, 10, 12)
+        if c == 12 or c == 17:
+            _l1: int = tw.write_field_header(0, 1, 12)
+            tw.write_stop()
+        elif c == 14:
+            _l6: int = tw.write_field_header(0, 6, 12)
+            tw.write_stop()
+        elif c == 16:
+            _l5: int = tw.write_field_header(0, 5, 12)
+            _l5s: int = tw.write_i32_field(0, 1, dt.scale())
+            _l5p: int = tw.write_i32_field(_l5s, 2, dt.precision())
+            tw.write_stop()
+        elif c == 15:
+            _l8: int = tw.write_field_header(0, 8, 12)
+            l8_u: int = tw.write_bool_field(0, 1, True)
+            _l8_u2: int = tw.write_field_header(l8_u, 2, 12)
+            tu2: str = dt.time_unit()
+            if tu2 == "ns":
+                _lu: int = tw.write_field_header(0, 3, 12)
+                tw.write_stop()
+            elif tu2 == "us":
+                _lu2: int = tw.write_field_header(0, 2, 12)
+                tw.write_stop()
+            else:
+                _lu3: int = tw.write_field_header(0, 1, 12)
+                tw.write_stop()
+            tw.write_stop() # close TimeUnit
+            tw.write_stop() # close TimestampType
+        else:
+            _l10: int = tw.write_field_header(0, 10, 12)
+            bw: int = 8 if (c == 2 or c == 6) else (16 if (c == 3 or c == 7) else (32 if (c == 4 or c == 8) else 64))
+            is_s: bool = not (c == 6 or c == 7 or c == 8 or c == 9)
+            _l10a: int = tw.write_field_header(0, 1, 3)
+            tw.buf.append(u8(bw))
+            _l10b: int = tw.write_bool_field(_l10a, 2, is_s)
+            tw.write_stop()
+        tw.write_stop()
+    tw.write_stop()
+
+def encode_parquet_bytes(
+    rt: RelTable,
+    opts: ParquetWriteOptions | None = None,
+    ext_codec: ParquetExtCodec | None = None
+) -> list[u8]:
+    use_opts: ParquetWriteOptions = ParquetWriteOptions() if opts == None else opts
+    codec_id: int = _codec_id_from_name(use_opts.compression)
+    ncols: int = rt.schema.width()
+    nrows: int = rt.row_count
+    if ncols == 0:
+        raise SchemaError("cannot write 0-column Parquet table")
+
+    out: list[u8] = [u8(80), u8(65), u8(82), u8(49)] # "PAR1"
+    rg_metas: list[ParquetRowGroupMeta] = []
+
+    rg_start: int = 0
+    while rg_start < nrows or (nrows == 0 and len(rg_metas) == 0):
+        rg_end: int = rg_start + use_opts.row_group_rows
+        if rg_end > nrows:
+            rg_end = nrows
+        rg_rows: int = rg_end - rg_start
+        cc_metas: list[ParquetColumnChunkMeta] = []
+
+        ci: int = 0
+        while ci < ncols:
+            s: Series = rt.cols[ci]
+            dt: DType = s.dtype()
+            c: int = dt.id_code()
+            phys: int = _dtype_to_parquet_phys(dt)
+
+            data_page_offset: int = len(out)
+            val_payload: list[u8] = []
+            def_flags: list[bool] = [True] * rg_rows
+            null_cnt: int = 0
+
+            # Track stats safely
+            has_mm: bool = False
+            saw_nan: bool = False
+            min_i: int = 0
+            max_i: int = 0
+            min_u: u64 = u64(0)
+            max_u: u64 = u64(0)
+            min_f: float = 0.0
+            max_f: float = 0.0
+            min_b: list[u8] = []
+            max_b: list[u8] = []
+            bool_bits: list[bool] = []
+
+            ri: int = rg_start
+            while ri < rg_end:
+                lidx: int = ri - rg_start
+                if s.is_null(ri):
+                    def_flags[lidx] = False
+                    null_cnt = null_cnt + 1
+                else:
+                    if c == 1:
+                        bv: bool = s.get_bool(ri)
+                        bool_bits.append(bv)
+                    elif c == 2 or c == 3 or c == 4 or c == 6 or c == 7 or c == 8 or c == 14:
+                        iv: int = s.get_int(ri)
+                        _push_i32_le(val_payload, iv)
+                        if not has_mm:
+                            has_mm = True
+                            min_i = iv
+                            max_i = iv
+                        else:
+                            if iv < min_i:
+                                min_i = iv
+                            if iv > max_i:
+                                max_i = iv
+                    elif c == 9:
+                        uv: u64 = s.get_u64(ri)
+                        _push_u64_le(val_payload, uv)
+                        if not has_mm:
+                            has_mm = True
+                            min_u = uv
+                            max_u = uv
+                        else:
+                            if uv < min_u:
+                                min_u = uv
+                            if uv > max_u:
+                                max_u = uv
+                    elif c == 5 or c == 15 or c == 18:
+                        iv64: int = s.get_int(ri)
+                        _push_i64_le(val_payload, iv64)
+                        if not has_mm:
+                            has_mm = True
+                            min_i = iv64
+                            max_i = iv64
+                        else:
+                            if iv64 < min_i:
+                                min_i = iv64
+                            if iv64 > max_i:
+                                max_i = iv64
+                    elif c == 11:
+                        fv: float = s.get_float(ri)
+                        _push_u64_le(val_payload, f64_to_ieee_bits(fv))
+                        if is_nan(fv):
+                            saw_nan = True
+                        elif not has_mm:
+                            has_mm = True
+                            min_f = fv
+                            max_f = fv
+                        else:
+                            if fv < min_f:
+                                min_f = fv
+                            if fv > max_f:
+                                max_f = fv
+                    elif c == 12 or c == 17:
+                        sb: list[u8] = utf8_bytes_from_str(s.get_str(ri))
+                        _push_i32_le(val_payload, len(sb))
+                        _append_u8(val_payload, sb)
+                        if not has_mm:
+                            has_mm = True
+                            min_b = sb
+                            max_b = sb
+                        else:
+                            if _cmp_unsigned_bytes(sb, min_b) < 0:
+                                min_b = sb
+                            if _cmp_unsigned_bytes(sb, max_b) > 0:
+                                max_b = sb
+                    elif c == 13:
+                        bb: list[u8] = s.get_bytes(ri)
+                        _push_i32_le(val_payload, len(bb))
+                        _append_u8(val_payload, bb)
+                        if not has_mm:
+                            has_mm = True
+                            min_b = bb
+                            max_b = bb
+                        else:
+                            if _cmp_unsigned_bytes(bb, min_b) < 0:
+                                min_b = bb
+                            if _cmp_unsigned_bytes(bb, max_b) > 0:
+                                max_b = bb
+                    elif c == 16:
+                        db16: list[u8] = _decimal_to_be16(s.get_decimal(ri), dt.scale())
+                        _append_u8(val_payload, db16)
+                ri = ri + 1
+
+            if c == 1:
+                nbool: int = len(bool_bits)
+                nbytes_b: int = (nbool + 7) // 8
+                val_payload = [u8(0)] * nbytes_b
+                bi: int = 0
+                while bi < nbool:
+                    if bool_bits[bi]:
+                        val_payload[bi >> 3] = u8(int(val_payload[bi >> 3]) | (1 << (bi & 7)))
+                    bi = bi + 1
+
+            # Build uncompressed DataPage V1 payload: [4B LE rle_len][rle def levels][val_payload]
+            rle_def: list[u8] = _encode_rle_hybrid_ones(def_flags)
+            page_uncomp: list[u8] = []
+            _push_i32_le(page_uncomp, len(rle_def))
+            _append_u8(page_uncomp, rle_def)
+            _append_u8(page_uncomp, val_payload)
+
+            page_comp: list[u8] = _compress_page_payload(codec_id, page_uncomp, ext_codec)
+
+            # Build Statistics
+            st_min: list[u8] = []
+            st_max: list[u8] = []
+            emit_mm: bool = use_opts.write_statistics and has_mm and (not saw_nan)
+            if emit_mm:
+                if phys == 1:
+                    _push_i32_le(st_min, min_i)
+                    _push_i32_le(st_max, max_i)
+                elif phys == 2:
+                    if c == 9:
+                        _push_u64_le(st_min, min_u)
+                        _push_u64_le(st_max, max_u)
+                    else:
+                        _push_i64_le(st_min, min_i)
+                        _push_i64_le(st_max, max_i)
+                elif phys == 5:
+                    _push_u64_le(st_min, f64_to_ieee_bits(min_f))
+                    _push_u64_le(st_max, f64_to_ieee_bits(max_f))
+                elif phys == 6:
+                    st_min = min_b
+                    st_max = max_b
+                else:
+                    emit_mm = False
+
+            col_stats: ParquetColumnStats = ParquetColumnStats(
+                use_opts.write_statistics, null_cnt, emit_mm, st_min, st_max
+            )
+
+            # Write PageHeader
+            phw: _TCompactWriter = _TCompactWriter()
+            lf_ph: int = 0
+            lf_ph = phw.write_i32_field(lf_ph, 1, 0) # DATA_PAGE
+            lf_ph = phw.write_i32_field(lf_ph, 2, len(page_uncomp))
+            lf_ph = phw.write_i32_field(lf_ph, 3, len(page_comp))
+            lf_ph = phw.write_field_header(lf_ph, 5, 12) # DataPageHeader
+            lf_d1: int = 0
+            lf_d1 = phw.write_i32_field(lf_d1, 1, rg_rows)
+            lf_d1 = phw.write_i32_field(lf_d1, 2, 0) # PLAIN
+            lf_d1 = phw.write_i32_field(lf_d1, 3, 3) # RLE
+            lf_d1 = phw.write_i32_field(lf_d1, 4, 3) # RLE
+            if use_opts.write_statistics:
+                lf_d1 = phw.write_field_header(lf_d1, 5, 12)
+                _write_statistics_struct(phw, col_stats)
+            phw.write_stop()
+            phw.write_stop()
+
+            _append_u8(out, phw.buf)
+            _append_u8(out, page_comp)
+            total_comp_cc: int = len(phw.buf) + len(page_comp)
+            total_uncomp_cc: int = len(phw.buf) + len(page_uncomp)
+
+            cc_metas.append(ParquetColumnChunkMeta(
+                s.name(), phys, 16 if c == 16 else 0, codec_id, rg_rows,
+                total_comp_cc, total_uncomp_cc, data_page_offset, False, 0, col_stats
+            ))
+            ci = ci + 1
+
+        rg_metas.append(ParquetRowGroupMeta(rg_rows, cc_metas))
+        if nrows == 0:
+            break
+        rg_start = rg_end
+
+    # Write FileMetaData
+    fw: _TCompactWriter = _TCompactWriter()
+    lf_f: int = 0
+    lf_f = fw.write_i32_field(lf_f, 1, 2) # version = 2
+    # Schema list (root + ncols)
+    lf_f = fw.write_field_header(lf_f, 2, 9)
+    fw.write_list_header(12, ncols + 1)
+    # Root SchemaElement
+    _r0: int = fw.write_str_field(0, 4, "schema")
+    _r1: int = fw.write_i32_field(_r0, 5, ncols)
+    fw.write_stop()
+    si2: int = 0
+    while si2 < ncols:
+        _write_schema_element(fw, rt.schema.field(rt.cols[si2].name()), True)
+        si2 = si2 + 1
+
+    lf_f = fw.write_i64_field(lf_f, 3, nrows)
+    # RowGroups list
+    lf_f = fw.write_field_header(lf_f, 4, 9)
+    fw.write_list_header(12, len(rg_metas))
+    rgi: int = 0
+    while rgi < len(rg_metas):
+        rgm: ParquetRowGroupMeta = rg_metas[rgi]
+        lf_rgw: int = 0
+        lf_rgw = fw.write_field_header(lf_rgw, 1, 9)
+        fw.write_list_header(12, len(rgm.columns))
+        tot_rg_bytes: int = 0
+        cci: int = 0
+        while cci < len(rgm.columns):
+            ccm: ParquetColumnChunkMeta = rgm.columns[cci]
+            tot_rg_bytes = tot_rg_bytes + ccm.total_uncompressed_size
+            lf_cw: int = 0
+            lf_cw = fw.write_i64_field(lf_cw, 2, ccm.data_page_offset)
+            lf_cw = fw.write_field_header(lf_cw, 3, 12) # ColumnMetaData
+            lf_cmw: int = 0
+            lf_cmw = fw.write_i32_field(lf_cmw, 1, ccm.physical_type)
+            lf_cmw = fw.write_field_header(lf_cmw, 2, 9)
+            fw.write_list_header(5, 2)
+            fw.write_varint(_zz_encode_i32(0)) # PLAIN
+            fw.write_varint(_zz_encode_i32(3)) # RLE
+            lf_cmw = fw.write_field_header(lf_cmw, 3, 9)
+            fw.write_list_header(8, 1)
+            cname_b: list[u8] = utf8_bytes_from_str(ccm.name)
+            fw.write_varint(u64(len(cname_b)))
+            _append_u8(fw.buf, cname_b)
+            lf_cmw = fw.write_i32_field(lf_cmw, 4, ccm.codec)
+            lf_cmw = fw.write_i64_field(lf_cmw, 5, ccm.num_values)
+            lf_cmw = fw.write_i64_field(lf_cmw, 6, ccm.total_uncompressed_size)
+            lf_cmw = fw.write_i64_field(lf_cmw, 7, ccm.total_compressed_size)
+            lf_cmw = fw.write_i64_field(lf_cmw, 9, ccm.data_page_offset)
+            if use_opts.write_statistics:
+                lf_cmw = fw.write_field_header(lf_cmw, 12, 12)
+                _write_statistics_struct(fw, ccm.stats)
+            fw.write_stop()
+            fw.write_stop()
+            cci = cci + 1
+        lf_rgw = fw.write_i64_field(lf_rgw, 2, tot_rg_bytes)
+        lf_rgw = fw.write_i64_field(lf_rgw, 3, rgm.num_rows)
+        fw.write_stop()
+        rgi = rgi + 1
+
+    lf_f = fw.write_str_field(lf_f, 6, "atlas-pure-nox")
+    fw.write_stop()
+
+    flen_out: int = len(fw.buf)
+    _append_u8(out, fw.buf)
+    _push_i32_le(out, flen_out)
+    out.append(u8(80))
+    out.append(u8(65))
+    out.append(u8(82))
+    out.append(u8(49))
+    return out

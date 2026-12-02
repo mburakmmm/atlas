@@ -1,0 +1,1440 @@
+# df_array.nox — Expansion II typed physical columnar chunks, single-owner sealed builders,
+# bit-packed Bool, contiguous offsets+bytes Utf8/Binary, Categorical dictionary + remap, and ChunkedArray.
+# Pure Nox, 100% freestanding & wasm32-wasi portable (no per-cell Cell boxing in hot paths).
+
+__all__: list[str] = [
+    "default_chunk_rows", "default_chunk_bytes_budget",
+    "ColChunk", "ChunkedArray",
+    "IntColumnBuilder", "UInt64ColumnBuilder", "FloatColumnBuilder", "BoolColumnBuilder",
+    "Utf8ColumnBuilder", "BinaryColumnBuilder", "DecimalColumnBuilder", "CategoricalColumnBuilder",
+    "chunk_all_null", "chunk_from_ints", "chunk_from_u64s", "chunk_from_floats",
+    "chunk_from_bools", "chunk_from_strs", "chunk_from_decimals", "chunk_from_categorical"
+]
+
+import nox.decimal
+from nox.decimal import Decimal
+import nox.strings
+import errors
+from errors import DTypeError, ShapeError, TypeConversionError, MissingValueError, UnsupportedFeatureError
+import values
+from values import checked_add_int64
+
+def _abs_f(x: float) -> float:
+    if x < 0.0:
+        return -x
+    return x
+import df_types
+from df_types import (
+    DType, NullBitmap, NullBitmapBuilder, MemoryTracker,
+    checked_mul_nonneg, checked_add_nonneg, checked_slice_bounds,
+    validate_utf8_bytes, utf8_bytes_from_str, utf8_str_from_bytes,
+    dtype_null, dtype_bool, dtype_int8, dtype_int16, dtype_int32, dtype_int64,
+    dtype_uint8, dtype_uint16, dtype_uint32, dtype_uint64, dtype_float64,
+    dtype_utf8, dtype_binary, dtype_date, dtype_datetime, dtype_decimal, dtype_categorical,
+    bitmap_all_valid, bitmap_all_null
+)
+
+_DEF_CHUNK_ROWS: int = 65536
+_DEF_CHUNK_BYTES: int = 8388608
+
+def default_chunk_rows() -> int:
+    return _DEF_CHUNK_ROWS
+
+def default_chunk_bytes_budget() -> int:
+    return _DEF_CHUNK_BYTES
+
+# --- Integer Width Range Validation ---
+
+def _validate_int_width(dt: DType, v: int) -> None:
+    c: int = dt.id_code()
+    if c == 2:
+        if v < -128 or v > 127:
+            raise TypeConversionError("Int8 value out of range [-128..127]: " + str(v))
+    elif c == 3:
+        if v < -32768 or v > 32767:
+            raise TypeConversionError("Int16 value out of range [-32768..32767]: " + str(v))
+    elif c == 4:
+        if v < -2147483648 or v > 2147483647:
+            raise TypeConversionError("Int32 value out of range: " + str(v))
+    elif c == 6:
+        if v < 0 or v > 255:
+            raise TypeConversionError("UInt8 value out of range [0..255]: " + str(v))
+    elif c == 7:
+        if v < 0 or v > 65535:
+            raise TypeConversionError("UInt16 value out of range [0..65535]: " + str(v))
+    elif c == 8:
+        if v < 0 or v > 4294967295:
+            raise TypeConversionError("UInt32 value out of range [0..4294967295]: " + str(v))
+
+def _empty_u64s() -> list[u64]:
+    return []
+
+def _empty_bytes() -> list[u8]:
+    return []
+
+def _empty_decimals() -> list[Decimal]:
+    return []
+
+def _normalize_bool_words(words: list[int], length: int) -> list[int]:
+    if length <= 0 or len(words) == 0:
+        return []
+    nw: int = (length + 63) // 64
+    out: list[int] = words[0:nw]
+    rem: int = length % 64
+    if rem != 0:
+        out[nw - 1] = out[nw - 1] & ((1 << rem) - 1)
+    return out
+
+# --- 1. Physical Typed Column Chunk ---
+
+class ColChunk:
+    _dtype: DType
+    _len: int
+    _validity: NullBitmap
+    _ints: list[int]          # Int8..64, UInt8..32, Date, DateTime, bit-packed Bool words, or Categorical codes
+    _u64s: list[u64]          # UInt64 lossless unsigned storage
+    _floats: list[float]      # Float64 contiguous storage
+    _offsets: list[int]       # Utf8 / Binary monotonic non-negative offsets (len + 1)
+    _bytes: list[u8]          # Utf8 / Binary contiguous payload bytes
+    _decimals: list[Decimal]  # Lossless base-10 Decimal
+    _dict_vals: list[str]     # Categorical dictionary values
+
+    def __init__(
+        self: ColChunk,
+        dt: DType,
+        length: int,
+        validity: NullBitmap,
+        ints: list[int],
+        u64s: list[u64],
+        floats: list[float],
+        offsets: list[int],
+        payload: list[u8],
+        decimals: list[Decimal],
+        dict_vals: list[str]
+    ) -> None:
+        if not dt.is_supported_storage():
+            raise UnsupportedFeatureError("unsupported storage dtype: " + dt.name())
+        if length < 0:
+            raise ShapeError("ColChunk negative length")
+        if validity.len() != length:
+            raise ShapeError("ColChunk validity bitmap length mismatch")
+        pk: str = dt.physical_kind()
+        if pk == "int64" or pk == "categorical":
+            if len(ints) != length:
+                raise ShapeError("ColChunk int/code buffer length mismatch")
+        elif pk == "u64":
+            if len(u64s) != length:
+                raise ShapeError("ColChunk u64 buffer length mismatch")
+        elif pk == "float64":
+            if len(floats) != length:
+                raise ShapeError("ColChunk float64 buffer length mismatch")
+        elif pk == "bitpack":
+            need_w: int = (length + 63) // 64
+            if len(ints) < need_w:
+                raise ShapeError("ColChunk bool bitpack buffer too short")
+        elif pk == "utf8_offsets" or pk == "binary_offsets":
+            if len(offsets) != length + 1:
+                raise ShapeError("ColChunk offsets length must be length + 1")
+            if offsets[0] != 0 or offsets[length] != len(payload):
+                raise ShapeError("ColChunk offset bounds mismatch payload byte length")
+        elif pk == "decimal":
+            if len(decimals) != length:
+                raise ShapeError("ColChunk decimal buffer length mismatch")
+
+        self._dtype = dt
+        self._len = length
+        self._validity = validity
+        self._ints = ints
+        self._u64s = u64s
+        self._floats = floats
+        self._offsets = offsets
+        self._bytes = payload
+        self._decimals = decimals
+        self._dict_vals = dict_vals
+
+    def dtype(self: ColChunk) -> DType:
+        return self._dtype
+
+    def len(self: ColChunk) -> int:
+        return self._len
+
+    def null_count(self: ColChunk) -> int:
+        return self._validity.null_count()
+
+    def validity(self: ColChunk) -> NullBitmap:
+        return self._validity
+
+    def is_valid(self: ColChunk, idx: int) -> bool:
+        return self._validity.is_valid(idx)
+
+    def is_null(self: ColChunk, idx: int) -> bool:
+        return self._validity.is_null(idx)
+
+    def logical_bytes(self: ColChunk) -> int:
+        bm_b: int = checked_mul_nonneg(self._validity.word_count(), 8, "ColChunk.logical_bytes")
+        pk: str = self._dtype.physical_kind()
+        pay_b: int = 0
+        if pk == "int64":
+            bw: int = self._dtype.bit_width()
+            pay_b = checked_mul_nonneg(self._len, bw // 8, "ColChunk.logical_bytes")
+        elif pk == "u64" or pk == "float64":
+            pay_b = checked_mul_nonneg(self._len, 8, "ColChunk.logical_bytes")
+        elif pk == "bitpack":
+            pay_b = checked_mul_nonneg((self._len + 63) // 64, 8, "ColChunk.logical_bytes")
+        elif pk == "utf8_offsets" or pk == "binary_offsets":
+            off_b: int = checked_mul_nonneg(len(self._offsets), 8, "ColChunk.logical_bytes")
+            pay_b = checked_add_nonneg(off_b, len(self._bytes), "ColChunk.logical_bytes")
+        elif pk == "categorical":
+            code_b: int = checked_mul_nonneg(self._len, 4, "ColChunk.logical_bytes")
+            pay_b = checked_add_nonneg(code_b, checked_mul_nonneg(len(self._dict_vals), 16, "ColChunk.logical_bytes"), "ColChunk.logical_bytes")
+        elif pk == "decimal":
+            pay_b = checked_mul_nonneg(self._len, 32, "ColChunk.logical_bytes")
+        return checked_add_nonneg(bm_b, pay_b, "ColChunk.logical_bytes")
+
+    # --- Typed Scalar & Fast Readers ---
+
+    def _require_valid(self: ColChunk, idx: int) -> None:
+        if not self._validity.is_valid(idx):
+            raise MissingValueError("value at row index " + str(idx) + " is null")
+
+    def get_int(self: ColChunk, idx: int) -> int:
+        self._require_valid(idx)
+        pk: str = self._dtype.physical_kind()
+        if pk == "int64":
+            return self._ints[idx]
+        if pk == "u64":
+            uv: u64 = self._u64s[idx]
+            if uv > u64(9223372036854775807):
+                raise TypeConversionError("UInt64 value exceeds signed Int64 range at index " + str(idx))
+            return int(uv)
+        raise DTypeError("get_int called on non-integer chunk: " + self._dtype.name())
+
+    def get_u64(self: ColChunk, idx: int) -> u64:
+        self._require_valid(idx)
+        if self._dtype.physical_kind() == "u64":
+            return self._u64s[idx]
+        if self._dtype.is_integer():
+            v: int = self._ints[idx]
+            if v < 0:
+                raise TypeConversionError("negative integer cannot be read as u64")
+            return u64(v)
+        raise DTypeError("get_u64 called on non-integer chunk: " + self._dtype.name())
+
+    def get_float(self: ColChunk, idx: int) -> float:
+        self._require_valid(idx)
+        if self._dtype.physical_kind() == "float64":
+            return self._floats[idx]
+        if self._dtype.physical_kind() == "int64":
+            return float(self._ints[idx])
+        if self._dtype.physical_kind() == "u64":
+            return float(self._u64s[idx])
+        if self._dtype.physical_kind() == "decimal":
+            return self._decimals[idx].to_float()
+        raise DTypeError("get_float called on non-numeric chunk: " + self._dtype.name())
+
+    def get_bool(self: ColChunk, idx: int) -> bool:
+        self._require_valid(idx)
+        if self._dtype.id_code() != 1:
+            raise DTypeError("get_bool called on non-Bool chunk: " + self._dtype.name())
+        return ((self._ints[idx // 64] >> (idx % 64)) & 1) == 1
+
+    def get_str(self: ColChunk, idx: int) -> str:
+        self._require_valid(idx)
+        pk: str = self._dtype.physical_kind()
+        if pk == "utf8_offsets":
+            s_off: int = self._offsets[idx]
+            e_off: int = self._offsets[idx + 1]
+            return utf8_str_from_bytes(self._bytes, s_off, e_off)
+        if pk == "categorical":
+            code: int = self._ints[idx]
+            return self._dict_vals[code]
+        raise DTypeError("get_str called on non-Utf8/Categorical chunk: " + self._dtype.name())
+
+    def get_bytes(self: ColChunk, idx: int) -> list[u8]:
+        self._require_valid(idx)
+        pk: str = self._dtype.physical_kind()
+        if pk != "binary_offsets" and pk != "utf8_offsets":
+            raise DTypeError("get_bytes requires Binary or Utf8 chunk")
+        s_off: int = self._offsets[idx]
+        e_off: int = self._offsets[idx + 1]
+        return self._bytes[s_off:e_off]
+
+    def get_decimal(self: ColChunk, idx: int) -> Decimal:
+        self._require_valid(idx)
+        if self._dtype.physical_kind() != "decimal":
+            raise DTypeError("get_decimal called on non-Decimal chunk: " + self._dtype.name())
+        return self._decimals[idx]
+
+    def categorical_code(self: ColChunk, idx: int) -> int:
+        self._require_valid(idx)
+        if self._dtype.physical_kind() != "categorical":
+            raise DTypeError("categorical_code requires Categorical chunk")
+        return self._ints[idx]
+
+    def categorical_dict(self: ColChunk) -> list[str]:
+        if self._dtype.physical_kind() != "categorical":
+            raise DTypeError("categorical_dict requires Categorical chunk")
+        return self._dict_vals[0:len(self._dict_vals)]
+
+    # Fast dense internal accessors for zero-Cell numeric aggregations/kernels
+    def raw_ints_unsafe(self: ColChunk) -> list[int]:
+        return self._ints
+
+    def raw_floats_unsafe(self: ColChunk) -> list[float]:
+        return self._floats
+
+    def sum_int_chunk(self: ColChunk) -> int:
+        """Zero-Cell tight loop int64 sum with checked overflow and null skip."""
+        if not self._dtype.is_signed_int() and not (self._dtype.is_unsigned_int() and self._dtype.id_code() != 9):
+            raise DTypeError("sum_int_chunk requires signed/<=32-bit unsigned int chunk")
+        n: int = self._len
+        acc: int = 0
+        i: int = 0
+        if self._validity.all_valid_fast():
+            while i < n:
+                acc = values.checked_add_int64(acc, self._ints[i], "ColChunk.sum_int_chunk")
+                i = i + 1
+            return acc
+        while i < n:
+            if self._validity.is_valid(i):
+                acc = values.checked_add_int64(acc, self._ints[i], "ColChunk.sum_int_chunk")
+            i = i + 1
+        return acc
+
+    def sum_float_chunk(self: ColChunk) -> float:
+        """Zero-Cell compensated Neumaier summation over contiguous list[float]."""
+        if self._dtype.physical_kind() != "float64":
+            raise DTypeError("sum_float_chunk requires Float64 chunk")
+        n: int = self._len
+        total: float = 0.0
+        comp: float = 0.0
+        i: int = 0
+        if self._validity.all_valid_fast():
+            while i < n:
+                x: float = self._floats[i]
+                t: float = total + x
+                if _abs_f(total) >= _abs_f(x):
+                    comp = comp + ((total - t) + x)
+                else:
+                    comp = comp + ((x - t) + total)
+                total = t
+                i = i + 1
+            return total + comp
+        while i < n:
+            if self._validity.is_valid(i):
+                x2: float = self._floats[i]
+                t2: float = total + x2
+                if _abs_f(total) >= _abs_f(x2):
+                    comp = comp + ((total - t2) + x2)
+                else:
+                    comp = comp + ((x2 - t2) + total)
+                total = t2
+            i = i + 1
+        return total + comp
+
+    def slice(self: ColChunk, offset: int, length: int) -> ColChunk:
+        end: int = checked_slice_bounds(self._len, offset, length, "ColChunk.slice")
+        if length == 0:
+            return chunk_all_null(self._dtype, 0)
+        if offset == 0 and length == self._len:
+            return self
+        sub_bm: NullBitmap = self._validity.slice(offset, length)
+        pk: str = self._dtype.physical_kind()
+        if pk == "null":
+            return ColChunk(self._dtype, length, sub_bm, [], _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+        if pk == "int64":
+            return ColChunk(self._dtype, length, sub_bm, self._ints[offset:end], _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+        if pk == "categorical":
+            return ColChunk(self._dtype, length, sub_bm, self._ints[offset:end], _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), self._dict_vals[0:len(self._dict_vals)])
+        if pk == "u64":
+            return ColChunk(self._dtype, length, sub_bm, [], self._u64s[offset:end], [], [], _empty_bytes(), _empty_decimals(), [])
+        if pk == "float64":
+            return ColChunk(self._dtype, length, sub_bm, [], _empty_u64s(), self._floats[offset:end], [], _empty_bytes(), _empty_decimals(), [])
+        if pk == "decimal":
+            return ColChunk(self._dtype, length, sub_bm, [], _empty_u64s(), [], [], _empty_bytes(), self._decimals[offset:end], [])
+        if pk == "bitpack":
+            nw: int = (length + 63) // 64
+            words: list[int] = [0] * nw
+            i: int = 0
+            while i < length:
+                src: int = offset + i
+                if ((self._ints[src // 64] >> (src % 64)) & 1) == 1:
+                    wi: int = i // 64
+                    words[wi] = words[wi] | (1 << (i % 64))
+                i = i + 1
+            return ColChunk(self._dtype, length, sub_bm, words, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+        # utf8_offsets / binary_offsets
+        base_b: int = self._offsets[offset]
+        end_b: int = self._offsets[end]
+        sub_bytes: list[u8] = self._bytes[base_b:end_b]
+        sub_offs: list[int] = []
+        j: int = offset
+        while j <= end:
+            sub_offs.append(self._offsets[j] - base_b)
+            j = j + 1
+        return ColChunk(self._dtype, length, sub_bm, [], _empty_u64s(), [], sub_offs, sub_bytes, _empty_decimals(), [])
+
+    def deep_clone_slice(self: ColChunk, offset: int, length: int, dt_copy: DType) -> ColChunk:
+        """Isolated slice clone that NEVER aliases parent chunk buffers (even at offset=0, length=len)."""
+        end: int = checked_slice_bounds(self._len, offset, length, "ColChunk.deep_clone_slice")
+        if length == 0:
+            return chunk_all_null(dt_copy, 0)
+        sub_bm: NullBitmap = self._validity.slice(offset, length)
+        pk: str = dt_copy.physical_kind()
+        if pk == "null":
+            return ColChunk(dt_copy, length, sub_bm, [], _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+        if pk == "int64":
+            return ColChunk(dt_copy, length, sub_bm, self._ints[offset:end], _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+        if pk == "categorical":
+            return ColChunk(dt_copy, length, sub_bm, self._ints[offset:end], _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), self._dict_vals[0:len(self._dict_vals)])
+        if pk == "u64":
+            return ColChunk(dt_copy, length, sub_bm, [], self._u64s[offset:end], [], [], _empty_bytes(), _empty_decimals(), [])
+        if pk == "float64":
+            return ColChunk(dt_copy, length, sub_bm, [], _empty_u64s(), self._floats[offset:end], [], _empty_bytes(), _empty_decimals(), [])
+        if pk == "decimal":
+            return ColChunk(dt_copy, length, sub_bm, [], _empty_u64s(), [], [], _empty_bytes(), self._decimals[offset:end], [])
+        if pk == "bitpack":
+            nw: int = (length + 63) // 64
+            words: list[int] = [0] * nw
+            i: int = 0
+            while i < length:
+                src: int = offset + i
+                if ((self._ints[src // 64] >> (src % 64)) & 1) == 1:
+                    wi: int = i // 64
+                    words[wi] = words[wi] | (1 << (i % 64))
+                i = i + 1
+            return ColChunk(dt_copy, length, sub_bm, words, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+        base_b: int = self._offsets[offset]
+        end_b: int = self._offsets[end]
+        sub_bytes: list[u8] = self._bytes[base_b:end_b]
+        sub_offs: list[int] = [0] * (length + 1)
+        j: int = 0
+        while j <= length:
+            sub_offs[j] = self._offsets[offset + j] - base_b
+            j = j + 1
+        return ColChunk(dt_copy, length, sub_bm, [], _empty_u64s(), [], sub_offs, sub_bytes, _empty_decimals(), [])
+
+# --- 2. Sealed Single-Owner Column Builders ---
+
+class IntColumnBuilder:
+    _dtype: DType
+    _data: list[int]
+    _bm: NullBitmapBuilder
+    _sealed: bool
+
+    def __init__(self: IntColumnBuilder, dt: DType, capacity_hint: int = 0) -> None:
+        if dt.physical_kind() != "int64":
+            raise DTypeError("IntColumnBuilder requires int64/width/Date/DateTime DType, got: " + dt.name())
+        if capacity_hint < 0:
+            raise DTypeError("negative capacity_hint")
+        self._dtype = dt
+        self._data = [0] * capacity_hint
+        self._bm = NullBitmapBuilder(capacity_hint)
+        self._sealed = False
+
+    def _grow_if_needed(self: IntColumnBuilder, idx: int) -> None:
+        if self._sealed:
+            raise DTypeError("IntColumnBuilder already finished")
+        if idx >= len(self._data):
+            dref: list[int] = self._data
+            dref.append(0)
+            self._data = dref
+
+    def append_int(self: IntColumnBuilder, v: int) -> None:
+        idx: int = self._bm.len()
+        self._grow_if_needed(idx)
+        _validate_int_width(self._dtype, v)
+        dref: list[int] = self._data
+        dref[idx] = v
+        self._data = dref
+        self._bm.append_valid()
+
+    def append_null(self: IntColumnBuilder) -> None:
+        idx: int = self._bm.len()
+        self._grow_if_needed(idx)
+        self._bm.append_null()
+
+    def finish(self: IntColumnBuilder) -> ColChunk:
+        if self._sealed:
+            raise DTypeError("IntColumnBuilder already finished")
+        self._sealed = True
+        n: int = self._bm.len()
+        bm: NullBitmap = self._bm.finish()
+        return ColChunk(self._dtype, n, bm, self._data[0:n], _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+
+class UInt64ColumnBuilder:
+    _data: list[u64]
+    _bm: NullBitmapBuilder
+    _sealed: bool
+
+    def __init__(self: UInt64ColumnBuilder, capacity_hint: int = 0) -> None:
+        if capacity_hint < 0:
+            raise DTypeError("negative capacity_hint")
+        self._data = [u64(0)] * capacity_hint
+        self._bm = NullBitmapBuilder(capacity_hint)
+        self._sealed = False
+
+    def _grow_if_needed(self: UInt64ColumnBuilder, idx: int) -> None:
+        if self._sealed:
+            raise DTypeError("UInt64ColumnBuilder already finished")
+        if idx >= len(self._data):
+            dref: list[u64] = self._data
+            dref.append(u64(0))
+            self._data = dref
+
+    def append_u64(self: UInt64ColumnBuilder, v: u64) -> None:
+        idx: int = self._bm.len()
+        self._grow_if_needed(idx)
+        dref: list[u64] = self._data
+        dref[idx] = v
+        self._data = dref
+        self._bm.append_valid()
+
+    def append_null(self: UInt64ColumnBuilder) -> None:
+        idx: int = self._bm.len()
+        self._grow_if_needed(idx)
+        self._bm.append_null()
+
+    def finish(self: UInt64ColumnBuilder) -> ColChunk:
+        if self._sealed:
+            raise DTypeError("UInt64ColumnBuilder already finished")
+        self._sealed = True
+        n: int = self._bm.len()
+        return ColChunk(dtype_uint64(), n, self._bm.finish(), [], self._data[0:n], [], [], _empty_bytes(), _empty_decimals(), [])
+
+class FloatColumnBuilder:
+    _data: list[float]
+    _bm: NullBitmapBuilder
+    _sealed: bool
+
+    def __init__(self: FloatColumnBuilder, capacity_hint: int = 0) -> None:
+        if capacity_hint < 0:
+            raise DTypeError("negative capacity_hint")
+        self._data = [0.0] * capacity_hint
+        self._bm = NullBitmapBuilder(capacity_hint)
+        self._sealed = False
+
+    def _grow_if_needed(self: FloatColumnBuilder, idx: int) -> None:
+        if self._sealed:
+            raise DTypeError("FloatColumnBuilder already finished")
+        if idx >= len(self._data):
+            dref: list[float] = self._data
+            dref.append(0.0)
+            self._data = dref
+
+    def append_float(self: FloatColumnBuilder, v: float) -> None:
+        idx: int = self._bm.len()
+        self._grow_if_needed(idx)
+        dref: list[float] = self._data
+        dref[idx] = v
+        self._data = dref
+        self._bm.append_valid()
+
+    def append_null(self: FloatColumnBuilder) -> None:
+        idx: int = self._bm.len()
+        self._grow_if_needed(idx)
+        self._bm.append_null()
+
+    def finish(self: FloatColumnBuilder) -> ColChunk:
+        if self._sealed:
+            raise DTypeError("FloatColumnBuilder already finished")
+        self._sealed = True
+        n: int = self._bm.len()
+        return ColChunk(dtype_float64(), n, self._bm.finish(), [], _empty_u64s(), self._data[0:n], [], _empty_bytes(), _empty_decimals(), [])
+
+class BoolColumnBuilder:
+    _words: list[int]
+    _bm: NullBitmapBuilder
+    _sealed: bool
+
+    def __init__(self: BoolColumnBuilder, capacity_hint: int = 0) -> None:
+        if capacity_hint < 0:
+            raise DTypeError("negative capacity_hint")
+        nw: int = (capacity_hint + 63) // 64
+        self._words = [0] * nw
+        self._bm = NullBitmapBuilder(capacity_hint)
+        self._sealed = False
+
+    def _ensure_word(self: BoolColumnBuilder, idx: int) -> None:
+        if self._sealed:
+            raise DTypeError("BoolColumnBuilder already finished")
+        wi: int = idx // 64
+        if wi >= len(self._words):
+            wref: list[int] = self._words
+            wref.append(0)
+            self._words = wref
+
+    def append_bool(self: BoolColumnBuilder, v: bool) -> None:
+        idx: int = self._bm.len()
+        self._ensure_word(idx)
+        if v:
+            wi: int = idx // 64
+            wref: list[int] = self._words
+            wref[wi] = wref[wi] | (1 << (idx % 64))
+            self._words = wref
+        self._bm.append_valid()
+
+    def append_null(self: BoolColumnBuilder) -> None:
+        idx: int = self._bm.len()
+        self._ensure_word(idx)
+        self._bm.append_null()
+
+    def finish(self: BoolColumnBuilder) -> ColChunk:
+        if self._sealed:
+            raise DTypeError("BoolColumnBuilder already finished")
+        self._sealed = True
+        n: int = self._bm.len()
+        words: list[int] = _normalize_bool_words(self._words, n)
+        return ColChunk(dtype_bool(), n, self._bm.finish(), words, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+
+class Utf8ColumnBuilder:
+    _offsets: list[int]
+    _bytes: list[u8]
+    _bm: NullBitmapBuilder
+    _replace_invalid: bool
+    _sealed: bool
+
+    def __init__(self: Utf8ColumnBuilder, capacity_hint: int = 0, replace_invalid: bool = False) -> None:
+        self._offsets = [0]
+        self._bytes = []
+        self._bm = NullBitmapBuilder(capacity_hint)
+        self._replace_invalid = replace_invalid
+        self._sealed = False
+
+    def append_str(self: Utf8ColumnBuilder, s: str) -> None:
+        if self._sealed:
+            raise DTypeError("Utf8ColumnBuilder already finished")
+        bs: list[u8] = utf8_bytes_from_str(s, self._replace_invalid)
+        bref: list[u8] = self._bytes
+        i: int = 0
+        bn: int = len(bs)
+        while i < bn:
+            bref.append(bs[i])
+            i = i + 1
+        self._bytes = bref
+        oref: list[int] = self._offsets
+        oref.append(len(bref))
+        self._offsets = oref
+        self._bm.append_valid()
+
+    def append_null(self: Utf8ColumnBuilder) -> None:
+        if self._sealed:
+            raise DTypeError("Utf8ColumnBuilder already finished")
+        oref: list[int] = self._offsets
+        oref.append(len(self._bytes))
+        self._offsets = oref
+        self._bm.append_null()
+
+    def finish(self: Utf8ColumnBuilder) -> ColChunk:
+        if self._sealed:
+            raise DTypeError("Utf8ColumnBuilder already finished")
+        self._sealed = True
+        n: int = self._bm.len()
+        return ColChunk(dtype_utf8(), n, self._bm.finish(), [], _empty_u64s(), [], self._offsets, self._bytes, _empty_decimals(), [])
+
+class BinaryColumnBuilder:
+    _offsets: list[int]
+    _bytes: list[u8]
+    _bm: NullBitmapBuilder
+    _sealed: bool
+
+    def __init__(self: BinaryColumnBuilder, capacity_hint: int = 0) -> None:
+        self._offsets = [0]
+        self._bytes = []
+        self._bm = NullBitmapBuilder(capacity_hint)
+        self._sealed = False
+
+    def append_bytes(self: BinaryColumnBuilder, raw: list[u8]) -> None:
+        if self._sealed:
+            raise DTypeError("BinaryColumnBuilder already finished")
+        bref: list[u8] = self._bytes
+        i: int = 0
+        n: int = len(raw)
+        while i < n:
+            bref.append(raw[i])
+            i = i + 1
+        self._bytes = bref
+        oref: list[int] = self._offsets
+        oref.append(len(bref))
+        self._offsets = oref
+        self._bm.append_valid()
+
+    def append_null(self: BinaryColumnBuilder) -> None:
+        if self._sealed:
+            raise DTypeError("BinaryColumnBuilder already finished")
+        oref: list[int] = self._offsets
+        oref.append(len(self._bytes))
+        self._offsets = oref
+        self._bm.append_null()
+
+    def finish(self: BinaryColumnBuilder) -> ColChunk:
+        if self._sealed:
+            raise DTypeError("BinaryColumnBuilder already finished")
+        self._sealed = True
+        n: int = self._bm.len()
+        return ColChunk(dtype_binary(), n, self._bm.finish(), [], _empty_u64s(), [], self._offsets, self._bytes, _empty_decimals(), [])
+
+class DecimalColumnBuilder:
+    _dtype: DType
+    _data: list[Decimal]
+    _bm: NullBitmapBuilder
+    _sealed: bool
+
+    def __init__(self: DecimalColumnBuilder, dt: DType, capacity_hint: int = 0) -> None:
+        if dt.physical_kind() != "decimal":
+            raise DTypeError("DecimalColumnBuilder requires Decimal DType")
+        self._dtype = dt
+        self._data = []
+        self._bm = NullBitmapBuilder(capacity_hint)
+        self._sealed = False
+
+    def append_decimal(self: DecimalColumnBuilder, d: Decimal) -> None:
+        if self._sealed:
+            raise DTypeError("DecimalColumnBuilder already finished")
+        dref: list[Decimal] = self._data
+        dref.append(d)
+        self._data = dref
+        self._bm.append_valid()
+
+    def append_null(self: DecimalColumnBuilder) -> None:
+        if self._sealed:
+            raise DTypeError("DecimalColumnBuilder already finished")
+        dref: list[Decimal] = self._data
+        dref.append(nox.decimal.from_int(0))
+        self._data = dref
+        self._bm.append_null()
+
+    def finish(self: DecimalColumnBuilder) -> ColChunk:
+        if self._sealed:
+            raise DTypeError("DecimalColumnBuilder already finished")
+        self._sealed = True
+        n: int = self._bm.len()
+        return ColChunk(self._dtype, n, self._bm.finish(), [], _empty_u64s(), [], [], _empty_bytes(), self._data, [])
+
+class CategoricalColumnBuilder:
+    _dict_vals: list[str]
+    _dict_map: dict[str, int]
+    _codes: list[int]
+    _bm: NullBitmapBuilder
+    _sealed: bool
+
+    def __init__(self: CategoricalColumnBuilder, initial_dict: list[str] | None = None) -> None:
+        dvals: list[str] = []
+        dmap: dict[str, int] = {}
+        if initial_dict is not None:
+            i: int = 0
+            while i < len(initial_dict):
+                s: str = initial_dict[i]
+                if s in dmap:
+                    raise DTypeError("duplicate dictionary category: '" + s + "'")
+                dmap[s] = i
+                dvals.append(s)
+                i = i + 1
+        self._dict_vals = dvals
+        self._dict_map = dmap
+        self._codes = []
+        self._bm = NullBitmapBuilder(0)
+        self._sealed = False
+
+    def append_str(self: CategoricalColumnBuilder, s: str) -> None:
+        if self._sealed:
+            raise DTypeError("CategoricalColumnBuilder already finished")
+        code: int = -1
+        if s in self._dict_map:
+            code = self._dict_map[s]
+        else:
+            dvals: list[str] = self._dict_vals
+            code = len(dvals)
+            dvals.append(s)
+            self._dict_vals = dvals
+            self._dict_map[s] = code
+        cref: list[int] = self._codes
+        cref.append(code)
+        self._codes = cref
+        self._bm.append_valid()
+
+    def append_code(self: CategoricalColumnBuilder, code: int) -> None:
+        if self._sealed:
+            raise DTypeError("CategoricalColumnBuilder already finished")
+        if code < 0 or code >= len(self._dict_vals):
+            raise DTypeError("categorical code out of bounds: " + str(code))
+        cref: list[int] = self._codes
+        cref.append(code)
+        self._codes = cref
+        self._bm.append_valid()
+
+    def append_null(self: CategoricalColumnBuilder) -> None:
+        if self._sealed:
+            raise DTypeError("CategoricalColumnBuilder already finished")
+        cref: list[int] = self._codes
+        cref.append(0)
+        self._codes = cref
+        self._bm.append_null()
+
+    def finish(self: CategoricalColumnBuilder) -> ColChunk:
+        if self._sealed:
+            raise DTypeError("CategoricalColumnBuilder already finished")
+        self._sealed = True
+        n: int = self._bm.len()
+        return ColChunk(dtype_categorical(), n, self._bm.finish(), self._codes, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), self._dict_vals)
+
+# --- 3. Chunk Constructors ---
+
+def chunk_all_null(dt: DType, length: int) -> ColChunk:
+    if not dt.is_supported_storage():
+        raise UnsupportedFeatureError("unsupported storage dtype: " + dt.name())
+    if length < 0:
+        raise ShapeError("negative length in chunk_all_null")
+    bm: NullBitmap = bitmap_all_null(length)
+    pk: str = dt.physical_kind()
+    if pk == "null":
+        return ColChunk(dt, length, bm, [], _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+    if pk == "int64":
+        return ColChunk(dt, length, bm, [0] * length, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+    if pk == "categorical":
+        return ColChunk(dt, length, bm, [0] * length, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+    if pk == "u64":
+        return ColChunk(dt, length, bm, [], [u64(0)] * length, [], [], _empty_bytes(), _empty_decimals(), [])
+    if pk == "float64":
+        return ColChunk(dt, length, bm, [], _empty_u64s(), [0.0] * length, [], _empty_bytes(), _empty_decimals(), [])
+    if pk == "bitpack":
+        nw: int = (length + 63) // 64
+        return ColChunk(dt, length, bm, [0] * nw, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+    if pk == "utf8_offsets" or pk == "binary_offsets":
+        return ColChunk(dt, length, bm, [], _empty_u64s(), [], [0] * (length + 1), _empty_bytes(), _empty_decimals(), [])
+    if pk == "decimal":
+        decs: list[Decimal] = []
+        z: Decimal = nox.decimal.from_int(0)
+        i: int = 0
+        while i < length:
+            decs.append(z)
+            i = i + 1
+        return ColChunk(dt, length, bm, [], _empty_u64s(), [], [], _empty_bytes(), decs, [])
+    raise DTypeError("unknown physical kind: " + pk)
+
+def chunk_from_ints(dt: DType, vals: list[int]) -> ColChunk:
+    if dt.physical_kind() != "int64":
+        raise DTypeError("chunk_from_ints requires int64/width/Date/DateTime dtype")
+    n: int = len(vals)
+    i: int = 0
+    while i < n:
+        _validate_int_width(dt, vals[i])
+        i = i + 1
+    return ColChunk(dt, n, bitmap_all_valid(n), vals[0:n], _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+
+def chunk_from_u64s(vals: list[u64]) -> ColChunk:
+    n: int = len(vals)
+    return ColChunk(dtype_uint64(), n, bitmap_all_valid(n), [], vals[0:n], [], [], _empty_bytes(), _empty_decimals(), [])
+
+def chunk_from_floats(vals: list[float]) -> ColChunk:
+    n: int = len(vals)
+    return ColChunk(dtype_float64(), n, bitmap_all_valid(n), [], _empty_u64s(), vals[0:n], [], _empty_bytes(), _empty_decimals(), [])
+
+def chunk_from_bools(vals: list[bool]) -> ColChunk:
+    b: BoolColumnBuilder = BoolColumnBuilder(len(vals))
+    i: int = 0
+    n: int = len(vals)
+    while i < n:
+        b.append_bool(vals[i])
+        i = i + 1
+    return b.finish()
+
+def chunk_from_strs(vals: list[str], replace_invalid: bool = False) -> ColChunk:
+    b: Utf8ColumnBuilder = Utf8ColumnBuilder(len(vals), replace_invalid)
+    i: int = 0
+    n: int = len(vals)
+    while i < n:
+        b.append_str(vals[i])
+        i = i + 1
+    return b.finish()
+
+def chunk_from_decimals(vals: list[Decimal], precision: int = 38, scale: int = 10) -> ColChunk:
+    dt: DType = dtype_decimal(precision, scale)
+    n: int = len(vals)
+    return ColChunk(dt, n, bitmap_all_valid(n), [], _empty_u64s(), [], [], _empty_bytes(), vals[0:n], [])
+
+def chunk_from_categorical(dict_vals: list[str], codes: list[int], valid_flags: list[bool] | None = None) -> ColChunk:
+    b: CategoricalColumnBuilder = CategoricalColumnBuilder(dict_vals)
+    n: int = len(codes)
+    i: int = 0
+    while i < n:
+        if valid_flags is not None:
+            if len(valid_flags) != n:
+                raise ShapeError("valid_flags length must match codes length")
+            if not valid_flags[i]:
+                b.append_null()
+                i = i + 1
+                continue
+        b.append_code(codes[i])
+        i = i + 1
+    return b.finish()
+
+# --- 4. ChunkedArray Container ---
+
+def _merge_two_chunks(a: ColChunk, b: ColChunk) -> ColChunk:
+    dt: DType = a.dtype()
+    if not dt.equals(b.dtype()):
+        raise DTypeError("cannot merge chunks of differing dtypes: " + dt.name() + " vs " + b.dtype().name())
+    na: int = a.len()
+    nb: int = b.len()
+    tot: int = checked_add_nonneg(na, nb, "_merge_two_chunks")
+    if tot == 0:
+        return chunk_all_null(dt, 0)
+    pk: str = dt.physical_kind()
+    if pk == "null":
+        return chunk_all_null(dt, tot)
+
+    bm: NullBitmap = a.validity().concat(b.validity())
+    if pk == "int64":
+        ints: list[int] = [0] * tot
+        i: int = 0
+        ra: list[int] = a.raw_ints_unsafe()
+        rb: list[int] = b.raw_ints_unsafe()
+        while i < na:
+            ints[i] = ra[i]
+            i = i + 1
+        j: int = 0
+        while j < nb:
+            ints[na + j] = rb[j]
+            j = j + 1
+        return ColChunk(dt, tot, bm, ints, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])
+
+    if pk == "float64":
+        flts: list[float] = [0.0] * tot
+        i2: int = 0
+        fa: list[float] = a.raw_floats_unsafe()
+        fb: list[float] = b.raw_floats_unsafe()
+        while i2 < na:
+            flts[i2] = fa[i2]
+            i2 = i2 + 1
+        j2: int = 0
+        while j2 < nb:
+            flts[na + j2] = fb[j2]
+            j2 = j2 + 1
+        return ColChunk(dt, tot, bm, [], _empty_u64s(), flts, [], _empty_bytes(), _empty_decimals(), [])
+
+    if pk == "u64":
+        ub: UInt64ColumnBuilder = UInt64ColumnBuilder(tot)
+        i3: int = 0
+        while i3 < na:
+            if a.is_null(i3):
+                ub.append_null()
+            else:
+                ub.append_u64(a.get_u64(i3))
+            i3 = i3 + 1
+        j3: int = 0
+        while j3 < nb:
+            if b.is_null(j3):
+                ub.append_null()
+            else:
+                ub.append_u64(b.get_u64(j3))
+            j3 = j3 + 1
+        return ub.finish()
+
+    if pk == "bitpack":
+        bb: BoolColumnBuilder = BoolColumnBuilder(tot)
+        i4: int = 0
+        while i4 < na:
+            if a.is_null(i4):
+                bb.append_null()
+            else:
+                bb.append_bool(a.get_bool(i4))
+            i4 = i4 + 1
+        j4: int = 0
+        while j4 < nb:
+            if b.is_null(j4):
+                bb.append_null()
+            else:
+                bb.append_bool(b.get_bool(j4))
+            j4 = j4 + 1
+        return bb.finish()
+
+    if pk == "utf8_offsets":
+        sb: Utf8ColumnBuilder = Utf8ColumnBuilder(tot, False)
+        i5: int = 0
+        while i5 < na:
+            if a.is_null(i5):
+                sb.append_null()
+            else:
+                sb.append_str(a.get_str(i5))
+            i5 = i5 + 1
+        j5: int = 0
+        while j5 < nb:
+            if b.is_null(j5):
+                sb.append_null()
+            else:
+                sb.append_str(b.get_str(j5))
+            j5 = j5 + 1
+        return sb.finish()
+
+    if pk == "binary_offsets":
+        binb: BinaryColumnBuilder = BinaryColumnBuilder(tot)
+        i6: int = 0
+        while i6 < na:
+            if a.is_null(i6):
+                binb.append_null()
+            else:
+                binb.append_bytes(a.get_bytes(i6))
+            i6 = i6 + 1
+        j6: int = 0
+        while j6 < nb:
+            if b.is_null(j6):
+                binb.append_null()
+            else:
+                binb.append_bytes(b.get_bytes(j6))
+            j6 = j6 + 1
+        return binb.finish()
+
+    if pk == "decimal":
+        db: DecimalColumnBuilder = DecimalColumnBuilder(dt, tot)
+        i7: int = 0
+        while i7 < na:
+            if a.is_null(i7):
+                db.append_null()
+            else:
+                db.append_decimal(a.get_decimal(i7))
+            i7 = i7 + 1
+        j7: int = 0
+        while j7 < nb:
+            if b.is_null(j7):
+                db.append_null()
+            else:
+                db.append_decimal(b.get_decimal(j7))
+            j7 = j7 + 1
+        return db.finish()
+
+    # Categorical: preserve left dictionary + remap right codes uniquely
+    cb: CategoricalColumnBuilder = CategoricalColumnBuilder(a.categorical_dict())
+    i8: int = 0
+    while i8 < na:
+        if a.is_null(i8):
+            cb.append_null()
+        else:
+            cb.append_code(a.categorical_code(i8))
+        i8 = i8 + 1
+    b_dict: list[str] = b.categorical_dict()
+    j8: int = 0
+    while j8 < nb:
+        if b.is_null(j8):
+            cb.append_null()
+        else:
+            cb.append_str(b_dict[b.categorical_code(j8)])
+        j8 = j8 + 1
+    return cb.finish()
+
+class ChunkedArray:
+    _dtype: DType
+    _chunks: list[ColChunk]
+    _len: int
+    _null_count: int
+    _logical_bytes: int
+
+    def __init__(self: ChunkedArray, dt: DType, chunks: list[ColChunk]) -> None:
+        if not dt.is_supported_storage():
+            raise UnsupportedFeatureError("unsupported storage dtype: " + dt.name())
+        tot_len: int = 0
+        tot_null: int = 0
+        tot_bytes: int = 0
+        kept: list[ColChunk] = []
+        i: int = 0
+        nc: int = len(chunks)
+        while i < nc:
+            ck: ColChunk = chunks[i]
+            if not dt.equals(ck.dtype()):
+                raise DTypeError("chunk dtype mismatch: expected " + dt.name() + ", got " + ck.dtype().name())
+            tot_len = checked_add_nonneg(tot_len, ck.len(), "ChunkedArray total length")
+            tot_null = checked_add_nonneg(tot_null, ck.null_count(), "ChunkedArray null_count")
+            tot_bytes = checked_add_nonneg(tot_bytes, ck.logical_bytes(), "ChunkedArray logical_bytes")
+            if ck.len() > 0:
+                kept.append(ck)
+            i = i + 1
+        self._dtype = dt
+        self._chunks = kept
+        self._len = tot_len
+        self._null_count = tot_null
+        self._logical_bytes = tot_bytes
+
+    def dtype(self: ChunkedArray) -> DType:
+        return self._dtype
+
+    def len(self: ChunkedArray) -> int:
+        return self._len
+
+    def null_count(self: ChunkedArray) -> int:
+        return self._null_count
+
+    def logical_bytes(self: ChunkedArray) -> int:
+        return self._logical_bytes
+
+    def num_chunks(self: ChunkedArray) -> int:
+        return len(self._chunks)
+
+    def chunk(self: ChunkedArray, ci: int) -> ColChunk:
+        if ci < 0 or ci >= len(self._chunks):
+            raise ShapeError("chunk index out of bounds: " + str(ci))
+        return self._chunks[ci]
+
+    def _locate(self: ChunkedArray, idx: int) -> tuple[int, int]:
+        if idx < 0 or idx >= self._len:
+            raise ShapeError("ChunkedArray row index out of bounds: " + str(idx))
+        if len(self._chunks) == 1:
+            return (0, idx)
+        rem: int = idx
+        ci: int = 0
+        nc: int = len(self._chunks)
+        while ci < nc:
+            clen: int = self._chunks[ci].len()
+            if rem < clen:
+                return (ci, rem)
+            rem = rem - clen
+            ci = ci + 1
+        raise ShapeError("ChunkedArray locate failed")
+
+    def is_valid(self: ChunkedArray, idx: int) -> bool:
+        loc: tuple[int, int] = self._locate(idx)
+        return self._chunks[loc[0]].is_valid(loc[1])
+
+    def is_null(self: ChunkedArray, idx: int) -> bool:
+        return not self.is_valid(idx)
+
+    def get_int(self: ChunkedArray, idx: int) -> int:
+        loc: tuple[int, int] = self._locate(idx)
+        return self._chunks[loc[0]].get_int(loc[1])
+
+    def get_u64(self: ChunkedArray, idx: int) -> u64:
+        loc: tuple[int, int] = self._locate(idx)
+        return self._chunks[loc[0]].get_u64(loc[1])
+
+    def get_float(self: ChunkedArray, idx: int) -> float:
+        loc: tuple[int, int] = self._locate(idx)
+        return self._chunks[loc[0]].get_float(loc[1])
+
+    def get_bool(self: ChunkedArray, idx: int) -> bool:
+        loc: tuple[int, int] = self._locate(idx)
+        return self._chunks[loc[0]].get_bool(loc[1])
+
+    def get_str(self: ChunkedArray, idx: int) -> str:
+        loc: tuple[int, int] = self._locate(idx)
+        return self._chunks[loc[0]].get_str(loc[1])
+
+    def get_bytes(self: ChunkedArray, idx: int) -> list[u8]:
+        loc: tuple[int, int] = self._locate(idx)
+        return self._chunks[loc[0]].get_bytes(loc[1])
+
+    def get_decimal(self: ChunkedArray, idx: int) -> Decimal:
+        loc: tuple[int, int] = self._locate(idx)
+        return self._chunks[loc[0]].get_decimal(loc[1])
+
+    def sum_int(self: ChunkedArray) -> int:
+        acc: int = 0
+        i: int = 0
+        nc: int = len(self._chunks)
+        while i < nc:
+            acc = values.checked_add_int64(acc, self._chunks[i].sum_int_chunk(), "ChunkedArray.sum_int")
+            i = i + 1
+        return acc
+
+    def sum_float(self: ChunkedArray) -> float:
+        acc: float = 0.0
+        i: int = 0
+        nc: int = len(self._chunks)
+        while i < nc:
+            acc = acc + self._chunks[i].sum_float_chunk()
+            i = i + 1
+        return acc
+
+    def slice(self: ChunkedArray, offset: int, length: int) -> ChunkedArray:
+        end: int = checked_slice_bounds(self._len, offset, length, "ChunkedArray.slice")
+        if length == 0:
+            return ChunkedArray(self._dtype, [])
+        out_chunks: list[ColChunk] = []
+        pos: int = 0
+        ci: int = 0
+        nc: int = len(self._chunks)
+        while ci < nc:
+            ck: ColChunk = self._chunks[ci]
+            clen: int = ck.len()
+            cend: int = pos + clen
+            if cend > offset and pos < end:
+                local_start: int = 0
+                if offset > pos:
+                    local_start = offset - pos
+                local_end: int = clen
+                if end < cend:
+                    local_end = end - pos
+                out_chunks.append(ck.slice(local_start, local_end - local_start))
+            pos = cend
+            ci = ci + 1
+        return ChunkedArray(self._dtype, out_chunks)
+
+    def concat(self: ChunkedArray, other: ChunkedArray) -> ChunkedArray:
+        if not self._dtype.equals(other._dtype):
+            raise DTypeError("cannot concat ChunkedArray of differing dtypes: " + self._dtype.name() + " vs " + other._dtype.name())
+        if self._dtype.physical_kind() == "categorical":
+            # Remap dictionaries consistently into unified chunked representation
+            merged: ColChunk = self._to_single_chunk()
+            other_single: ColChunk = other._to_single_chunk()
+            return ChunkedArray(self._dtype, [_merge_two_chunks(merged, other_single)])
+        all_chunks: list[ColChunk] = []
+        i: int = 0
+        while i < len(self._chunks):
+            all_chunks.append(self._chunks[i])
+            i = i + 1
+        j: int = 0
+        while j < len(other._chunks):
+            all_chunks.append(other._chunks[j])
+            j = j + 1
+        return ChunkedArray(self._dtype, all_chunks)
+
+    def _to_single_chunk(self: ChunkedArray) -> ColChunk:
+        if len(self._chunks) == 0:
+            return chunk_all_null(self._dtype, 0)
+        acc: ColChunk = self._chunks[0]
+        i: int = 1
+        while i < len(self._chunks):
+            acc = _merge_two_chunks(acc, self._chunks[i])
+            i = i + 1
+        return acc
+
+    def rechunk(self: ChunkedArray, target_chunk_rows: int = 65536) -> ChunkedArray:
+        if target_chunk_rows <= 0:
+            raise DTypeError("rechunk target_chunk_rows must be > 0")
+        if self._len == 0:
+            return ChunkedArray(self._dtype, [])
+        if len(self._chunks) == 1 and self._chunks[0].len() <= target_chunk_rows:
+            return self
+        single: ColChunk = self._to_single_chunk()
+        if single.len() <= target_chunk_rows:
+            return ChunkedArray(self._dtype, [single])
+        chunks: list[ColChunk] = []
+        off: int = 0
+        while off < single.len():
+            take_n: int = target_chunk_rows
+            if off + take_n > single.len():
+                take_n = single.len() - off
+            chunks.append(single.slice(off, take_n))
+            off = off + take_n
+        return ChunkedArray(self._dtype, chunks)
+
+    def take(self: ChunkedArray, indices: list[int]) -> ChunkedArray:
+        """Gather elements at caller-supplied row indices (validates bounds, preserves nulls)."""
+        m: int = len(indices)
+        if m == 0:
+            return ChunkedArray(self._dtype, [])
+        pk: str = self._dtype.physical_kind()
+        if pk == "null":
+            k: int = 0
+            while k < m:
+                if indices[k] < 0 or indices[k] >= self._len:
+                    raise ShapeError("take index out of bounds: " + str(indices[k]))
+                k = k + 1
+            return ChunkedArray(self._dtype, [chunk_all_null(self._dtype, m)])
+
+        if pk == "int64":
+            if self._null_count == 0:
+                nc_i: int = len(self._chunks)
+                starts_i: list[int] = [0] * nc_i
+                ends_i: list[int] = [0] * nc_i
+                pos_i: int = 0
+                ci0: int = 0
+                while ci0 < nc_i:
+                    starts_i[ci0] = pos_i
+                    pos_i = pos_i + self._chunks[ci0].len()
+                    ends_i[ci0] = pos_i
+                    ci0 = ci0 + 1
+                out_i: list[int] = [0] * m
+                cur_ci: int = 0
+                cur_s: int = starts_i[0]
+                cur_e: int = ends_i[0]
+                cur_raw: list[int] = self._chunks[0].raw_ints_unsafe()
+                k_i: int = 0
+                while k_i < m:
+                    idx_i: int = indices[k_i]
+                    if idx_i < 0 or idx_i >= self._len:
+                        raise ShapeError("take index out of bounds: " + str(idx_i))
+                    if idx_i < cur_s or idx_i >= cur_e:
+                        if idx_i < cur_s:
+                            cur_ci = 0
+                        while cur_ci < nc_i and idx_i >= ends_i[cur_ci]:
+                            cur_ci = cur_ci + 1
+                        cur_s = starts_i[cur_ci]
+                        cur_e = ends_i[cur_ci]
+                        cur_raw = self._chunks[cur_ci].raw_ints_unsafe()
+                    out_i[k_i] = cur_raw[idx_i - cur_s]
+                    k_i = k_i + 1
+                return ChunkedArray(self._dtype, [ColChunk(self._dtype, m, bitmap_all_valid(m), out_i, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])]).rechunk(default_chunk_rows())
+
+            ib: IntColumnBuilder = IntColumnBuilder(self._dtype, m)
+            i: int = 0
+            while i < m:
+                idx: int = indices[i]
+                if self.is_null(idx):
+                    ib.append_null()
+                else:
+                    ib.append_int(self.get_int(idx))
+                i = i + 1
+            return ChunkedArray(self._dtype, [ib.finish()]).rechunk(default_chunk_rows())
+        if pk == "u64":
+            ub: UInt64ColumnBuilder = UInt64ColumnBuilder(m)
+            i2: int = 0
+            while i2 < m:
+                idx2: int = indices[i2]
+                if self.is_null(idx2):
+                    ub.append_null()
+                else:
+                    ub.append_u64(self.get_u64(idx2))
+                i2 = i2 + 1
+            return ChunkedArray(self._dtype, [ub.finish()])
+        if pk == "float64":
+            if self._null_count == 0:
+                nc_f: int = len(self._chunks)
+                starts_f: list[int] = [0] * nc_f
+                ends_f: list[int] = [0] * nc_f
+                pos_f: int = 0
+                ci_f0: int = 0
+                while ci_f0 < nc_f:
+                    starts_f[ci_f0] = pos_f
+                    pos_f = pos_f + self._chunks[ci_f0].len()
+                    ends_f[ci_f0] = pos_f
+                    ci_f0 = ci_f0 + 1
+                out_f: list[float] = [0.0] * m
+                cur_cf: int = 0
+                cur_sf: int = starts_f[0]
+                cur_ef: int = ends_f[0]
+                cur_raw_f: list[float] = self._chunks[0].raw_floats_unsafe()
+                k_f: int = 0
+                while k_f < m:
+                    idx_f: int = indices[k_f]
+                    if idx_f < 0 or idx_f >= self._len:
+                        raise ShapeError("take index out of bounds: " + str(idx_f))
+                    if idx_f < cur_sf or idx_f >= cur_ef:
+                        if idx_f < cur_sf:
+                            cur_cf = 0
+                        while cur_cf < nc_f and idx_f >= ends_f[cur_cf]:
+                            cur_cf = cur_cf + 1
+                        cur_sf = starts_f[cur_cf]
+                        cur_ef = ends_f[cur_cf]
+                        cur_raw_f = self._chunks[cur_cf].raw_floats_unsafe()
+                    out_f[k_f] = cur_raw_f[idx_f - cur_sf]
+                    k_f = k_f + 1
+                return ChunkedArray(self._dtype, [ColChunk(self._dtype, m, bitmap_all_valid(m), [], _empty_u64s(), out_f, [], _empty_bytes(), _empty_decimals(), [])]).rechunk(default_chunk_rows())
+
+            fb: FloatColumnBuilder = FloatColumnBuilder(m)
+            i3: int = 0
+            while i3 < m:
+                idx3: int = indices[i3]
+                if self.is_null(idx3):
+                    fb.append_null()
+                else:
+                    fb.append_float(self.get_float(idx3))
+                i3 = i3 + 1
+            return ChunkedArray(self._dtype, [fb.finish()]).rechunk(default_chunk_rows())
+        if pk == "bitpack":
+            bb: BoolColumnBuilder = BoolColumnBuilder(m)
+            i4: int = 0
+            while i4 < m:
+                idx4: int = indices[i4]
+                if self.is_null(idx4):
+                    bb.append_null()
+                else:
+                    bb.append_bool(self.get_bool(idx4))
+                i4 = i4 + 1
+            return ChunkedArray(self._dtype, [bb.finish()])
+        if pk == "utf8_offsets":
+            sb: Utf8ColumnBuilder = Utf8ColumnBuilder(m, False)
+            i5: int = 0
+            while i5 < m:
+                idx5: int = indices[i5]
+                if self.is_null(idx5):
+                    sb.append_null()
+                else:
+                    sb.append_str(self.get_str(idx5))
+                i5 = i5 + 1
+            return ChunkedArray(self._dtype, [sb.finish()])
+        if pk == "binary_offsets":
+            binb: BinaryColumnBuilder = BinaryColumnBuilder(m)
+            i6: int = 0
+            while i6 < m:
+                idx6: int = indices[i6]
+                if self.is_null(idx6):
+                    binb.append_null()
+                else:
+                    binb.append_bytes(self.get_bytes(idx6))
+                i6 = i6 + 1
+            return ChunkedArray(self._dtype, [binb.finish()])
+        if pk == "decimal":
+            db: DecimalColumnBuilder = DecimalColumnBuilder(self._dtype, m)
+            i7: int = 0
+            while i7 < m:
+                idx7: int = indices[i7]
+                if self.is_null(idx7):
+                    db.append_null()
+                else:
+                    db.append_decimal(self.get_decimal(idx7))
+                i7 = i7 + 1
+            return ChunkedArray(self._dtype, [db.finish()])
+        # categorical
+        cb: CategoricalColumnBuilder = CategoricalColumnBuilder(None)
+        i8: int = 0
+        while i8 < m:
+            idx8: int = indices[i8]
+            if self.is_null(idx8):
+                cb.append_null()
+            else:
+                cb.append_str(self.get_str(idx8))
+            i8 = i8 + 1
+        return ChunkedArray(self._dtype, [cb.finish()])
+
+    def cross_cast(self: ChunkedArray, target: DType) -> ChunkedArray:
+        """Checked explicit cast across integer/float/u64 widths; rejects Float32 or silent precision corruption."""
+        if not target.is_supported_storage():
+            raise UnsupportedFeatureError("cannot cast to unsupported dtype: " + target.name())
+        if self._dtype.equals(target):
+            return self
+        n: int = self._len
+        if target.id_code() == 0:
+            if self._null_count == n:
+                return ChunkedArray(target, [chunk_all_null(target, n)])
+            raise TypeConversionError("cannot cast non-null column to Null dtype")
+        tpk: str = target.physical_kind()
+        spk: str = self._dtype.physical_kind()
+
+        if tpk == "int64" and (spk == "int64" or spk == "u64" or spk == "bitpack"):
+            ib: IntColumnBuilder = IntColumnBuilder(target, n)
+            i: int = 0
+            while i < n:
+                if self.is_null(i):
+                    ib.append_null()
+                elif spk == "bitpack":
+                    if self.get_bool(i):
+                        ib.append_int(1)
+                    else:
+                        ib.append_int(0)
+                else:
+                    ib.append_int(self.get_int(i))
+                i = i + 1
+            return ChunkedArray(target, [ib.finish()])
+
+        if tpk == "u64" and (spk == "int64" or spk == "u64"):
+            ub: UInt64ColumnBuilder = UInt64ColumnBuilder(n)
+            i2: int = 0
+            while i2 < n:
+                if self.is_null(i2):
+                    ub.append_null()
+                else:
+                    ub.append_u64(self.get_u64(i2))
+                i2 = i2 + 1
+            return ChunkedArray(target, [ub.finish()])
+
+        if tpk == "float64" and (spk == "int64" or spk == "u64" or spk == "float64" or spk == "decimal"):
+            fb: FloatColumnBuilder = FloatColumnBuilder(n)
+            i3: int = 0
+            while i3 < n:
+                if self.is_null(i3):
+                    fb.append_null()
+                else:
+                    fb.append_float(self.get_float(i3))
+                i3 = i3 + 1
+            return ChunkedArray(target, [fb.finish()])
+
+        raise TypeConversionError("unsupported cast from " + self._dtype.name() + " to " + target.name())

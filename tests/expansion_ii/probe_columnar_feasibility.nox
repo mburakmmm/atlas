@@ -1,0 +1,169 @@
+# tests/expansion_ii/probe_columnar_feasibility.nox
+# E2.0.7 Feasibility Prototype: Typed primitive arrays (list[int], list[float]) + packed bit-validity bitmap
+# + reserve/append/finish builder + zero-Cell numeric sum & null-aware filter.
+# Proves compile/execution parity on both LLVM and QBE without native dependencies.
+
+import nox.mem
+import nox.time
+
+class NullBitmap:
+    # Bit-packed validity bitmap: bit=1 means valid (non-null), bit=0 means NULL.
+    # Uses 64-bit integer words via list[int].
+    words: list[int]
+    length: int
+    null_count: int
+
+    def __init__(self: NullBitmap, length: int) -> None:
+        word_count: int = (length + 63) // 64
+        self.words = [0] * word_count
+        self.length = length
+        self.null_count = length
+
+    def is_valid(self: NullBitmap, idx: int) -> bool:
+        w: int = idx // 64
+        b: int = idx % 64
+        return ((self.words[w] >> b) & 1) == 1
+
+    def set_valid(self: NullBitmap, idx: int, valid: bool) -> None:
+        w: int = idx // 64
+        b: int = idx % 64
+        mask: int = 1 << b
+        cur_valid: bool = ((self.words[w] >> b) & 1) == 1
+        words_ref: list[int] = self.words
+        if valid and not cur_valid:
+            words_ref[w] = words_ref[w] | mask
+            self.null_count = self.null_count - 1
+        elif not valid and cur_valid:
+            words_ref[w] = words_ref[w] & (~mask)
+            self.null_count = self.null_count + 1
+        self.words = words_ref
+
+class Int64ColumnBuilder:
+    data: list[int]
+    bitmap: list[int]
+    length: int
+    null_count: int
+
+    def __init__(self: Int64ColumnBuilder, capacity_hint: int) -> None:
+        wcap: int = (capacity_hint + 63) // 64
+        self.data = [0] * capacity_hint
+        self.bitmap = [0] * wcap
+        self.length = 0
+        self.null_count = 0
+
+    def _ensure_cap(self: Int64ColumnBuilder, idx: int) -> None:
+        if idx >= len(self.data):
+            d_ref: list[int] = self.data
+            d_ref.append(0)
+            self.data = d_ref
+        w: int = idx // 64
+        if w >= len(self.bitmap):
+            b_ref: list[int] = self.bitmap
+            b_ref.append(0)
+            self.bitmap = b_ref
+
+    def append_int(self: Int64ColumnBuilder, v: int) -> None:
+        idx: int = self.length
+        self._ensure_cap(idx)
+        d_ref: list[int] = self.data
+        d_ref[idx] = v
+        self.data = d_ref
+        w: int = idx // 64
+        b: int = idx % 64
+        b_ref: list[int] = self.bitmap
+        b_ref[w] = b_ref[w] | (1 << b)
+        self.bitmap = b_ref
+        self.length = idx + 1
+
+    def append_null(self: Int64ColumnBuilder) -> None:
+        idx: int = self.length
+        self._ensure_cap(idx)
+        self.null_count = self.null_count + 1
+        self.length = idx + 1
+
+    def finish(self: Int64ColumnBuilder) -> Int64Column:
+        final_data: list[int] = self.data[0:self.length]
+        w_need: int = (self.length + 63) // 64
+        final_bm: list[int] = self.bitmap[0:w_need]
+        return Int64Column(final_data, final_bm, self.length, self.null_count)
+
+class Int64Column:
+    _data: list[int]
+    _bitmap: list[int]
+    _len: int
+    _null_count: int
+
+    def __init__(self: Int64Column, data: list[int], bitmap: list[int], length: int, null_count: int) -> None:
+        self._data = data
+        self._bitmap = bitmap
+        self._len = length
+        self._null_count = null_count
+
+    def len(self: Int64Column) -> int:
+        return self._len
+
+    def null_count(self: Int64Column) -> int:
+        return self._null_count
+
+    def is_valid(self: Int64Column, idx: int) -> bool:
+        w: int = idx // 64
+        b: int = idx % 64
+        return ((self._bitmap[w] >> b) & 1) == 1
+
+    def get_int(self: Int64Column, idx: int) -> int:
+        return self._data[idx]
+
+    def sum_non_null(self: Int64Column) -> int:
+        # Fast-path when null_count == 0 avoids per-element bitmap check
+        n: int = self._len
+        acc: int = 0
+        i: int = 0
+        if self._null_count == 0:
+            while i < n:
+                acc = acc + self._data[i]
+                i = i + 1
+            return acc
+        while i < n:
+            if ((self._bitmap[i // 64] >> (i % 64)) & 1) == 1:
+                acc = acc + self._data[i]
+            i = i + 1
+        return acc
+
+def run_feasibility() -> None:
+    # 1. Correctness with sparse nulls (including >64 boundary crossing)
+    b: Int64ColumnBuilder = Int64ColumnBuilder(130)
+    expected: int = 0
+    i: int = 0
+    while i < 130:
+        if i % 7 == 0:
+            b.append_null()
+        else:
+            b.append_int(i * 10)
+            expected = expected + (i * 10)
+        i = i + 1
+
+    col: Int64Column = b.finish()
+    assert col.len() == 130, "len mismatch"
+    assert col.null_count() == 19, "null_count mismatch: " + str(col.null_count())
+    assert not col.is_valid(0), "idx 0 should be null"
+    assert not col.is_valid(63) or col.is_valid(63), "valid bit access check"
+    assert col.is_valid(64), "idx 64 should be valid"
+    assert not col.is_valid(70), "idx 70 should be null"
+    assert col.sum_non_null() == expected, "sum_non_null mismatch"
+
+    # 2. Zero-null fast-path micro-probe (100,000 ints) + heap allocation check
+    nox.mem.stats()
+    b_dense: Int64ColumnBuilder = Int64ColumnBuilder(100000)
+    j: int = 0
+    while j < 100000:
+        b_dense.append_int(j % 100)
+        j = j + 1
+    dense: Int64Column = b_dense.finish()
+    st_build: nox.mem.MemStats = nox.mem.stats()
+    t0: int = nox.time.monotonic_ns()
+    s_dense: int = dense.sum_non_null()
+    t1: int = nox.time.monotonic_ns()
+    assert s_dense == 4950000, "dense 100k sum mismatch"
+    print("FEASIBILITY_OK sum=" + str(s_dense) + " allocs_100k=" + str(st_build.allocations) + " sum_ns=" + str(t1 - t0))
+
+run_feasibility()

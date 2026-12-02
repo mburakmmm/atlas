@@ -1,0 +1,464 @@
+# tests/relational_engine_test.nox — Expansion II E2.3 Relational Engine, Reshape, Nested & Window Test Suite.
+# Verified under LLVM, QBE, and wasm32-wasi via atlas_core.
+
+import nox.test
+import nox.property
+from nox.property import Rng
+import values
+from values import float_nan, is_nan
+import atlas_core
+from atlas_core import (
+    DType, dtype_int64, dtype_float64, dtype_bool, dtype_utf8,
+    NullBitmap, bitmap_from_bools,
+    Series, DataFrame, FrameGroupBy, FrameWindowContext,
+    GroupAggSpec, PartialAggState, ListColumn, StructColumn,
+    series_ints, series_floats, series_bools, series_strs,
+    series_opt_ints, series_opt_floats, series_opt_strs,
+    dataframe_from_series, concat_frames,
+    col, expr_sum, expr_mean, expr_min, expr_max, expr_count, expr_count_valid,
+    canonical_scalar_key, canonical_composite_key, keys_equal_rows,
+    DTypeError, ColumnNotFoundError, ShapeError, SchemaError,
+    AggregationError, SortError, ResourceLimitError
+)
+
+def _abs_diff(a: float, b: float) -> float:
+    return (a - b) if a >= b else (b - a)
+
+def test_canonical_hash_and_key_equality() -> None:
+    # 2^53 vs 2^53 + 1 precision preserved as integer vs float
+    s_i: Series = series_ints("k", [9007199254740992, 9007199254740993])
+    s_f: Series = series_floats("f", [-0.0, 0.0, float_nan(), float_nan()])
+    assert canonical_scalar_key(s_i, 0, False) != canonical_scalar_key(s_i, 1, False)
+    assert not keys_equal_rows([s_i], 0, [s_i], 1, False, True, False)
+
+    # -0.0 and +0.0 canonicalize identically
+    assert canonical_scalar_key(s_f, 0, False) == canonical_scalar_key(s_f, 1, False)
+    assert keys_equal_rows([s_f], 0, [s_f], 1, False, True, False)
+
+    # NaN == NaN in canonical grouping key and keys_equal_rows(nan_equal=True)
+    assert canonical_scalar_key(s_f, 2, False) == canonical_scalar_key(s_f, 3, False)
+    assert keys_equal_rows([s_f], 2, [s_f], 3, False, True, False)
+    assert not keys_equal_rows([s_f], 2, [s_f], 3, False, False, False)
+
+    # Null equality controlled strictly by nulls_equal flag (valid_flags: False = Null, True = Valid)
+    s_n: Series = series_opt_ints("n", [0, 0], [False, True])
+    assert canonical_scalar_key(s_n, 0, False) != canonical_scalar_key(s_n, 1, False)
+    assert keys_equal_rows([s_n], 0, [s_n], 0, True, True, False)
+    assert not keys_equal_rows([s_n], 0, [s_n], 0, False, True, False)
+
+def test_groupby_aggs_null_groups_and_limits() -> None:
+    df: DataFrame = dataframe_from_series([
+        series_opt_strs("dept", ["eng", "sales", "", "eng", "sales", ""], [True, True, False, True, True, False]),
+        series_opt_ints("val", [10, 20, 5, 30, 0, 0], [True, True, True, True, False, False]),
+        series_floats("score", [1.5, 2.0, 3.0, 4.5, 6.0, 5.0])
+    ])
+
+    # Default keeps null group & maintains first-seen group order: ["eng", "sales", None]
+    g_keep: DataFrame = df.group_by(["dept"], False, True).agg_specs([
+        GroupAggSpec("count", "", "n_rows"),
+        GroupAggSpec("count_valid", "val", "n_val"),
+        GroupAggSpec("sum", "val", "val_sum"),
+        GroupAggSpec("mean", "score", "score_mean"),
+        GroupAggSpec("std", "score", "score_std", 1),
+        GroupAggSpec("min", "val", "val_min"),
+        GroupAggSpec("max", "val", "val_max"),
+        GroupAggSpec("first", "score", "score_first"),
+        GroupAggSpec("last", "score", "score_last"),
+        GroupAggSpec("n_unique", "val", "val_uniq")
+    ])
+    assert g_keep.height() == 3
+    depts: Series = g_keep.column("dept")
+    assert depts.get_str(0) == "eng"
+    assert depts.get_str(1) == "sales"
+    assert depts.is_null(2)
+
+    assert g_keep.column("n_rows").get_int(0) == 2
+    assert g_keep.column("n_rows").get_int(1) == 2
+    assert g_keep.column("n_rows").get_int(2) == 2
+    assert g_keep.column("n_val").get_int(1) == 1
+    assert g_keep.column("val_sum").get_int(0) == 40
+    assert g_keep.column("val_sum").get_int(1) == 20
+    assert g_keep.column("val_sum").get_int(2) == 5
+    assert _abs_diff(g_keep.column("score_mean").get_float(0), 3.0) < 1e-12
+    assert _abs_diff(g_keep.column("score_mean").get_float(1), 4.0) < 1e-12
+    assert _abs_diff(g_keep.column("score_first").get_float(0), 1.5) < 1e-12
+    assert _abs_diff(g_keep.column("score_last").get_float(0), 4.5) < 1e-12
+    assert g_keep.column("val_uniq").get_int(0) == 2
+    assert g_keep.column("val_uniq").get_int(1) == 1
+
+    # Expr-based agg helper
+    g_expr: DataFrame = df.group_by(["dept"], True, True).agg([
+        expr_sum(col("val")).alias("total"),
+        expr_mean(col("score")).alias("avg_score")
+    ])
+    assert g_expr.height() == 2
+    assert g_expr.column("total").get_int(0) == 40
+
+    # PartialAggState Chan's Welford merge parity
+    xs: Series = series_floats("x", [10.0, 20.0, 30.0, 50.0, 70.0, 90.0])
+    p1: PartialAggState = PartialAggState("variance", dtype_float64(), 1)
+    p2: PartialAggState = PartialAggState("variance", dtype_float64(), 1)
+    p_all: PartialAggState = PartialAggState("variance", dtype_float64(), 1)
+    i: int = 0
+    while i < 3:
+        p1.update(xs, i)
+        p_all.update(xs, i)
+        i = i + 1
+    while i < 6:
+        p2.update(xs, i)
+        p_all.update(xs, i)
+        i = i + 1
+    p1.merge(p2)
+    assert p1.valid_count == 6
+    var_merged: float = p1.w_m2 / float(p1.valid_count - 1)
+    var_single: float = p_all.w_m2 / float(p_all.valid_count - 1)
+    assert _abs_diff(var_merged, var_single) < 1e-12
+
+    # max_groups budget enforcement
+    hit_limit: bool = False
+    try:
+        _bad: DataFrame = df.group_by(["dept"], False, True, 2).count()
+    except ResourceLimitError:
+        hit_limit = True
+    assert hit_limit
+
+    # max_unique_state budget enforcement
+    hit_uniq_limit: bool = False
+    try:
+        _bad_u: DataFrame = df.group_by(["dept"]).agg_specs([GroupAggSpec("n_unique", "score", "u", 1, 1)])
+    except ResourceLimitError:
+        hit_uniq_limit = True
+    assert hit_uniq_limit
+
+def test_groupby_multichunk_and_skew() -> None:
+    # 70,000 rows spans multiple 65,536 chunks; skewed into 3 hot keys + 1 tail key
+    n: int = 70000
+    ks: list[str] = []
+    vs: list[int] = []
+    i: int = 0
+    expected_hot: int = 0
+    while i < n:
+        if i % 10 == 0:
+            ks.append("k_10")
+            vs.append(2)
+        elif i == n - 1:
+            ks.append("k_tail")
+            vs.append(999)
+        else:
+            ks.append("k_hot")
+            vs.append(1)
+            expected_hot = expected_hot + 1
+        i = i + 1
+
+    df: DataFrame = dataframe_from_series([series_strs("k", ks), series_ints("v", vs)])
+    assert df.column("v").num_chunks() == 2
+    g: DataFrame = df.group_by(["k"]).agg([expr_sum(col("v")).alias("s")])
+    assert g.height() == 3
+    assert g.column("s").get_int(0) == 14000
+    assert g.column("s").get_int(1) == expected_hot
+    assert g.column("s").get_int(2) == 999
+
+def test_joins_modes_preflight_limits_and_asof() -> None:
+    left: DataFrame = dataframe_from_series([
+        series_opt_ints("id", [1, 2, 2, 3, 0], [True, True, True, True, False]),
+        series_strs("lval", ["a", "b1", "b2", "c", "null_l"])
+    ])
+    right: DataFrame = dataframe_from_series([
+        series_opt_ints("id", [2, 2, 4, 0], [True, True, True, False]),
+        series_strs("rval", ["x", "y", "z", "null_r"])
+    ])
+
+    # Inner (M:M on id=2 -> 2*2=4 rows, nulls_equal=False excludes Null)
+    j_in: DataFrame = left.join(right, ["id"], None, None, "inner")
+    assert j_in.height() == 4
+
+    # Left with nulls_equal=True -> 1+2+2+1+1 = 7 rows
+    j_left_ne: DataFrame = left.join(right, ["id"], None, None, "left", "_right", True)
+    assert j_left_ne.height() == 7
+
+    # Right & Full
+    j_right: DataFrame = left.join(right, ["id"], None, None, "right")
+    assert j_right.height() == 6  # id=2(4) + id=4(1) + Null(1)
+    j_full: DataFrame = left.join(right, ["id"], None, None, "full")
+    # id=1(1) + id=2(4) + id=3(1) + Null_l(1) + id=4(1) + Null_r(1) = 9
+    assert j_full.height() == 9
+
+    # Semi & Anti (preserve left schema and multiplicity)
+    j_semi: DataFrame = left.join(right, ["id"], None, None, "semi")
+    assert j_semi.height() == 2  # id=2 rows from left
+    assert j_semi.width() == 2
+    j_anti: DataFrame = left.join(right, ["id"], None, None, "anti")
+    assert j_anti.height() == 3  # id=1, 3, Null
+
+    # Cross & max_output_rows overflow cap
+    hit_cap: bool = False
+    try:
+        _over: DataFrame = left.join(right, None, None, None, "cross", "_r", False, "many_to_many", 10)
+    except ResourceLimitError:
+        hit_cap = True
+    assert hit_cap
+
+    hit_m_cap: bool = False
+    try:
+        _over2: DataFrame = left.join(right, ["id"], None, None, "inner", "_r", False, "many_to_many", 3)
+    except ResourceLimitError:
+        hit_m_cap = True
+    assert hit_m_cap
+
+    # Cardinality preflight validation error
+    hit_card: bool = False
+    try:
+        _bad_c: DataFrame = left.join(right, ["id"], None, None, "inner", "_r", False, "one_to_one")
+    except ShapeError:
+        hit_card = True
+    assert hit_card
+
+    # join_sorted_merge parity with inner join
+    l_u: DataFrame = dataframe_from_series([series_ints("id", [3, 1, 2]), series_strs("lv", ["c", "a", "b"])])
+    r_u: DataFrame = dataframe_from_series([series_ints("id", [2, 1]), series_strs("rv", ["rb", "ra"])])
+    jm: DataFrame = l_u.join_sorted_merge(r_u, ["id"])
+    assert jm.height() == 2
+    assert jm.column("id").get_int(0) == 1
+    assert jm.column("id").get_int(1) == 2
+
+    # join_asof backward / forward / nearest + tolerance + by partition
+    quotes: DataFrame = dataframe_from_series([
+        series_strs("sym", ["AAPL", "AAPL", "GOOG"]),
+        series_ints("ts", [10, 20, 15]),
+        series_floats("bid", [100.0, 102.0, 200.0])
+    ])
+    trades: DataFrame = dataframe_from_series([
+        series_strs("sym", ["AAPL", "AAPL", "GOOG", "AAPL"]),
+        series_ints("ts", [12, 5, 16, 25]),
+        series_ints("qty", [1, 2, 3, 4])
+    ])
+    asof_bw: DataFrame = trades.join_asof(quotes, "ts", ["sym"], "backward", 4)
+    assert asof_bw.height() == 4
+    bids: Series = asof_bw.column("bid")
+    assert _abs_diff(bids.get_float(0), 100.0) < 1e-12
+    assert bids.is_null(1)  # ts=5 < 10 -> no backward match
+    assert _abs_diff(bids.get_float(2), 200.0) < 1e-12
+    assert bids.is_null(3)  # |25 - 20| = 5 > tolerance 4 -> null
+
+    # Randomized differential property test vs brute-force nested-loop oracle
+    rng: Rng = Rng(20260417, 64)
+    trial: int = 0
+    while trial < 15:
+        nl: int = rng.int_range(1, 12)
+        nr: int = rng.int_range(1, 12)
+        lk: list[int] = []
+        ln: list[bool] = []
+        lv: list[int] = []
+        i2: int = 0
+        while i2 < nl:
+            v: int = rng.int_range(-1, 4)
+            ln.append(v != -1)
+            lk.append(0 if v == -1 else v)
+            lv.append(i2)
+            i2 = i2 + 1
+        rk: list[int] = []
+        rn: list[bool] = []
+        rv: list[int] = []
+        j2: int = 0
+        while j2 < nr:
+            v2: int = rng.int_range(-1, 4)
+            rn.append(v2 != -1)
+            rk.append(0 if v2 == -1 else v2)
+            rv.append(j2)
+            j2 = j2 + 1
+
+        df_l: DataFrame = dataframe_from_series([series_opt_ints("k", lk, ln), series_ints("lv", lv)])
+        df_r: DataFrame = dataframe_from_series([series_opt_ints("k", rk, rn), series_ints("rv", rv)])
+        joined: DataFrame = df_l.join(df_r, ["k"], None, None, "inner")
+
+        # Oracle sum of (lv*100 + rv) across matching non-null pairs
+        oracle_cnt: int = 0
+        oracle_sig: int = 0
+        a: int = 0
+        while a < nl:
+            if ln[a]:
+                b: int = 0
+                while b < nr:
+                    if rn[b] and lk[a] == rk[b]:
+                        oracle_cnt = oracle_cnt + 1
+                        oracle_sig = oracle_sig + lv[a] * 100 + rv[b]
+                    b = b + 1
+            a = a + 1
+        assert joined.height() == oracle_cnt
+        j_sig: int = 0
+        k_i: int = 0
+        while k_i < joined.height():
+            j_sig = j_sig + joined.column("lv").get_int(k_i) * 100 + joined.column("rv").get_int(k_i)
+            k_i = k_i + 1
+        assert j_sig == oracle_sig
+        trial = trial + 1
+
+def test_unique_topk_concat_reshape_rank_sample() -> None:
+    df: DataFrame = dataframe_from_series([
+        series_strs("k", ["b", "a", "b", "c", "a"]),
+        series_ints("v", [10, 20, 10, 30, 40])
+    ])
+
+    u_first: DataFrame = df.unique(["k"], "first")
+    assert u_first.height() == 3
+    assert u_first.column("v").get_int(0) == 10
+    assert u_first.column("v").get_int(1) == 20
+
+    u_last: DataFrame = df.unique(["k"], "last")
+    assert u_last.column("k").get_str(0) == "b"
+    assert u_last.column("v").get_int(1) == 30
+    assert u_last.column("v").get_int(2) == 40
+
+    u_none: DataFrame = df.unique(["k"], "none")
+    assert u_none.height() == 1
+    assert u_none.column("k").get_str(0) == "c"
+
+    dups: Series = df.is_duplicated(["k"])
+    assert dups.get_bool(0) == True
+    assert dups.get_bool(3) == False
+
+    tk: DataFrame = df.top_k(2, ["v"], [False])
+    assert tk.height() == 2
+    assert tk.column("v").get_int(0) == 40
+    assert tk.column("v").get_int(1) == 30
+
+    # Concat vertical / diagonal / horizontal
+    c1: DataFrame = dataframe_from_series([series_ints("a", [1, 2]), series_strs("b", ["x", "y"])])
+    c2: DataFrame = dataframe_from_series([series_ints("a", [3]), series_floats("c", [9.5])])
+    diag: DataFrame = concat_frames([c1, c2], "diagonal")
+    assert diag.height() == 3
+    assert diag.width() == 3
+    assert diag.column("c").is_null(0)
+    assert not diag.column("c").is_null(2)
+
+    horiz: DataFrame = concat_frames([
+        dataframe_from_series([series_ints("x", [1, 2])]),
+        dataframe_from_series([series_strs("y", ["p", "q"])])
+    ], "horizontal")
+    assert horiz.height() == 2
+    assert horiz.width() == 2
+
+    # Unpivot & Pivot (including duplicate-key error when aggregate_fn=="")
+    wide: DataFrame = dataframe_from_series([
+        series_strs("city", ["IST", "ANK"]),
+        series_ints("q1", [10, 20]),
+        series_ints("q2", [15, 25])
+    ])
+    long_df: DataFrame = wide.unpivot(["city"], ["q1", "q2"], "quarter", "rev")
+    assert long_df.height() == 4
+    piv_back: DataFrame = long_df.pivot("city", "quarter", "rev", "")
+    assert piv_back.height() == 2
+    assert piv_back.column("q1").get_int(0) == 10
+    assert piv_back.column("q2").get_int(1) == 25
+
+    dup_long: DataFrame = dataframe_from_series([
+        series_strs("idx", ["r1", "r1"]),
+        series_strs("col", ["c1", "c1"]),
+        series_ints("val", [4, 6])
+    ])
+    hit_piv_err: bool = False
+    try:
+        _bad_p: DataFrame = dup_long.pivot("idx", "col", "val", "")
+    except AggregationError:
+        hit_piv_err = True
+    assert hit_piv_err
+
+    piv_sum: DataFrame = dup_long.pivot("idx", "col", "val", "sum")
+    assert piv_sum.column("c1").get_int(0) == 10
+
+    # Crosstab, Transpose, ValueCounts
+    ct: DataFrame = dup_long.crosstab("idx", "col")
+    assert ct.column("c1").get_int(0) == 2
+
+    tr: DataFrame = wide.transpose(True, "metric")
+    assert tr.width() == 3
+    assert tr.height() == 3
+    assert tr.column("metric").get_str(0) == "city"
+    assert tr.column("metric").get_str(1) == "q1"
+    assert tr.column("column_0").get_str(1) == "10"
+
+    vc_cnt: DataFrame = df.value_counts("k", True, False)
+    assert vc_cnt.column("count").get_int(0) == 2
+    vc_norm: DataFrame = df.value_counts("k", True, True)
+    assert _abs_diff(vc_norm.column("proportion").get_float(0), 0.4) < 1e-12
+
+    # Rank & deterministic seeded sample
+    rk_s: Series = dataframe_from_series([series_ints("x", [10, 20, 20, 30])]).rank_col("x", "average", False, "r")
+    assert _abs_diff(rk_s.get_float(1), 2.5) < 1e-12
+    assert _abs_diff(rk_s.get_float(2), 2.5) < 1e-12
+
+    smp1: DataFrame = df.sample_rows(3, 42, True, [0.1, 0.2, 0.1, 0.5, 0.1])
+    smp2: DataFrame = df.sample_rows(3, 42, True, [0.1, 0.2, 0.1, 0.5, 0.1])
+    assert smp1.height() == 3
+    assert smp1.column("v").get_int(0) == smp2.column("v").get_int(0)
+    assert smp1.column("v").get_int(2) == smp2.column("v").get_int(2)
+
+def test_nested_list_struct_and_columnar_window() -> None:
+    # ListColumn explode: row 0=[10,20], row 1=[] (empty -> 0 rows), row 2=Null (1 null row)
+    sib: DataFrame = dataframe_from_series([series_strs("tag", ["first", "empty", "null_list"])])
+    lc: ListColumn = ListColumn(
+        "items",
+        [0, 2, 2, 2],
+        series_ints("child", [10, 20]),
+        bitmap_from_bools([True, True, False])
+    )
+    exp: DataFrame = sib.explode_list(lc)
+    assert exp.height() == 3
+    assert exp.column("tag").get_str(0) == "first"
+    assert exp.column("items").get_int(0) == 10
+    assert exp.column("tag").get_str(1) == "first"
+    assert exp.column("items").get_int(1) == 20
+    assert exp.column("tag").get_str(2) == "null_list"
+    assert exp.column("items").is_null(2)
+
+    # StructColumn unnest: row 1 is parent Null -> child fields padded with Null
+    base: DataFrame = dataframe_from_series([series_ints("id", [1, 2])])
+    sc: StructColumn = StructColumn(
+        "meta",
+        [series_ints("a", [7, 8]), series_strs("b", ["ok", "skip"])],
+        bitmap_from_bools([True, False])
+    )
+    un: DataFrame = base.unnest_struct(sc, True)
+    assert un.height() == 2
+    assert un.column("meta_a").get_int(0) == 7
+    assert un.column("meta_a").is_null(1)
+    assert un.column("meta_b").is_null(1)
+
+    # Columnar Window preserving original input row order!
+    wdf: DataFrame = dataframe_from_series([
+        series_strs("grp", ["A", "B", "A", "A"]),
+        series_ints("seq", [30, 10, 10, 20]),
+        series_ints("amt", [300, 100, 100, 200])
+    ])
+    w_res: DataFrame = (
+        wdf.window(["grp"], ["seq"], True)
+        .with_row_number("rn")
+        .with_rank("rk")
+        .with_dense_rank("drk")
+        .with_lag("amt", 1, "prev_amt")
+        .with_lead("amt", 1, "next_amt")
+        .with_cumulative_sum("amt", "cum_amt")
+        .with_moving_average("amt", 2, 1, "ma2")
+        .to_frame()
+    )
+    # Row 0 is grp=A, seq=30 -> 3rd in grp A (rn=3, cum_amt=100+200+300=600, prev_amt=200, next_amt=Null)
+    assert w_res.column("seq").get_int(0) == 30
+    assert w_res.column("rn").get_int(0) == 3
+    assert _abs_diff(w_res.column("cum_amt").get_float(0), 600.0) < 1e-12
+    assert w_res.column("prev_amt").get_int(0) == 200
+    assert w_res.column("next_amt").is_null(0)
+    assert _abs_diff(w_res.column("ma2").get_float(0), 250.0) < 1e-12
+
+    # Row 2 is grp=A, seq=10 -> 1st in grp A (rn=1, cum_amt=100, prev_amt=Null, next_amt=200)
+    assert w_res.column("rn").get_int(2) == 1
+    assert _abs_diff(w_res.column("cum_amt").get_float(2), 100.0) < 1e-12
+    assert w_res.column("prev_amt").is_null(2)
+    assert w_res.column("next_amt").get_int(2) == 200
+
+test_canonical_hash_and_key_equality()
+test_groupby_aggs_null_groups_and_limits()
+test_groupby_multichunk_and_skew()
+test_joins_modes_preflight_limits_and_asof()
+test_unique_topk_concat_reshape_rank_sample()
+test_nested_list_struct_and_columnar_window()
+print("relational_engine_test passed")

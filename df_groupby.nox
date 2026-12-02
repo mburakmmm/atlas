@@ -1,0 +1,894 @@
+# df_groupby.nox — Expansion II Columnar Hash GroupBy & Mergeable PartialAggState.
+# Accumulates O(G) dense state without boxing rows or Cell objects; collision-safe canonical hash + exact key equality.
+# Pure Nox, 100% freestanding & wasm32-wasi portable.
+
+__all__: list[str] = [
+    "RelTable", "PartialAggState", "GroupAggSpec",
+    "rel_group_by_agg", "rel_group_by_specs"
+]
+
+import nox.decimal
+from nox.decimal import Decimal
+import nox.mathx
+import errors
+from errors import DTypeError, SchemaError, ColumnNotFoundError, ShapeError, AggregationError, ResourceLimitError, UnsupportedFeatureError
+import values
+from values import checked_add_int64, is_nan, float_nan, INT64_MAX, INT64_MIN
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, NullBitmap,
+    dtype_null, dtype_int64, dtype_float64, dtype_utf8, dtype_bool, dtype_decimal
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray, IntColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, DecimalColumnBuilder, CategoricalColumnBuilder, default_chunk_rows
+)
+import df_series
+from df_series import Series, series_from_chunked, series_ints, series_floats
+import df_expr
+from df_expr import ColExpr, BoundExpr, bind_expr
+import df_hash
+from df_hash import canonical_composite_key, canonical_scalar_key, keys_equal_rows
+
+def _abs_f_gb(x: float) -> float:
+    if x < 0.0:
+        return -x
+    return x
+
+class RelTable:
+    schema: FrameSchema
+    cols: list[Series]
+    row_count: int
+
+    def __init__(self: RelTable, fschema: FrameSchema, cols: list[Series], row_count: int) -> None:
+        self.schema = fschema
+        self.cols = cols
+        self.row_count = row_count
+
+class GroupAggSpec:
+    op: str          # "count" | "count_valid" | "sum" | "mean" | "variance" | "std" | "min" | "max" | "first" | "last" | "n_unique"
+    target_col: str
+    output_col: str
+    ddof: int
+    max_unique_state: int
+
+    def __init__(self: GroupAggSpec, op: str, target_col: str, output_col: str, ddof: int = 1, max_unique_state: int = 1000000) -> None:
+        if output_col == "":
+            raise SchemaError("GroupAggSpec output_col cannot be empty")
+        self.op = "count" if op == "len" else op
+        self.target_col = target_col
+        self.output_col = output_col
+        self.ddof = ddof
+        self.max_unique_state = max_unique_state
+
+class PartialAggState:
+    """Mergeable online accumulator state (Welford + Neumaier + extrema + first/last + bounded distinct)."""
+    op: str
+    dtype: DType
+    total_rows: int
+    valid_count: int
+    sum_i: int
+    sum_f: float
+    comp_f: float
+    w_mean: float
+    w_m2: float
+    sum_d: Decimal
+    has_extrema: bool
+    ext_i: int
+    ext_f: float
+    ext_s: str
+    ext_d: Decimal
+    first_set: bool
+    last_set: bool
+    first_i: int
+    first_f: float
+    first_s: str
+    first_b: bool
+    first_d: Decimal
+    last_i: int
+    last_f: float
+    last_s: str
+    last_b: bool
+    last_d: Decimal
+    uniq_seen: dict[str, bool]
+    max_unique_state: int
+    ddof: int
+
+    def __init__(self: PartialAggState, op: str, dt: DType, ddof: int = 1, max_unique_state: int = 1000000) -> None:
+        self.op = op
+        self.dtype = dt
+        self.total_rows = 0
+        self.valid_count = 0
+        self.sum_i = 0
+        self.sum_f = 0.0
+        self.comp_f = 0.0
+        self.w_mean = 0.0
+        self.w_m2 = 0.0
+        self.sum_d = nox.decimal.from_int(0)
+        self.has_extrema = False
+        self.ext_i = 0
+        self.ext_f = 0.0
+        self.ext_s = ""
+        self.ext_d = nox.decimal.from_int(0)
+        self.first_set = False
+        self.last_set = False
+        self.first_i = 0
+        self.first_f = 0.0
+        self.first_s = ""
+        self.first_b = False
+        self.first_d = nox.decimal.from_int(0)
+        self.last_i = 0
+        self.last_f = 0.0
+        self.last_s = ""
+        self.last_b = False
+        self.last_d = nox.decimal.from_int(0)
+        self.uniq_seen = {}
+        self.max_unique_state = max_unique_state
+        self.ddof = ddof
+
+    def update(self: PartialAggState, s: Series, row: int) -> None:
+        self.total_rows = self.total_rows + 1
+        if self.op == "count":
+            return
+        if s.is_null(row):
+            return
+        self.valid_count = self.valid_count + 1
+        if self.op == "count_valid":
+            return
+
+        c: int = self.dtype.id_code()
+        if self.op == "n_unique":
+            uk: str = canonical_scalar_key(s, row, False)
+            if not (uk in self.uniq_seen):
+                if len(self.uniq_seen) >= self.max_unique_state:
+                    raise ResourceLimitError("n_unique distinct state exceeded max_unique_state=" + str(self.max_unique_state))
+                self.uniq_seen[uk] = True
+            return
+
+        is_int_t: bool = self.dtype.is_signed_int() or (self.dtype.is_unsigned_int() and c != 9) or self.dtype.is_temporal()
+        if self.op == "sum":
+            if is_int_t:
+                self.sum_i = checked_add_int64(self.sum_i, s.get_int(row), "GroupBy.sum")
+            elif c == 11:
+                x: float = s.get_float(row)
+                t: float = self.sum_f + x
+                if _abs_f_gb(self.sum_f) >= _abs_f_gb(x):
+                    self.comp_f = self.comp_f + ((self.sum_f - t) + x)
+                else:
+                    self.comp_f = self.comp_f + ((x - t) + self.sum_f)
+                self.sum_f = t
+            elif c == 16:
+                self.sum_d = self.sum_d + s.get_decimal(row)
+            return
+
+        if self.op == "mean" or self.op == "variance" or self.op == "std":
+            xv: float = s.get_float(row)
+            t2: float = self.sum_f + xv
+            if _abs_f_gb(self.sum_f) >= _abs_f_gb(xv):
+                self.comp_f = self.comp_f + ((self.sum_f - t2) + xv)
+            else:
+                self.comp_f = self.comp_f + ((xv - t2) + self.sum_f)
+            self.sum_f = t2
+            delta: float = xv - self.w_mean
+            self.w_mean = self.w_mean + (delta / float(self.valid_count))
+            delta2: float = xv - self.w_mean
+            self.w_m2 = self.w_m2 + (delta * delta2)
+            return
+
+        if self.op == "min" or self.op == "max":
+            want_min: bool = self.op == "min"
+            if is_int_t:
+                iv: int = s.get_int(row)
+                if not self.has_extrema or (want_min and iv < self.ext_i) or ((not want_min) and iv > self.ext_i):
+                    self.ext_i = iv
+                    self.has_extrema = True
+            elif c == 11:
+                fv: float = s.get_float(row)
+                if not self.has_extrema:
+                    self.ext_f = fv
+                    self.has_extrema = True
+                elif is_nan(self.ext_f):
+                    pass
+                elif is_nan(fv) or (want_min and fv < self.ext_f) or ((not want_min) and fv > self.ext_f):
+                    self.ext_f = fv
+            elif c == 12 or c == 17:
+                sv: str = s.get_str(row)
+                if not self.has_extrema or (want_min and sv < self.ext_s) or ((not want_min) and sv > self.ext_s):
+                    self.ext_s = sv
+                    self.has_extrema = True
+            elif c == 16:
+                dv: Decimal = s.get_decimal(row)
+                if not self.has_extrema or (want_min and dv < self.ext_d) or ((not want_min) and dv > self.ext_d):
+                    self.ext_d = dv
+                    self.has_extrema = True
+            return
+
+        if self.op == "first" or self.op == "last":
+            if self.op == "first" and self.first_set:
+                return
+            if is_int_t:
+                iv2: int = s.get_int(row)
+                if not self.first_set:
+                    self.first_i = iv2
+                self.last_i = iv2
+            elif c == 11:
+                fv2: float = s.get_float(row)
+                if not self.first_set:
+                    self.first_f = fv2
+                self.last_f = fv2
+            elif c == 12 or c == 17:
+                sv2: str = s.get_str(row)
+                if not self.first_set:
+                    self.first_s = sv2
+                self.last_s = sv2
+            elif c == 1:
+                bv2: bool = s.get_bool(row)
+                if not self.first_set:
+                    self.first_b = bv2
+                self.last_b = bv2
+            elif c == 16:
+                dv2: Decimal = s.get_decimal(row)
+                if not self.first_set:
+                    self.first_d = dv2
+                self.last_d = dv2
+            self.first_set = True
+            self.last_set = True
+
+    def merge(self: PartialAggState, other: PartialAggState) -> None:
+        """Associative/Chan merge for distributed/chunked/parallel partial aggregation."""
+        if self.op != other.op or not self.dtype.equals(other.dtype):
+            raise DTypeError("cannot merge incompatible PartialAggState")
+        self.total_rows = self.total_rows + other.total_rows
+        if other.valid_count == 0:
+            return
+        if self.valid_count == 0:
+            self.valid_count = other.valid_count
+            self.sum_i = other.sum_i
+            self.sum_f = other.sum_f
+            self.comp_f = other.comp_f
+            self.w_mean = other.w_mean
+            self.w_m2 = other.w_m2
+            self.sum_d = other.sum_d
+            self.has_extrema = other.has_extrema
+            self.ext_i = other.ext_i
+            self.ext_f = other.ext_f
+            self.ext_s = other.ext_s
+            self.ext_d = other.ext_d
+            self.first_set = other.first_set
+            self.first_i = other.first_i
+            self.first_f = other.first_f
+            self.first_s = other.first_s
+            self.first_b = other.first_b
+            self.first_d = other.first_d
+            self.last_set = other.last_set
+            self.last_i = other.last_i
+            self.last_f = other.last_f
+            self.last_s = other.last_s
+            self.last_b = other.last_b
+            self.last_d = other.last_d
+            for k in other.uniq_seen:
+                self.uniq_seen[k] = True
+            return
+
+        c: int = self.dtype.id_code()
+        is_int_t: bool = self.dtype.is_signed_int() or (self.dtype.is_unsigned_int() and c != 9) or self.dtype.is_temporal()
+        if self.op == "sum":
+            self.valid_count = self.valid_count + other.valid_count
+            if is_int_t:
+                self.sum_i = checked_add_int64(self.sum_i, other.sum_i, "PartialAggState.merge")
+            elif c == 11:
+                tot_s: float = (self.sum_f + self.comp_f) + (other.sum_f + other.comp_f)
+                self.sum_f = tot_s
+                self.comp_f = 0.0
+            elif c == 16:
+                self.sum_d = self.sum_d + other.sum_d
+            return
+
+        if self.op == "mean" or self.op == "variance" or self.op == "std":
+            # Chan's parallel Welford merge
+            n_a: int = self.valid_count
+            n_b: int = other.valid_count
+            n_ab: int = n_a + n_b
+            delta: float = other.w_mean - self.w_mean
+            self.w_m2 = self.w_m2 + other.w_m2 + (delta * delta * (float(n_a * n_b) / float(n_ab)))
+            self.w_mean = self.w_mean + (delta * (float(n_b) / float(n_ab)))
+            self.sum_f = (self.sum_f + self.comp_f) + (other.sum_f + other.comp_f)
+            self.comp_f = 0.0
+            self.valid_count = n_ab
+            return
+
+        self.valid_count = self.valid_count + other.valid_count
+        if self.op == "min" or self.op == "max":
+            want_min: bool = self.op == "min"
+            if is_int_t and ((want_min and other.ext_i < self.ext_i) or ((not want_min) and other.ext_i > self.ext_i)):
+                self.ext_i = other.ext_i
+            elif c == 11:
+                if is_nan(self.ext_f):
+                    pass
+                elif is_nan(other.ext_f) or (want_min and other.ext_f < self.ext_f) or ((not want_min) and other.ext_f > self.ext_f):
+                    self.ext_f = other.ext_f
+            elif (c == 12 or c == 17) and ((want_min and other.ext_s < self.ext_s) or ((not want_min) and other.ext_s > self.ext_s)):
+                self.ext_s = other.ext_s
+            elif c == 16 and ((want_min and other.ext_d < self.ext_d) or ((not want_min) and other.ext_d > self.ext_d)):
+                self.ext_d = other.ext_d
+        elif self.op == "last" and other.last_set:
+            self.last_i = other.last_i
+            self.last_f = other.last_f
+            self.last_s = other.last_s
+            self.last_b = other.last_b
+            self.last_d = other.last_d
+        elif self.op == "n_unique":
+            for k2 in other.uniq_seen:
+                if not (k2 in self.uniq_seen):
+                    if len(self.uniq_seen) >= self.max_unique_state:
+                        raise ResourceLimitError("n_unique distinct state exceeded max_unique_state=" + str(self.max_unique_state))
+                    self.uniq_seen[k2] = True
+
+def _spec_out_dtype(spec: GroupAggSpec, in_dt: DType) -> DType:
+    op: str = spec.op
+    if op == "count" or op == "count_valid" or op == "n_unique":
+        return dtype_int64()
+    if op == "mean" or op == "variance" or op == "std":
+        if not in_dt.is_numeric() or in_dt.id_code() == 16:
+            raise DTypeError(op + " unsupported on dtype: " + in_dt.name())
+        return dtype_float64()
+    if op == "sum":
+        if in_dt.is_signed_int() or (in_dt.is_unsigned_int() and in_dt.id_code() != 9):
+            return dtype_int64()
+        if in_dt.id_code() == 11 or in_dt.id_code() == 16:
+            return in_dt
+        raise DTypeError("sum unsupported on dtype: " + in_dt.name())
+    if op == "min" or op == "max" or op == "first" or op == "last":
+        return in_dt
+    raise DTypeError("unknown group agg op: " + op)
+
+def _materialize_agg_series(spec: GroupAggSpec, out_dt: DType, states: list[PartialAggState]) -> Series:
+    g: int = len(states)
+    op: str = spec.op
+    if out_dt.id_code() == 5 or out_dt.is_signed_int() or (out_dt.is_unsigned_int() and out_dt.id_code() != 9) or out_dt.is_temporal():
+        ib: IntColumnBuilder = IntColumnBuilder(out_dt, g)
+        i: int = 0
+        while i < g:
+            st: PartialAggState = states[i]
+            if op == "count":
+                ib.append_int(st.total_rows)
+            elif op == "count_valid":
+                ib.append_int(st.valid_count)
+            elif op == "n_unique":
+                ib.append_int(len(st.uniq_seen))
+            elif st.valid_count == 0:
+                ib.append_null()
+            elif op == "sum":
+                ib.append_int(st.sum_i)
+            elif op == "min" or op == "max":
+                ib.append_int(st.ext_i)
+            elif op == "first":
+                ib.append_int(st.first_i)
+            elif op == "last":
+                ib.append_int(st.last_i)
+            i = i + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(out_dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+    if out_dt.id_code() == 11:
+        fb: FloatColumnBuilder = FloatColumnBuilder(g)
+        i2: int = 0
+        while i2 < g:
+            st2: PartialAggState = states[i2]
+            if st2.valid_count == 0:
+                fb.append_null()
+            elif op == "sum":
+                fb.append_float(st2.sum_f + st2.comp_f)
+            elif op == "mean":
+                fb.append_float((st2.sum_f + st2.comp_f) / float(st2.valid_count))
+            elif op == "variance":
+                if st2.valid_count <= st2.ddof:
+                    fb.append_null()
+                else:
+                    fb.append_float(st2.w_m2 / float(st2.valid_count - st2.ddof))
+            elif op == "std":
+                if st2.valid_count <= st2.ddof:
+                    fb.append_null()
+                else:
+                    vr: float = st2.w_m2 / float(st2.valid_count - st2.ddof)
+                    fb.append_float(0.0 if vr < 0.0 else nox.mathx.sqrt(vr))
+            elif op == "min" or op == "max":
+                fb.append_float(st2.ext_f)
+            elif op == "first":
+                fb.append_float(st2.first_f)
+            elif op == "last":
+                fb.append_float(st2.last_f)
+            i2 = i2 + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+    if out_dt.id_code() == 12 or out_dt.id_code() == 17:
+        ub: Utf8ColumnBuilder = Utf8ColumnBuilder(g, False)
+        i3: int = 0
+        while i3 < g:
+            st3: PartialAggState = states[i3]
+            if st3.valid_count == 0:
+                ub.append_null()
+            elif op == "min" or op == "max":
+                ub.append_str(st3.ext_s)
+            elif op == "first":
+                ub.append_str(st3.first_s)
+            elif op == "last":
+                ub.append_str(st3.last_s)
+            i3 = i3 + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+
+    if out_dt.id_code() == 1:
+        bb: BoolColumnBuilder = BoolColumnBuilder(g)
+        i4: int = 0
+        while i4 < g:
+            st4: PartialAggState = states[i4]
+            if st4.valid_count == 0:
+                bb.append_null()
+            elif op == "first":
+                bb.append_bool(st4.first_b)
+            elif op == "last":
+                bb.append_bool(st4.last_b)
+            i4 = i4 + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(dtype_bool(), [bb.finish()]).rechunk(default_chunk_rows()))
+
+    if out_dt.id_code() == 16:
+        db: DecimalColumnBuilder = DecimalColumnBuilder(out_dt, g)
+        i5: int = 0
+        while i5 < g:
+            st5: PartialAggState = states[i5]
+            if st5.valid_count == 0:
+                db.append_null()
+            elif op == "sum":
+                db.append_decimal(st5.sum_d)
+            elif op == "min" or op == "max":
+                db.append_decimal(st5.ext_d)
+            elif op == "first":
+                db.append_decimal(st5.first_d)
+            elif op == "last":
+                db.append_decimal(st5.last_d)
+            i5 = i5 + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(out_dt, [db.finish()]).rechunk(default_chunk_rows()))
+
+    raise UnsupportedFeatureError("unsupported GroupBy aggregate output dtype: " + out_dt.name())
+
+def _assign_group_ids_int64_single(key_s: Series, row_count: int, drop_nulls: bool, max_groups: int, rep_rows: list[int]) -> list[int]:
+    gids: list[int] = [-1] * row_count
+    seen: dict[int, int] = {}
+    null_gid: int = -1
+    ca: ChunkedArray = key_s.chunked()
+    nc: int = ca.num_chunks()
+    base_r: int = 0
+    ci: int = 0
+    while ci < nc:
+        ch: ColChunk = ca.chunk(ci)
+        clen: int = ch.len()
+        ints: list[int] = ch.raw_ints_unsafe()
+        has_nulls: bool = ch.null_count() > 0
+        bm: NullBitmap = ch.validity()
+        loc: int = 0
+        if not has_nulls:
+            while loc < clen:
+                v: int = ints[loc]
+                gid: int = -1
+                if v in seen:
+                    gid = seen[v]
+                else:
+                    gid = len(rep_rows)
+                    if max_groups > 0 and gid + 1 > max_groups:
+                        raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                    rep_rows.append(base_r + loc)
+                    seen[v] = gid
+                gids[base_r + loc] = gid
+                loc = loc + 1
+        else:
+            while loc < clen:
+                gr: int = base_r + loc
+                if not bm.is_valid(loc):
+                    if not drop_nulls:
+                        if null_gid < 0:
+                            null_gid = len(rep_rows)
+                            if max_groups > 0 and null_gid + 1 > max_groups:
+                                raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                            rep_rows.append(gr)
+                        gids[gr] = null_gid
+                else:
+                    v2: int = ints[loc]
+                    gid2: int = -1
+                    if v2 in seen:
+                        gid2 = seen[v2]
+                    else:
+                        gid2 = len(rep_rows)
+                        if max_groups > 0 and gid2 + 1 > max_groups:
+                            raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                        rep_rows.append(gr)
+                        seen[v2] = gid2
+                    gids[gr] = gid2
+                loc = loc + 1
+        base_r = base_r + clen
+        ci = ci + 1
+    return gids
+
+def _hash_bytes_safe(bs: list[u8], s_off: int, e_off: int) -> int:
+    # Polynomial mod prime (< 2^53) so mul never overflows 64-bit signed ints on any backend
+    h: int = 2166136261
+    p: int = s_off
+    while p < e_off:
+        h = (h * 131 + int(bs[p])) % 9007199254740881
+        p = p + 1
+    return h
+
+def _bytes_slice_eq(a: list[u8], a_s: int, a_e: int, b: list[u8], b_s: int, b_e: int) -> bool:
+    la: int = a_e - a_s
+    if la != (b_e - b_s):
+        return False
+    k: int = 0
+    while k < la:
+        if a[a_s + k] != b[b_s + k]:
+            return False
+        k = k + 1
+    return True
+
+def _assign_group_ids_utf8_single(key_s: Series, row_count: int, drop_nulls: bool, max_groups: int, rep_rows: list[int]) -> list[int]:
+    gids: list[int] = [-1] * row_count
+    buckets: dict[int, list[int]] = {}
+    rep_chunks: list[ColChunk] = []
+    rep_offs: list[int] = []
+    null_gid: int = -1
+
+    ca: ChunkedArray = key_s.chunked()
+    nc: int = ca.num_chunks()
+    base_r: int = 0
+    ci: int = 0
+    while ci < nc:
+        ch: ColChunk = ca.chunk(ci)
+        clen: int = ch.len()
+        offs: list[int] = ch._offsets
+        bs: list[u8] = ch._bytes
+        has_nulls: bool = ch.null_count() > 0
+        bm: NullBitmap = ch.validity()
+        loc: int = 0
+        while loc < clen:
+            gr: int = base_r + loc
+            if has_nulls and (not bm.is_valid(loc)):
+                if not drop_nulls:
+                    if null_gid < 0:
+                        null_gid = len(rep_rows)
+                        if max_groups > 0 and null_gid + 1 > max_groups:
+                            raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                        rep_rows.append(gr)
+                        rep_chunks.append(ch)
+                        rep_offs.append(loc)
+                    gids[gr] = null_gid
+            else:
+                s_off: int = offs[loc]
+                e_off: int = offs[loc + 1]
+                h: int = _hash_bytes_safe(bs, s_off, e_off)
+                gid: int = -1
+                if h in buckets:
+                    cand: list[int] = buckets[h]
+                    bi: int = 0
+                    while bi < len(cand):
+                        cgid: int = cand[bi]
+                        rch: ColChunk = rep_chunks[cgid]
+                        rloc: int = rep_offs[cgid]
+                        if _bytes_slice_eq(bs, s_off, e_off, rch._bytes, rch._offsets[rloc], rch._offsets[rloc + 1]):
+                            gid = cgid
+                            break
+                        bi = bi + 1
+                if gid < 0:
+                    gid = len(rep_rows)
+                    if max_groups > 0 and gid + 1 > max_groups:
+                        raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                    rep_rows.append(gr)
+                    rep_chunks.append(ch)
+                    rep_offs.append(loc)
+                    if h in buckets:
+                        bref: list[int] = buckets[h]
+                        bref.append(gid)
+                        buckets[h] = bref
+                    else:
+                        buckets[h] = [gid]
+                gids[gr] = gid
+            loc = loc + 1
+        base_r = base_r + clen
+        ci = ci + 1
+    return gids
+
+def _assign_group_ids_generic(key_cols: list[Series], row_count: int, drop_nulls: bool, max_groups: int, rep_rows: list[int]) -> list[int]:
+    gids: list[int] = [-1] * row_count
+    buckets: dict[str, list[int]] = {}
+    nk: int = len(key_cols)
+    r: int = 0
+    while r < row_count:
+        if drop_nulls:
+            has_null: bool = False
+            kj: int = 0
+            while kj < nk:
+                if key_cols[kj].is_null(r):
+                    has_null = True
+                    break
+                kj = kj + 1
+            if has_null:
+                r = r + 1
+                continue
+
+        hk: str = canonical_composite_key(key_cols, r, False)
+        gid: int = -1
+        if hk in buckets:
+            cand: list[int] = buckets[hk]
+            bi: int = 0
+            while bi < len(cand):
+                cand_gid: int = cand[bi]
+                if keys_equal_rows(key_cols, r, key_cols, rep_rows[cand_gid], True, True, False):
+                    gid = cand_gid
+                    break
+                bi = bi + 1
+        if gid < 0:
+            gid = len(rep_rows)
+            if max_groups > 0 and gid + 1 > max_groups:
+                raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+            rep_rows.append(r)
+            if hk in buckets:
+                bref: list[int] = buckets[hk]
+                bref.append(gid)
+                buckets[hk] = bref
+            else:
+                buckets[hk] = [gid]
+        gids[r] = gid
+        r = r + 1
+    return gids
+
+def _fast_agg_spec_column(spec: GroupAggSpec, in_s: Series, out_dt: DType, gids: list[int], row_count: int, ng: int) -> Series:
+    op: str = spec.op
+    if op == "count":
+        cnts: list[int] = [0] * ng
+        r: int = 0
+        while r < row_count:
+            g: int = gids[r]
+            if g >= 0:
+                cnts[g] = cnts[g] + 1
+            r = r + 1
+        return series_ints(spec.output_col, cnts)
+
+    if op == "count_valid":
+        vcnts: list[int] = [0] * ng
+        ca_cv: ChunkedArray = in_s.chunked()
+        nc_cv: int = ca_cv.num_chunks()
+        base_cv: int = 0
+        ci_cv: int = 0
+        while ci_cv < nc_cv:
+            ch_cv: ColChunk = ca_cv.chunk(ci_cv)
+            clen_cv: int = ch_cv.len()
+            if ch_cv.null_count() == 0:
+                loc_cv: int = 0
+                while loc_cv < clen_cv:
+                    g2: int = gids[base_cv + loc_cv]
+                    if g2 >= 0:
+                        vcnts[g2] = vcnts[g2] + 1
+                    loc_cv = loc_cv + 1
+            else:
+                bm_cv: NullBitmap = ch_cv.validity()
+                loc_cv2: int = 0
+                while loc_cv2 < clen_cv:
+                    g3: int = gids[base_cv + loc_cv2]
+                    if g3 >= 0 and bm_cv.is_valid(loc_cv2):
+                        vcnts[g3] = vcnts[g3] + 1
+                    loc_cv2 = loc_cv2 + 1
+            base_cv = base_cv + clen_cv
+            ci_cv = ci_cv + 1
+        return series_ints(spec.output_col, vcnts)
+
+    in_dt: DType = in_s.dtype()
+    is_int_t: bool = in_dt.is_signed_int() or (in_dt.is_unsigned_int() and in_dt.id_code() != 9) or in_dt.is_temporal()
+    if op == "sum" and is_int_t:
+        sums: list[int] = [0] * ng
+        vc_s: list[int] = [0] * ng
+        ca_i: ChunkedArray = in_s.chunked()
+        nc_i: int = ca_i.num_chunks()
+        base_i: int = 0
+        ci_i: int = 0
+        while ci_i < nc_i:
+            ch_i: ColChunk = ca_i.chunk(ci_i)
+            clen_i: int = ch_i.len()
+            raw_i: list[int] = ch_i.raw_ints_unsafe()
+            if ch_i.null_count() == 0:
+                loc_i: int = 0
+                while loc_i < clen_i:
+                    gi: int = gids[base_i + loc_i]
+                    if gi >= 0:
+                        a: int = sums[gi]
+                        b: int = raw_i[loc_i]
+                        if (b > 0 and a > INT64_MAX - b) or (b < 0 and a < INT64_MIN - b):
+                            raise AggregationError("integer overflow in GroupBy.sum")
+                        sums[gi] = a + b
+                        vc_s[gi] = vc_s[gi] + 1
+                    loc_i = loc_i + 1
+            else:
+                bm_i: NullBitmap = ch_i.validity()
+                loc_i2: int = 0
+                while loc_i2 < clen_i:
+                    gi2: int = gids[base_i + loc_i2]
+                    if gi2 >= 0 and bm_i.is_valid(loc_i2):
+                        a2: int = sums[gi2]
+                        b2: int = raw_i[loc_i2]
+                        if (b2 > 0 and a2 > INT64_MAX - b2) or (b2 < 0 and a2 < INT64_MIN - b2):
+                            raise AggregationError("integer overflow in GroupBy.sum")
+                        sums[gi2] = a2 + b2
+                        vc_s[gi2] = vc_s[gi2] + 1
+                    loc_i2 = loc_i2 + 1
+            base_i = base_i + clen_i
+            ci_i = ci_i + 1
+        ib: IntColumnBuilder = IntColumnBuilder(out_dt, ng)
+        k_i: int = 0
+        while k_i < ng:
+            if vc_s[k_i] == 0:
+                ib.append_null()
+            else:
+                ib.append_int(sums[k_i])
+            k_i = k_i + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(out_dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+    if op == "sum" and in_dt.id_code() == 11:
+        sums_f: list[float] = [0.0] * ng
+        comps_f: list[float] = [0.0] * ng
+        vc_f: list[int] = [0] * ng
+        ca_f: ChunkedArray = in_s.chunked()
+        nc_f: int = ca_f.num_chunks()
+        base_f: int = 0
+        ci_f: int = 0
+        while ci_f < nc_f:
+            ch_f: ColChunk = ca_f.chunk(ci_f)
+            clen_f: int = ch_f.len()
+            raw_f: list[float] = ch_f.raw_floats_unsafe()
+            has_n_f: bool = ch_f.null_count() > 0
+            bm_f: NullBitmap = ch_f.validity()
+            loc_f: int = 0
+            while loc_f < clen_f:
+                gf: int = gids[base_f + loc_f]
+                if gf >= 0 and ((not has_n_f) or bm_f.is_valid(loc_f)):
+                    xf: float = raw_f[loc_f]
+                    sf: float = sums_f[gf]
+                    tf: float = sf + xf
+                    if _abs_f_gb(sf) >= _abs_f_gb(xf):
+                        comps_f[gf] = comps_f[gf] + ((sf - tf) + xf)
+                    else:
+                        comps_f[gf] = comps_f[gf] + ((xf - tf) + sf)
+                    sums_f[gf] = tf
+                    vc_f[gf] = vc_f[gf] + 1
+                loc_f = loc_f + 1
+            base_f = base_f + clen_f
+            ci_f = ci_f + 1
+        fb: FloatColumnBuilder = FloatColumnBuilder(ng)
+        k_f: int = 0
+        while k_f < ng:
+            if vc_f[k_f] == 0:
+                fb.append_null()
+            else:
+                fb.append_float(sums_f[k_f] + comps_f[k_f])
+            k_f = k_f + 1
+        return series_from_chunked(spec.output_col, ChunkedArray(out_dt, [fb.finish()]).rechunk(default_chunk_rows()))
+
+    # General PartialAggState accumulation over allocated O(G) states
+    states: list[PartialAggState] = []
+    gi_s: int = 0
+    while gi_s < ng:
+        states.append(PartialAggState(op, in_dt, spec.ddof, spec.max_unique_state))
+        gi_s = gi_s + 1
+    r_g: int = 0
+    while r_g < row_count:
+        gg: int = gids[r_g]
+        if gg >= 0:
+            states[gg].update(in_s, r_g)
+        r_g = r_g + 1
+    return _materialize_agg_series(spec, out_dt, states)
+
+def rel_group_by_specs(
+    fs: FrameSchema,
+    cols: list[Series],
+    row_count: int,
+    key_names: list[str],
+    specs: list[GroupAggSpec],
+    drop_nulls: bool = False,
+    maintain_order: bool = True,
+    max_groups: int = 0
+) -> RelTable:
+    if len(key_names) == 0:
+        raise ColumnNotFoundError("group_by requires at least one key column")
+
+    key_cols: list[Series] = []
+    key_seen: dict[str, bool] = {}
+    ki: int = 0
+    while ki < len(key_names):
+        kn: str = key_names[ki]
+        idx: int = fs.index_of(kn)
+        if idx < 0:
+            raise ColumnNotFoundError("group key column not found: '" + kn + "'")
+        if kn in key_seen:
+            raise SchemaError("duplicate group key column: '" + kn + "'")
+        key_seen[kn] = True
+        key_cols.append(cols[idx])
+        ki = ki + 1
+
+    # Validate aggregate specs & resolve source series
+    agg_in_cols: list[Series] = []
+    agg_out_dtypes: list[DType] = []
+    ai: int = 0
+    while ai < len(specs):
+        sp: GroupAggSpec = specs[ai]
+        if sp.target_col == "" and sp.op == "count":
+            agg_in_cols.append(key_cols[0])
+            agg_out_dtypes.append(dtype_int64())
+        else:
+            tidx: int = fs.index_of(sp.target_col)
+            if tidx < 0:
+                raise ColumnNotFoundError("aggregate target column not found: '" + sp.target_col + "'")
+            src_s: Series = cols[tidx]
+            agg_in_cols.append(src_s)
+            agg_out_dtypes.append(_spec_out_dtype(sp, src_s.dtype()))
+        ai = ai + 1
+
+    nk: int = len(key_cols)
+    rep_rows: list[int] = []
+    gids: list[int] = []
+    if nk == 1:
+        k0: Series = key_cols[0]
+        k0_dt: DType = k0.dtype()
+        if k0_dt.is_signed_int() or (k0_dt.is_unsigned_int() and k0_dt.id_code() != 9) or k0_dt.is_temporal():
+            gids = _assign_group_ids_int64_single(k0, row_count, drop_nulls, max_groups, rep_rows)
+        elif k0_dt.id_code() == 12:
+            gids = _assign_group_ids_utf8_single(k0, row_count, drop_nulls, max_groups, rep_rows)
+        else:
+            gids = _assign_group_ids_generic(key_cols, row_count, drop_nulls, max_groups, rep_rows)
+    else:
+        gids = _assign_group_ids_generic(key_cols, row_count, drop_nulls, max_groups, rep_rows)
+
+    ng: int = len(rep_rows)
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    ki2: int = 0
+    while ki2 < nk:
+        ks: Series = key_cols[ki2].take(rep_rows)
+        out_fields.append(FrameField(ks.name(), ks.dtype(), not drop_nulls))
+        out_cols.append(ks)
+        ki2 = ki2 + 1
+
+    ai2: int = 0
+    ns: int = len(specs)
+    while ai2 < ns:
+        res_s: Series = _fast_agg_spec_column(specs[ai2], agg_in_cols[ai2], agg_out_dtypes[ai2], gids, row_count, ng)
+        out_fields.append(FrameField(res_s.name(), res_s.dtype(), True))
+        out_cols.append(res_s)
+        ai2 = ai2 + 1
+
+    return RelTable(FrameSchema(out_fields), out_cols, ng)
+
+def _expr_to_group_spec(e: ColExpr, fs: FrameSchema) -> GroupAggSpec:
+    _b: BoundExpr = bind_expr(e, fs, True)
+    if e.kind != "agg":
+        raise DTypeError("group_by().agg() requires aggregate ColExpr (sum/mean/min/max/count/count_valid/variance/std), got: " + e.kind)
+    if len(e.args) == 0 or e.args[0].kind != "col":
+        raise UnsupportedFeatureError("group_by().agg() target must be col(...) expression")
+    target: str = e.args[0].col_name
+    out_name: str = e.output_name()
+    if out_name == target:
+        out_name = target + "_" + e.op
+    return GroupAggSpec(e.op, target, out_name, e.arg_i1, 1000000)
+
+def rel_group_by_agg(
+    fs: FrameSchema,
+    cols: list[Series],
+    row_count: int,
+    key_names: list[str],
+    agg_exprs: list[ColExpr],
+    drop_nulls: bool = False,
+    maintain_order: bool = True,
+    max_groups: int = 0
+) -> RelTable:
+    if len(agg_exprs) == 0:
+        raise ShapeError("group_by().agg() requires at least 1 aggregate expression")
+    specs: list[GroupAggSpec] = []
+    i: int = 0
+    while i < len(agg_exprs):
+        specs.append(_expr_to_group_spec(agg_exprs[i], fs))
+        i = i + 1
+    return rel_group_by_specs(fs, cols, row_count, key_names, specs, drop_nulls, maintain_order, max_groups)

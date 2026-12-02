@@ -1,0 +1,1254 @@
+# df_temporal.nox — Expansion II E2.7 Freestanding Core Temporal Types, Calendar Intervals,
+# ISO Parse/Format, Dynamic Temporal Grouping, Resampling, Interpolation & Enhanced As-Of Join.
+# Pure Nox, 100% --profile freestanding & wasm32-wasi portable (0 nox.timezone / zig host deps).
+
+__all__: list[str] = [
+    "DateComponents", "FixedDuration", "CalendarInterval", "FixedOffset",
+    "is_leap_year", "days_in_month", "days_from_civil", "civil_from_days",
+    "parse_iso_date_days", "parse_iso_datetime_unit", "format_iso_date", "format_iso_datetime_utc",
+    "add_calendar_interval_utc", "series_durations",
+    "series_parse_date", "series_parse_datetime",
+    "series_add_duration", "series_sub_duration", "series_diff_datetime", "series_add_calendar_interval",
+    "series_dt_truncate", "series_dt_part",
+    "rel_group_by_dynamic", "rel_resample", "series_interpolate", "rel_join_asof_ex"
+]
+
+import nox.strings
+import nox.bytes
+import nox.decimal
+from nox.decimal import Decimal
+import errors
+from errors import DTypeError, SchemaError, ColumnNotFoundError, TypeConversionError, SortError, ShapeError, UnsupportedFeatureError, ResourceLimitError
+import values
+from values import is_nan, checked_add_int64, checked_sub_int64, checked_mul_int64, checked_div_int64
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, NullBitmap,
+    checked_add_nonneg, checked_mul_nonneg,
+    dtype_int64, dtype_float64, dtype_utf8, dtype_date, dtype_datetime, dtype_duration
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, FloatColumnBuilder, Utf8ColumnBuilder, BoolColumnBuilder, DecimalColumnBuilder
+)
+import df_series
+from df_series import Series, series_from_chunked, series_int_width, series_ints, series_floats, series_all_null
+import df_hash
+from df_hash import canonical_composite_key
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec, rel_group_by_specs
+import df_relational
+
+# --- 1. Floor / Modulo Arithmetic Safe on Negative Epochs ---
+
+def _floor_div(a: int, b: int) -> int:
+    if b <= 0:
+        raise DTypeError("divisor must be positive: " + str(b))
+    q: int = a // b
+    rem: int = a - q * b
+    if rem < 0:
+        q = q - 1
+    return q
+
+def _floor_mod(a: int, b: int) -> int:
+    q: int = _floor_div(a, b)
+    return a - q * b
+
+def _ceil_div(a: int, b: int) -> int:
+    if b <= 0:
+        raise DTypeError("divisor must be positive: " + str(b))
+    q: int = _floor_div(a, b)
+    if a - q * b > 0:
+        return q + 1
+    return q
+
+def _unit_ticks_per_sec(unit: str) -> int:
+    if unit == "ms":
+        return 1000
+    if unit == "us":
+        return 1000000
+    if unit == "ns":
+        return 1000000000
+    raise DTypeError("unsupported temporal unit (expected ms/us/ns): '" + unit + "'")
+
+def _unit_ticks_per_day(unit: str) -> int:
+    return 86400 * _unit_ticks_per_sec(unit)
+
+def _pad_z(val: int, width: int) -> str:
+    neg: bool = val < 0
+    v: int = -val if neg else val
+    s: str = str(v)
+    while len(s) < width:
+        s = "0" + s
+    if neg:
+        return "-" + s
+    return s
+
+# --- 2. Proleptic Gregorian Calendar (Hinnant Civil Algorithms) ---
+
+class DateComponents:
+    year: int
+    month: int
+    day: int
+    hour: int
+    minute: int
+    second: int
+    subsecond: int
+    unit: str
+
+    def __init__(
+        self: DateComponents,
+        year: int,
+        month: int,
+        day: int,
+        hour: int = 0,
+        minute: int = 0,
+        second: int = 0,
+        subsecond: int = 0,
+        unit: str = "ms"
+    ) -> None:
+        self.year = year
+        self.month = month
+        self.day = day
+        self.hour = hour
+        self.minute = minute
+        self.second = second
+        self.subsecond = subsecond
+        self.unit = unit
+
+def is_leap_year(year: int) -> bool:
+    if _floor_mod(year, 4) != 0:
+        return False
+    if _floor_mod(year, 100) != 0:
+        return True
+    return _floor_mod(year, 400) == 0
+
+def days_in_month(year: int, month: int) -> int:
+    if month < 1 or month > 12:
+        raise TypeConversionError("invalid month: " + str(month))
+    if month == 2:
+        return 29 if is_leap_year(year) else 28
+    if month == 4 or month == 6 or month == 9 or month == 11:
+        return 30
+    return 31
+
+def days_from_civil(year: int, month: int, day: int) -> int:
+    """Converts proleptic Gregorian (year, month, day) to signed days since 1970-01-01."""
+    if month < 1 or month > 12:
+        raise TypeConversionError("invalid month in date: " + str(month))
+    dim: int = days_in_month(year, month)
+    if day < 1 or day > dim:
+        raise TypeConversionError("invalid day " + str(day) + " for " + str(year) + "-" + str(month))
+    y: int = year - (1 if month <= 2 else 0)
+    era: int = _floor_div(y, 400)
+    yoe: int = y - era * 400
+    m_adj: int = month + (-3 if month > 2 else 9)
+    doy: int = (153 * m_adj + 2) // 5 + day - 1
+    doe: int = yoe * 365 + (yoe // 4) - (yoe // 100) + doy
+    return era * 146097 + doe - 719468
+
+def civil_from_days(z: int) -> DateComponents:
+    """Converts signed days since 1970-01-01 to proleptic Gregorian DateComponents."""
+    z2: int = z + 719468
+    era: int = _floor_div(z2, 146097)
+    doe: int = z2 - era * 146097
+    yoe: int = (doe - (doe // 1460) + (doe // 36524) - (doe // 146096)) // 365
+    y: int = yoe + era * 400
+    doy: int = doe - (365 * yoe + (yoe // 4) - (yoe // 100))
+    mp: int = (5 * doy + 2) // 153
+    d: int = doy - ((153 * mp + 2) // 5) + 1
+    m: int = mp + (3 if mp < 10 else -9)
+    if m <= 2:
+        y = y + 1
+    return DateComponents(y, m, d)
+
+def _components_from_epoch(epoch_val: int, unit: str) -> DateComponents:
+    tp_day: int = _unit_ticks_per_day(unit)
+    tp_sec: int = _unit_ticks_per_sec(unit)
+    days: int = _floor_div(epoch_val, tp_day)
+    rem_day: int = epoch_val - days * tp_day
+    dc: DateComponents = civil_from_days(days)
+    tot_secs: int = rem_day // tp_sec
+    sub: int = rem_day - tot_secs * tp_sec
+    hh: int = tot_secs // 3600
+    mm: int = (tot_secs % 3600) // 60
+    ss: int = tot_secs % 60
+    return DateComponents(dc.year, dc.month, dc.day, hh, mm, ss, sub, unit)
+
+def _epoch_from_components(dc: DateComponents, unit: str) -> int:
+    days: int = days_from_civil(dc.year, dc.month, dc.day)
+    tp_day: int = _unit_ticks_per_day(unit)
+    tp_sec: int = _unit_ticks_per_sec(unit)
+    base: int = checked_mul_int64(days, tp_day, "epoch_from_components")
+    sec_ticks: int = checked_mul_int64(dc.hour * 3600 + dc.minute * 60 + dc.second, tp_sec, "epoch_from_components.secs")
+    res: int = checked_add_int64(base, sec_ticks, "epoch_from_components.add")
+    return checked_add_int64(res, dc.subsecond, "epoch_from_components.sub")
+
+def format_iso_date(epoch_days: int) -> str:
+    dc: DateComponents = civil_from_days(epoch_days)
+    return _pad_z(dc.year, 4) + "-" + _pad_z(dc.month, 2) + "-" + _pad_z(dc.day, 2)
+
+def format_iso_datetime_utc(epoch_val: int, unit: str = "ms") -> str:
+    dc: DateComponents = _components_from_epoch(epoch_val, unit)
+    base: str = (
+        _pad_z(dc.year, 4) + "-" + _pad_z(dc.month, 2) + "-" + _pad_z(dc.day, 2) +
+        "T" + _pad_z(dc.hour, 2) + ":" + _pad_z(dc.minute, 2) + ":" + _pad_z(dc.second, 2)
+    )
+    if dc.subsecond > 0:
+        if unit == "ms":
+            base = base + "." + _pad_z(dc.subsecond, 3)
+        elif unit == "us":
+            base = base + "." + _pad_z(dc.subsecond, 6)
+        else:
+            base = base + "." + _pad_z(dc.subsecond, 9)
+    return base + "Z"
+
+# --- 3. Strict ISO-8601 Date & DateTime Parsers ---
+
+def _parse_uint_digits(raw: list[int], start: int, end: int, ctx: str) -> int:
+    if start >= end:
+        raise TypeConversionError(ctx + ": empty numeric field")
+    acc: int = 0
+    i: int = start
+    while i < end:
+        b: int = raw[i]
+        if b < 48 or b > 57:
+            raise TypeConversionError(ctx + ": non-digit byte")
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    return acc
+
+def parse_iso_date_days(text: str) -> int:
+    """Parses YYYY-MM-DD (including optional leading '-' for negative years) into epoch days."""
+    raw: list[int] = nox.bytes.list_from_str(text)
+    n: int = len(raw)
+    if n < 10:
+        raise TypeConversionError("invalid ISO date: '" + text + "'")
+    neg: bool = False
+    pos: int = 0
+    if raw[0] == 45:
+        neg = True
+        pos = 1
+    if n - pos != 10:
+        raise TypeConversionError("invalid ISO date length: '" + text + "'")
+    if raw[pos + 4] != 45 or raw[pos + 7] != 45:
+        raise TypeConversionError("invalid ISO date separator: '" + text + "'")
+    y: int = _parse_uint_digits(raw, pos, pos + 4, "iso_date.year")
+    if neg:
+        y = -y
+    m: int = _parse_uint_digits(raw, pos + 5, pos + 7, "iso_date.month")
+    d: int = _parse_uint_digits(raw, pos + 8, pos + 10, "iso_date.day")
+    return days_from_civil(y, m, d)
+
+def parse_iso_datetime_unit(text: str, unit: str = "ms") -> int:
+    """Parses YYYY-MM-DD[T ]HH:MM:SS[.fff][Z|±HH:MM|±HHMM] into UTC epoch ticks."""
+    tp_sec: int = _unit_ticks_per_sec(unit)
+    raw: list[int] = nox.bytes.list_from_str(text)
+    n: int = len(raw)
+    if n < 10:
+        raise TypeConversionError("invalid ISO datetime: '" + text + "'")
+    neg: bool = False
+    pos: int = 0
+    if raw[0] == 45:
+        neg = True
+        pos = 1
+    if n - pos < 10 or raw[pos + 4] != 45 or raw[pos + 7] != 45:
+        raise TypeConversionError("invalid ISO datetime date prefix: '" + text + "'")
+    y: int = _parse_uint_digits(raw, pos, pos + 4, "iso_dt.year")
+    if neg:
+        y = -y
+    m: int = _parse_uint_digits(raw, pos + 5, pos + 7, "iso_dt.month")
+    d: int = _parse_uint_digits(raw, pos + 8, pos + 10, "iso_dt.day")
+    cur: int = pos + 10
+    if cur == n:
+        return checked_mul_int64(days_from_civil(y, m, d), _unit_ticks_per_day(unit), "iso_dt")
+
+    # Expect 'T' (84) or ' ' (32)
+    if raw[cur] != 84 and raw[cur] != 32:
+        raise TypeConversionError("invalid ISO datetime T/space separator: '" + text + "'")
+    cur = cur + 1
+    if cur + 8 > n or raw[cur + 2] != 58 or raw[cur + 5] != 58:
+        raise TypeConversionError("invalid ISO datetime HH:MM:SS: '" + text + "'")
+    hh: int = _parse_uint_digits(raw, cur, cur + 2, "iso_dt.hour")
+    mm: int = _parse_uint_digits(raw, cur + 3, cur + 5, "iso_dt.minute")
+    ss: int = _parse_uint_digits(raw, cur + 6, cur + 8, "iso_dt.second")
+    if hh > 23 or mm > 59 or ss > 59:
+        raise TypeConversionError("out-of-range time component in: '" + text + "'")
+    cur = cur + 8
+
+    # Optional fractional seconds
+    sub: int = 0
+    if cur < n and raw[cur] == 46:
+        cur = cur + 1
+        f_start: int = cur
+        while cur < n and raw[cur] >= 48 and raw[cur] <= 57:
+            cur = cur + 1
+        flen: int = cur - f_start
+        if flen == 0 or flen > 9:
+            raise TypeConversionError("invalid fractional seconds in: '" + text + "'")
+        max_dig: int = 3 if unit == "ms" else (6 if unit == "us" else 9)
+        digits_used: int = 0
+        fi: int = f_start
+        while fi < cur and digits_used < max_dig:
+            sub = sub * 10 + (raw[fi] - 48)
+            digits_used = digits_used + 1
+            fi = fi + 1
+        while digits_used < max_dig:
+            sub = sub * 10
+            digits_used = digits_used + 1
+
+    # Optional Z / ±HH:MM / ±HHMM suffix
+    off_sec: int = 0
+    if cur < n:
+        if raw[cur] == 90 or raw[cur] == 122:
+            if cur + 1 != n:
+                raise TypeConversionError("trailing characters after Z in: '" + text + "'")
+        elif raw[cur] == 43 or raw[cur] == 45:
+            off_sign: int = 1 if raw[cur] == 43 else -1
+            cur = cur + 1
+            rem_len: int = n - cur
+            oh: int = 0
+            om: int = 0
+            if rem_len == 5 and raw[cur + 2] == 58:
+                oh = _parse_uint_digits(raw, cur, cur + 2, "iso_dt.off_h")
+                om = _parse_uint_digits(raw, cur + 3, cur + 5, "iso_dt.off_m")
+            elif rem_len == 4:
+                oh = _parse_uint_digits(raw, cur, cur + 2, "iso_dt.off_h")
+                om = _parse_uint_digits(raw, cur + 2, cur + 4, "iso_dt.off_m")
+            else:
+                raise TypeConversionError("invalid timezone offset format in: '" + text + "'")
+            if oh > 23 or om > 59:
+                raise TypeConversionError("timezone offset out of range in: '" + text + "'")
+            off_sec = off_sign * (oh * 3600 + om * 60)
+        else:
+            raise TypeConversionError("unexpected timezone suffix in: '" + text + "'")
+
+    utc_ticks: int = _epoch_from_components(DateComponents(y, m, d, hh, mm, ss, sub, unit), unit)
+    if off_sec != 0:
+        off_ticks: int = checked_mul_int64(off_sec, tp_sec, "iso_dt.offset")
+        utc_ticks = checked_sub_int64(utc_ticks, off_ticks, "iso_dt.offset_adj")
+    return utc_ticks
+
+# --- 4. FixedDuration vs CalendarInterval vs FixedOffset ---
+
+class FixedDuration:
+    """Fixed SI elapsed ticks (never a calendar month/year); offset != calendar."""
+    amount: int
+    unit: str
+
+    def __init__(self: FixedDuration, amount: int, unit: str = "ms") -> None:
+        _tp: int = _unit_ticks_per_sec(unit)
+        self.amount = amount
+        self.unit = unit
+
+    def to_unit(self: FixedDuration, target_unit: str) -> int:
+        if self.unit == target_unit:
+            return self.amount
+        src_tp: int = _unit_ticks_per_sec(self.unit)
+        dst_tp: int = _unit_ticks_per_sec(target_unit)
+        if dst_tp > src_tp:
+            scale: int = dst_tp // src_tp
+            return checked_mul_int64(self.amount, scale, "FixedDuration.to_unit")
+        scale_down: int = src_tp // dst_tp
+        return _floor_div(self.amount, scale_down)
+
+class CalendarInterval:
+    """Variable-length calendar interval (years, months, days) distinct from FixedDuration."""
+    years: int
+    months: int
+    days: int
+
+    def __init__(self: CalendarInterval, years: int = 0, months: int = 0, days: int = 0) -> None:
+        self.years = years
+        self.months = months
+        self.days = days
+
+class FixedOffset:
+    """Fixed UTC offset in seconds (distinct from IANA region timezone IDs which observe DST)."""
+    offset_seconds: int
+
+    def __init__(self: FixedOffset, offset_seconds: int) -> None:
+        if offset_seconds < -86399 or offset_seconds > 86399:
+            raise DTypeError("FixedOffset offset_seconds must be within (-86400, 86400): " + str(offset_seconds))
+        self.offset_seconds = offset_seconds
+
+    def label(self: FixedOffset) -> str:
+        if self.offset_seconds == 0:
+            return "+00:00"
+        sign: str = "+" if self.offset_seconds >= 0 else "-"
+        v: int = self.offset_seconds if self.offset_seconds >= 0 else -self.offset_seconds
+        hh: int = v // 3600
+        mm: int = (v % 3600) // 60
+        return sign + _pad_z(hh, 2) + ":" + _pad_z(mm, 2)
+
+def add_calendar_interval_utc(val: int, unit: str, interval: CalendarInterval, is_date: bool = False) -> int:
+    """Adds calendar months/years with month-end clamping, then fixed calendar days."""
+    total_months: int = interval.years * 12 + interval.months
+    if is_date:
+        dc0: DateComponents = civil_from_days(val)
+        m0_total: int = dc0.year * 12 + (dc0.month - 1) + total_months
+        new_y: int = _floor_div(m0_total, 12)
+        new_m: int = (m0_total - new_y * 12) + 1
+        max_d: int = days_in_month(new_y, new_m)
+        new_d: int = dc0.day if dc0.day <= max_d else max_d
+        base_days: int = days_from_civil(new_y, new_m, new_d)
+        return checked_add_int64(base_days, interval.days, "add_calendar_interval_date")
+
+    dc: DateComponents = _components_from_epoch(val, unit)
+    m0: int = dc.year * 12 + (dc.month - 1) + total_months
+    ny: int = _floor_div(m0, 12)
+    nm: int = (m0 - ny * 12) + 1
+    md: int = days_in_month(ny, nm)
+    nd: int = dc.day if dc.day <= md else md
+    shifted_days: int = checked_add_int64(days_from_civil(ny, nm, nd), interval.days, "add_calendar_interval_dt.days")
+    dc_out: DateComponents = civil_from_days(shifted_days)
+    return _epoch_from_components(DateComponents(dc_out.year, dc_out.month, dc_out.day, dc.hour, dc.minute, dc.second, dc.subsecond, unit), unit)
+
+# --- 5. Columnar Series Temporal Operations (Freestanding) ---
+
+def series_durations(name: str, vals: list[int], time_unit: str = "ms") -> Series:
+    return series_int_width(name, dtype_duration(time_unit), vals)
+
+def series_parse_date(s: Series, out_name: str = "") -> Series:
+    if s.dtype().id_code() != 12:
+        raise DTypeError("series_parse_date requires Utf8 series, got: " + s.dtype().name())
+    n: int = s.len()
+    res_nm: str = out_name if out_name != "" else s.name()
+    ib: IntColumnBuilder = IntColumnBuilder(dtype_date(), n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            ib.append_int(parse_iso_date_days(s.get_str(i)))
+        i = i + 1
+    return series_from_chunked(res_nm, ChunkedArray(dtype_date(), [ib.finish()]).rechunk(default_chunk_rows()))
+
+def series_parse_datetime(s: Series, time_unit: str = "ms", out_name: str = "") -> Series:
+    if s.dtype().id_code() != 12:
+        raise DTypeError("series_parse_datetime requires Utf8 series, got: " + s.dtype().name())
+    dt_out: DType = dtype_datetime(time_unit, "UTC")
+    n: int = s.len()
+    res_nm: str = out_name if out_name != "" else s.name()
+    ib: IntColumnBuilder = IntColumnBuilder(dt_out, n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            ib.append_int(parse_iso_datetime_unit(s.get_str(i), time_unit))
+        i = i + 1
+    return series_from_chunked(res_nm, ChunkedArray(dt_out, [ib.finish()]).rechunk(default_chunk_rows()))
+
+def _temporal_shift_duration(s: Series, dur: FixedDuration, sign: int) -> Series:
+    dt: DType = s.dtype()
+    c: int = dt.id_code()
+    if c != 15 and c != 18:
+        raise DTypeError("FixedDuration arithmetic requires DateTime or Duration series, got: " + dt.name())
+    delta: int = checked_mul_int64(dur.to_unit(dt.time_unit()), sign, "temporal_shift_duration")
+    n: int = s.len()
+    ib: IntColumnBuilder = IntColumnBuilder(dt, n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            ib.append_int(checked_add_int64(s.get_int(i), delta, "temporal_shift_duration"))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+def series_add_duration(s: Series, dur: FixedDuration) -> Series:
+    return _temporal_shift_duration(s, dur, 1)
+
+def series_sub_duration(s: Series, dur: FixedDuration) -> Series:
+    return _temporal_shift_duration(s, dur, -1)
+
+def series_diff_datetime(a: Series, b: Series, out_name: str = "diff") -> Series:
+    """Computes (a - b) returning Duration series in matching DateTime unit (rejects tz/unit mismatch)."""
+    if a.len() != b.len():
+        raise ShapeError("series_diff_datetime length mismatch: " + str(a.len()) + " vs " + str(b.len()))
+    da: DType = a.dtype()
+    db: DType = b.dtype()
+    if da.id_code() != 15 or db.id_code() != 15:
+        raise DTypeError("series_diff_datetime requires two DateTime series")
+    if da.time_unit() != db.time_unit() or da.timezone() != db.timezone():
+        raise DTypeError("series_diff_datetime mismatch: " + da.name() + " vs " + db.name())
+    out_dt: DType = dtype_duration(da.time_unit())
+    n: int = a.len()
+    ib: IntColumnBuilder = IntColumnBuilder(out_dt, n)
+    i: int = 0
+    while i < n:
+        if a.is_null(i) or b.is_null(i):
+            ib.append_null()
+        else:
+            ib.append_int(checked_sub_int64(a.get_int(i), b.get_int(i), "series_diff_datetime"))
+        i = i + 1
+    return series_from_chunked(out_name, ChunkedArray(out_dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+def series_add_calendar_interval(s: Series, interval: CalendarInterval) -> Series:
+    dt: DType = s.dtype()
+    c: int = dt.id_code()
+    if c != 14 and c != 15:
+        raise DTypeError("series_add_calendar_interval requires Date or DateTime series, got: " + dt.name())
+    is_date: bool = (c == 14)
+    u: str = "ms" if is_date else dt.time_unit()
+    n: int = s.len()
+    ib: IntColumnBuilder = IntColumnBuilder(dt, n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            ib.append_int(add_calendar_interval_utc(s.get_int(i), u, interval, is_date))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+def series_dt_truncate(s: Series, every: FixedDuration, mode: str = "floor") -> Series:
+    if mode != "floor" and mode != "ceil":
+        raise DTypeError("series_dt_truncate mode must be 'floor' or 'ceil', got: " + mode)
+    dt: DType = s.dtype()
+    if dt.id_code() != 15:
+        raise DTypeError("series_dt_truncate requires DateTime series, got: " + dt.name())
+    step: int = every.to_unit(dt.time_unit())
+    if step <= 0:
+        raise DTypeError("series_dt_truncate duration must be > 0")
+    n: int = s.len()
+    ib: IntColumnBuilder = IntColumnBuilder(dt, n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            v: int = s.get_int(i)
+            q: int = _floor_div(v, step) if mode == "floor" else _ceil_div(v, step)
+            ib.append_int(checked_mul_int64(q, step, "series_dt_truncate"))
+        i = i + 1
+    return series_from_chunked(s.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+def series_dt_part(s: Series, part: str, out_name: str = "") -> Series:
+    dt: DType = s.dtype()
+    c: int = dt.id_code()
+    if c != 14 and c != 15:
+        raise DTypeError("series_dt_part requires Date or DateTime series, got: " + dt.name())
+    if (
+        part != "year" and part != "month" and part != "day"
+        and part != "hour" and part != "minute" and part != "second"
+        and part != "weekday" and part != "dayofyear"
+    ):
+        raise DTypeError("unknown dt part: '" + part + "'")
+    n: int = s.len()
+    nm: str = out_name if out_name != "" else (s.name() + "_" + part)
+    ib: IntColumnBuilder = IntColumnBuilder(dtype_int64(), n)
+    i: int = 0
+    while i < n:
+        if s.is_null(i):
+            ib.append_null()
+        else:
+            v: int = s.get_int(i)
+            dc: DateComponents = civil_from_days(v) if c == 14 else _components_from_epoch(v, dt.time_unit())
+            out_v: int = 0
+            if part == "year":
+                out_v = dc.year
+            elif part == "month":
+                out_v = dc.month
+            elif part == "day":
+                out_v = dc.day
+            elif part == "hour":
+                out_v = dc.hour
+            elif part == "minute":
+                out_v = dc.minute
+            elif part == "second":
+                out_v = dc.second
+            elif part == "weekday":
+                days_e: int = v if c == 14 else _floor_div(v, _unit_ticks_per_day(dt.time_unit()))
+                # 1970-01-01 was Thursday (ISO weekday 4 -> 0-based Thu=3)
+                out_v = _floor_mod(days_e + 3, 7) + 1
+            else:
+                days_cur: int = days_from_civil(dc.year, dc.month, dc.day)
+                days_jan1: int = days_from_civil(dc.year, 1, 1)
+                out_v = (days_cur - days_jan1) + 1
+            ib.append_int(out_v)
+        i = i + 1
+    return series_from_chunked(nm, ChunkedArray(dtype_int64(), [ib.finish()]).rechunk(default_chunk_rows()))
+
+# --- 6. Dynamic Temporal Grouping, Resampling & Interpolation (E2.7.2 / E2.7.3) ---
+
+def _zero_fill_series(s: Series) -> Series:
+    dt: DType = s.dtype()
+    n: int = s.len()
+    c: int = dt.id_code()
+    if c == 11:
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        i: int = 0
+        while i < n:
+            fb.append_float(s.get_float(i) if s.is_valid(i) else 0.0)
+            i = i + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    if dt.is_signed_int() or (dt.is_unsigned_int() and c != 9) or dt.is_temporal():
+        ib: IntColumnBuilder = IntColumnBuilder(dt, n)
+        j: int = 0
+        while j < n:
+            ib.append_int(s.get_int(j) if s.is_valid(j) else 0)
+            j = j + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+    if c == 16:
+        db: DecimalColumnBuilder = DecimalColumnBuilder(dt, n)
+        z_d: Decimal = nox.decimal.from_int(0)
+        k: int = 0
+        while k < n:
+            db.append_decimal(s.get_decimal(k) if s.is_valid(k) else z_d)
+            k = k + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+    return s
+
+def _fill_col_dir(s: Series, forward: bool) -> Series:
+    dt: DType = s.dtype()
+    n: int = s.len()
+    if n == 0:
+        return s
+    pk: str = dt.physical_kind()
+    if pk == "int64":
+        ib: IntColumnBuilder = IntColumnBuilder(dt, n)
+        vals: list[int] = [0] * n
+        valids: list[bool] = [False] * n
+        has_last: bool = False
+        last_v: int = 0
+        i: int = 0 if forward else (n - 1)
+        while (i < n) if forward else (i >= 0):
+            if s.is_valid(i):
+                last_v = s.get_int(i)
+                has_last = True
+                vals[i] = last_v
+                valids[i] = True
+            elif has_last:
+                vals[i] = last_v
+                valids[i] = True
+            i = i + (1 if forward else -1)
+        j: int = 0
+        while j < n:
+            if valids[j]:
+                ib.append_int(vals[j])
+            else:
+                ib.append_null()
+            j = j + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+    if pk == "float64":
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        vals_f: list[float] = [0.0] * n
+        valids_f: list[bool] = [False] * n
+        has_last_f: bool = False
+        last_f: float = 0.0
+        i2: int = 0 if forward else (n - 1)
+        while (i2 < n) if forward else (i2 >= 0):
+            if s.is_valid(i2):
+                last_f = s.get_float(i2)
+                has_last_f = True
+                vals_f[i2] = last_f
+                valids_f[i2] = True
+            elif has_last_f:
+                vals_f[i2] = last_f
+                valids_f[i2] = True
+            i2 = i2 + (1 if forward else -1)
+        j2: int = 0
+        while j2 < n:
+            if valids_f[j2]:
+                fb.append_float(vals_f[j2])
+            else:
+                fb.append_null()
+            j2 = j2 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    if pk == "decimal":
+        db: DecimalColumnBuilder = DecimalColumnBuilder(dt, n)
+        vals_d: list[Decimal] = [nox.decimal.from_int(0)] * n
+        valids_d: list[bool] = [False] * n
+        has_last_d: bool = False
+        last_d: Decimal = nox.decimal.from_int(0)
+        i3: int = 0 if forward else (n - 1)
+        while (i3 < n) if forward else (i3 >= 0):
+            if s.is_valid(i3):
+                last_d = s.get_decimal(i3)
+                has_last_d = True
+                vals_d[i3] = last_d
+                valids_d[i3] = True
+            elif has_last_d:
+                vals_d[i3] = last_d
+                valids_d[i3] = True
+            i3 = i3 + (1 if forward else -1)
+        j3: int = 0
+        while j3 < n:
+            if valids_d[j3]:
+                db.append_decimal(vals_d[j3])
+            else:
+                db.append_null()
+            j3 = j3 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+    return s
+
+def rel_group_by_dynamic(
+    rt: RelTable,
+    time_col: str,
+    every: FixedDuration,
+    specs: list[GroupAggSpec],
+    by: list[str] | None = None,
+    mode: str = "floor",
+    include_empty_buckets: bool = False,
+    max_buckets: int = 1000000
+) -> RelTable:
+    """Groups time-series rows by fixed bucket boundaries (floor/ceil) with optional partition `by`."""
+    t_idx: int = rt.schema.index_of(time_col)
+    if t_idx < 0:
+        raise ColumnNotFoundError("group_by_dynamic time column not found: '" + time_col + "'")
+    ts: Series = rt.cols[t_idx]
+    tdt: DType = ts.dtype()
+    if tdt.id_code() != 15 and tdt.id_code() != 14:
+        raise DTypeError("group_by_dynamic requires DateTime or Date column, got: " + tdt.name())
+
+    step: int = 0
+    if tdt.id_code() == 15:
+        step = every.to_unit(tdt.time_unit())
+    else:
+        ms_val: int = every.to_unit("ms")
+        if _floor_mod(ms_val, 86400000) != 0:
+            raise DTypeError("Date column requires multiple-of-1-day FixedDuration in group_by_dynamic")
+        step = ms_val // 86400000
+    if step <= 0:
+        raise DTypeError("group_by_dynamic bucket duration must be positive")
+    if mode != "floor" and mode != "ceil":
+        raise DTypeError("group_by_dynamic mode must be 'floor' or 'ceil'")
+
+    # Truncate time column into synthetic bucket series (dropping null timestamps cleanly via non-null bucket pass)
+    n: int = rt.row_count
+    valid_rows: list[int] = []
+    buckets_v: list[int] = []
+    has_b: bool = False
+    min_b: int = 0
+    max_b: int = 0
+    i: int = 0
+    while i < n:
+        if ts.is_valid(i):
+            v: int = ts.get_int(i)
+            q: int = _floor_div(v, step) if mode == "floor" else _ceil_div(v, step)
+            b_val: int = checked_mul_int64(q, step, "group_by_dynamic.bucket")
+            valid_rows.append(i)
+            buckets_v.append(b_val)
+            if not has_b:
+                min_b = b_val
+                max_b = b_val
+                has_b = True
+            else:
+                if b_val < min_b:
+                    min_b = b_val
+                if b_val > max_b:
+                    max_b = b_val
+        i = i + 1
+
+    b_col_name: str = "__atlas_dyn_bucket"
+    sub_cols: list[Series] = []
+    sub_fields: list[FrameField] = []
+    ci: int = 0
+    while ci < len(rt.cols):
+        c_taken: Series = rt.cols[ci].take(valid_rows)
+        sub_cols.append(c_taken)
+        sub_fields.append(rt.schema.field_at(ci))
+        ci = ci + 1
+    b_series: Series = series_int_width(b_col_name, tdt, buckets_v)
+    sub_cols.append(b_series)
+    sub_fields.append(FrameField(b_col_name, tdt, False))
+
+    key_names: list[str] = []
+    if by is not None:
+        bi: int = 0
+        while bi < len(by):
+            key_names.append(by[bi])
+            bi = bi + 1
+    key_names.append(b_col_name)
+
+    gb_res: RelTable = rel_group_by_specs(FrameSchema(sub_fields), sub_cols, len(valid_rows), key_names, specs, True, True, max_buckets)
+
+    # Rename __atlas_dyn_bucket back to time_col
+    rename_idx: int = gb_res.schema.index_of(b_col_name)
+    out_fields: list[FrameField] = []
+    out_cols: list[Series] = []
+    ri: int = 0
+    while ri < len(gb_res.cols):
+        if ri == rename_idx:
+            out_fields.append(FrameField(time_col, tdt, False))
+            out_cols.append(gb_res.cols[ri].rename(time_col))
+        else:
+            out_fields.append(gb_res.schema.field_at(ri))
+            out_cols.append(gb_res.cols[ri])
+        ri = ri + 1
+    out_tbl: RelTable = RelTable(FrameSchema(out_fields), out_cols, gb_res.row_count)
+
+    # Sort output by bucket ascending (for single-series / no-by empty bucket fill)
+    if (not include_empty_buckets) or (by is not None and len(by) > 0) or (not has_b):
+        return out_tbl
+
+    n_span: int = ((max_b - min_b) // step) + 1
+    if n_span > max_buckets:
+        raise ResourceLimitError("resample bucket span " + str(n_span) + " exceeds max_buckets=" + str(max_buckets))
+
+    # Map existing buckets -> row index in out_tbl
+    b_map: dict[int, int] = {}
+    t_out: Series = out_tbl.cols[rename_idx]
+    k: int = 0
+    while k < out_tbl.row_count:
+        b_map[t_out.get_int(k)] = k
+        k = k + 1
+
+    grid_b: list[int] = [0] * n_span
+    gi: int = 0
+    while gi < n_span:
+        grid_b[gi] = checked_add_int64(min_b, checked_mul_int64(gi, step, "resample.grid"), "resample.grid2")
+        gi = gi + 1
+
+    final_cols: list[Series] = []
+    ci2: int = 0
+    while ci2 < len(out_tbl.cols):
+        if ci2 == rename_idx:
+            final_cols.append(series_int_width(time_col, tdt, grid_b))
+        else:
+            src_c: Series = out_tbl.cols[ci2]
+            sdt: DType = src_c.dtype()
+            # Build dense grid Series copying matched rows or nulls
+            take_idx: list[int] = [0] * n_span
+            has_match: list[bool] = [False] * n_span
+            gj: int = 0
+            while gj < n_span:
+                gv: int = grid_b[gj]
+                if gv in b_map:
+                    take_idx[gj] = b_map[gv]
+                    has_match[gj] = True
+                gj = gj + 1
+            final_cols.append(_materialize_grid_col(src_c, sdt, take_idx, has_match))
+        ci2 = ci2 + 1
+    return RelTable(out_tbl.schema, final_cols, n_span)
+
+def _materialize_grid_col(src: Series, dt: DType, take_idx: list[int], has_match: list[bool]) -> Series:
+    n: int = len(has_match)
+    pk: str = dt.physical_kind()
+    if pk == "int64":
+        ib: IntColumnBuilder = IntColumnBuilder(dt, n)
+        i: int = 0
+        while i < n:
+            if has_match[i] and src.is_valid(take_idx[i]):
+                ib.append_int(src.get_int(take_idx[i]))
+            else:
+                ib.append_null()
+            i = i + 1
+        return series_from_chunked(src.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+    if pk == "float64":
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        i2: int = 0
+        while i2 < n:
+            if has_match[i2] and src.is_valid(take_idx[i2]):
+                fb.append_float(src.get_float(take_idx[i2]))
+            else:
+                fb.append_null()
+            i2 = i2 + 1
+        return series_from_chunked(src.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    if pk == "decimal":
+        db: DecimalColumnBuilder = DecimalColumnBuilder(dt, n)
+        i3: int = 0
+        while i3 < n:
+            if has_match[i3] and src.is_valid(take_idx[i3]):
+                db.append_decimal(src.get_decimal(take_idx[i3]))
+            else:
+                db.append_null()
+            i3 = i3 + 1
+        return series_from_chunked(src.name(), ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+    if pk == "utf8_offsets":
+        ub: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+        i4: int = 0
+        while i4 < n:
+            if has_match[i4] and src.is_valid(take_idx[i4]):
+                ub.append_str(src.get_str(take_idx[i4]))
+            else:
+                ub.append_null()
+            i4 = i4 + 1
+        return series_from_chunked(src.name(), ChunkedArray(dtype_utf8(), [ub.finish()]).rechunk(default_chunk_rows()))
+    if pk == "bitpack":
+        bb: BoolColumnBuilder = BoolColumnBuilder(n)
+        i5: int = 0
+        while i5 < n:
+            if has_match[i5] and src.is_valid(take_idx[i5]):
+                bb.append_bool(src.get_bool(take_idx[i5]))
+            else:
+                bb.append_null()
+            i5 = i5 + 1
+        return series_from_chunked(src.name(), ChunkedArray(dt, [bb.finish()]).rechunk(default_chunk_rows()))
+    return series_all_null(src.name(), dt, n)
+
+def rel_resample(
+    rt: RelTable,
+    time_col: str,
+    every: FixedDuration,
+    specs: list[GroupAggSpec],
+    mode: str = "floor",
+    fill_strategy: str = "null",
+    max_buckets: int = 1000000
+) -> RelTable:
+    """Resamples single time-series onto dense fixed-interval grid with explicit gap fill strategy."""
+    if fill_strategy != "null" and fill_strategy != "ffill" and fill_strategy != "bfill" and fill_strategy != "zero":
+        raise DTypeError("resample fill_strategy must be 'null', 'ffill', 'bfill', or 'zero'")
+    base: RelTable = rel_group_by_dynamic(rt, time_col, every, specs, None, mode, True, max_buckets)
+    if fill_strategy == "null":
+        return base
+    t_idx: int = base.schema.index_of(time_col)
+    cols: list[Series] = []
+    i: int = 0
+    while i < len(base.cols):
+        if i == t_idx:
+            cols.append(base.cols[i])
+        elif fill_strategy == "zero":
+            cols.append(_zero_fill_series(base.cols[i]))
+        elif fill_strategy == "ffill":
+            cols.append(_fill_col_dir(base.cols[i], True))
+        else:
+            cols.append(_fill_col_dir(base.cols[i], False))
+        i = i + 1
+    return RelTable(base.schema, cols, base.row_count)
+
+def _num_val_f(s: Series, row: int) -> float:
+    if s.dtype().id_code() == 11:
+        return s.get_float(row)
+    return float(s.get_int(row))
+
+def series_interpolate(
+    s: Series,
+    method: str = "linear",
+    time_s: Series | None = None,
+    limit: int = 0
+) -> Series:
+    """Fills interior nulls via explicit interpolation method: linear, time, nearest, ffill, bfill."""
+    if method != "linear" and method != "time" and method != "nearest" and method != "ffill" and method != "bfill":
+        raise DTypeError("unsupported interpolate method: '" + method + "'")
+    if limit < 0:
+        raise ShapeError("interpolate limit cannot be negative")
+    dt: DType = s.dtype()
+    if dt.id_code() == 16 or (not dt.is_numeric()):
+        if method == "ffill" or method == "bfill":
+            pass
+        else:
+            raise DTypeError("series_interpolate numeric method requires integer/Float64 series, got: " + dt.name())
+    n: int = s.len()
+    if method == "ffill":
+        return _fill_col_dir(s, True) if limit == 0 else _fill_col_limited(s, True, limit)
+    if method == "bfill":
+        return _fill_col_dir(s, False) if limit == 0 else _fill_col_limited(s, False, limit)
+
+    has_t: bool = False
+    t_use: Series = s
+    if time_s != None:
+        t_ok: Series = time_s
+        if t_ok.len() != n:
+            raise ShapeError("series_interpolate time_s length mismatch")
+        t_use = t_ok
+        has_t = True
+    elif method == "time":
+        raise DTypeError("series_interpolate method='time' requires explicit time_s series")
+
+    fb: FloatColumnBuilder = FloatColumnBuilder(n)
+    # Find valid anchor positions (excluding NaN as interpolation anchor)
+    is_anchor: list[bool] = [False] * n
+    anchors: list[int] = []
+    i: int = 0
+    while i < n:
+        if s.is_valid(i):
+            fv: float = _num_val_f(s, i)
+            if not is_nan(fv):
+                is_anchor[i] = True
+                anchors.append(i)
+        i = i + 1
+
+    a_ptr: int = 0
+    r: int = 0
+    while r < n:
+        if s.is_valid(r):
+            fv0: float = _num_val_f(s, r)
+            fb.append_float(fv0)
+        else:
+            while a_ptr < len(anchors) and anchors[a_ptr] < r:
+                a_ptr = a_ptr + 1
+            prev_idx: int = anchors[a_ptr - 1] if a_ptr > 0 else -1
+            next_idx: int = anchors[a_ptr] if a_ptr < len(anchors) else -1
+            if prev_idx < 0 or next_idx < 0:
+                fb.append_null()
+            else:
+                gap_pos: int = r - prev_idx
+                if limit > 0 and gap_pos > limit:
+                    fb.append_null()
+                elif method == "linear":
+                    y0: float = _num_val_f(s, prev_idx)
+                    y1: float = _num_val_f(s, next_idx)
+                    frac: float = float(r - prev_idx) / float(next_idx - prev_idx)
+                    fb.append_float(y0 + (y1 - y0) * frac)
+                elif method == "nearest":
+                    dl: int = (t_use.get_int(r) - t_use.get_int(prev_idx)) if has_t else (r - prev_idx)
+                    dr: int = (t_use.get_int(next_idx) - t_use.get_int(r)) if has_t else (next_idx - r)
+                    pick: int = prev_idx if dl <= dr else next_idx
+                    fb.append_float(_num_val_f(s, pick))
+                else:
+                    # "time": interpolate proportionally along t_use (requires non-null & non-decreasing endpoints)
+                    if t_use.is_null(prev_idx) or t_use.is_null(r) or t_use.is_null(next_idx):
+                        fb.append_null()
+                    else:
+                        tp: float = float(t_use.get_int(prev_idx)) if t_use.dtype().is_temporal() or t_use.dtype().is_integer() else t_use.get_float(prev_idx)
+                        tc: float = float(t_use.get_int(r)) if t_use.dtype().is_temporal() or t_use.dtype().is_integer() else t_use.get_float(r)
+                        tn: float = float(t_use.get_int(next_idx)) if t_use.dtype().is_temporal() or t_use.dtype().is_integer() else t_use.get_float(next_idx)
+                        span_t: float = tn - tp
+                        if span_t <= 0.0:
+                            fb.append_float(_num_val_f(s, prev_idx))
+                        else:
+                            y0t: float = _num_val_f(s, prev_idx)
+                            y1t: float = _num_val_f(s, next_idx)
+                            fb.append_float(y0t + (y1t - y0t) * ((tc - tp) / span_t))
+        r = r + 1
+    return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+
+def _fill_col_limited(s: Series, forward: bool, limit: int) -> Series:
+    dt: DType = s.dtype()
+    n: int = s.len()
+    if n == 0:
+        return s
+    pk: str = dt.physical_kind()
+    if pk == "int64":
+        ib: IntColumnBuilder = IntColumnBuilder(dt, n)
+        vals: list[int] = [0] * n
+        valids: list[bool] = [False] * n
+        has_last: bool = False
+        last_v: int = 0
+        run_null: int = 0
+        i: int = 0 if forward else (n - 1)
+        while (i < n) if forward else (i >= 0):
+            if s.is_valid(i):
+                last_v = s.get_int(i)
+                has_last = True
+                run_null = 0
+                vals[i] = last_v
+                valids[i] = True
+            elif has_last:
+                run_null = run_null + 1
+                if limit == 0 or run_null <= limit:
+                    vals[i] = last_v
+                    valids[i] = True
+            i = i + (1 if forward else -1)
+        j: int = 0
+        while j < n:
+            if valids[j]:
+                ib.append_int(vals[j])
+            else:
+                ib.append_null()
+            j = j + 1
+        return series_from_chunked(s.name(), ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+    if pk == "float64":
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        vals_f: list[float] = [0.0] * n
+        valids_f: list[bool] = [False] * n
+        has_last_f: bool = False
+        last_f: float = 0.0
+        run_null_f: int = 0
+        i2: int = 0 if forward else (n - 1)
+        while (i2 < n) if forward else (i2 >= 0):
+            if s.is_valid(i2):
+                last_f = s.get_float(i2)
+                has_last_f = True
+                run_null_f = 0
+                vals_f[i2] = last_f
+                valids_f[i2] = True
+            elif has_last_f:
+                run_null_f = run_null_f + 1
+                if limit == 0 or run_null_f <= limit:
+                    vals_f[i2] = last_f
+                    valids_f[i2] = True
+            i2 = i2 + (1 if forward else -1)
+        j2: int = 0
+        while j2 < n:
+            if valids_f[j2]:
+                fb.append_float(vals_f[j2])
+            else:
+                fb.append_null()
+            j2 = j2 + 1
+        return series_from_chunked(s.name(), ChunkedArray(dtype_float64(), [fb.finish()]).rechunk(default_chunk_rows()))
+    return s
+
+def rel_join_asof_ex(
+    left: RelTable,
+    right: RelTable,
+    on: str,
+    by: list[str] | None = None,
+    direction: str = "backward",
+    tolerance: int = -1,
+    allow_exact_matches: bool = True,
+    suffix: str = "_right",
+    check_sorted: bool = True
+) -> RelTable:
+    """Enhanced as-of join with per-partition sort verification, unit/tz guard, and allow_exact_matches."""
+    if direction != "backward" and direction != "forward" and direction != "nearest":
+        raise DTypeError("join_asof_ex direction must be backward/forward/nearest, got: " + direction)
+    li_on: int = left.schema.index_of(on)
+    ri_on: int = right.schema.index_of(on)
+    if li_on < 0 or ri_on < 0:
+        raise ColumnNotFoundError("asof 'on' column not found: '" + on + "'")
+    lk: Series = left.cols[li_on]
+    rk: Series = right.cols[ri_on]
+    ldt: DType = lk.dtype()
+    rdt: DType = rk.dtype()
+    if ldt.id_code() != rdt.id_code() or ldt.time_unit() != rdt.time_unit() or ldt.timezone() != rdt.timezone():
+        raise DTypeError("join_asof_ex key dtype mismatch: " + ldt.name() + " vs " + rdt.name())
+    if not (ldt.is_signed_int() or (ldt.is_unsigned_int() and ldt.id_code() != 9) or ldt.is_temporal()):
+        raise DTypeError("join_asof_ex requires integer or temporal 'on' column")
+
+    by_cols_l: list[Series] = []
+    by_cols_r: list[Series] = []
+    has_by: bool = False
+    if by is not None and len(by) > 0:
+        has_by = True
+        bi: int = 0
+        while bi < len(by):
+            lbi: int = left.schema.index_of(by[bi])
+            rbi: int = right.schema.index_of(by[bi])
+            if lbi < 0 or rbi < 0:
+                raise ColumnNotFoundError("join_asof_ex 'by' column not found: '" + by[bi] + "'")
+            by_cols_l.append(left.cols[lbi])
+            by_cols_r.append(right.cols[rbi])
+            bi = bi + 1
+
+    r_parts: dict[str, list[int]] = {}
+    rj: int = 0
+    while rj < right.row_count:
+        if rk.is_valid(rj):
+            pk_r: str = canonical_composite_key(by_cols_r, rj, False) if has_by else "__ALL__"
+            if pk_r in r_parts:
+                pr: list[int] = r_parts[pk_r]
+                if check_sorted and rk.get_int(rj) < rk.get_int(pr[len(pr) - 1]):
+                    raise SortError("right table in join_asof_ex must be sorted ascending on '" + on + "'")
+                pr.append(rj)
+                r_parts[pk_r] = pr
+            else:
+                r_parts[pk_r] = [rj]
+        rj = rj + 1
+
+    # Track per-`by`-partition last left timestamp to validate sort order inside every group!
+    l_last_t: dict[str, int] = {}
+    out_l: list[int] = [0] * left.row_count
+    out_r: list[int] = [-1] * left.row_count
+    li: int = 0
+    while li < left.row_count:
+        out_l[li] = li
+        if lk.is_null(li):
+            li = li + 1
+            continue
+        t_val: int = lk.get_int(li)
+        pk_l: str = canonical_composite_key(by_cols_l, li, False) if has_by else "__ALL__"
+        if check_sorted:
+            if pk_l in l_last_t:
+                if t_val < l_last_t[pk_l]:
+                    raise SortError("left table in join_asof_ex must be sorted ascending on '" + on + "'")
+            l_last_t[pk_l] = t_val
+
+        if not (pk_l in r_parts):
+            li = li + 1
+            continue
+        cand: list[int] = r_parts[pk_l]
+
+        # Binary search for rightmost idx where rk <= t_val (or rk < t_val if not allow_exact_matches)
+        lo: int = 0
+        hi: int = len(cand) - 1
+        ub_pos: int = -1
+        while lo <= hi:
+            mid: int = lo + ((hi - lo) // 2)
+            mv: int = rk.get_int(cand[mid])
+            cond_ok: bool = (mv <= t_val) if allow_exact_matches else (mv < t_val)
+            if cond_ok:
+                ub_pos = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        chosen: int = -1
+        if direction == "backward":
+            if ub_pos >= 0:
+                chosen = cand[ub_pos]
+        elif direction == "forward":
+            # Binary search leftmost idx where rk >= t_val (or rk > t_val)
+            lo2: int = 0
+            hi2: int = len(cand) - 1
+            lb_pos: int = -1
+            while lo2 <= hi2:
+                mid2: int = lo2 + ((hi2 - lo2) // 2)
+                mv2: int = rk.get_int(cand[mid2])
+                cond2: bool = (mv2 >= t_val) if allow_exact_matches else (mv2 > t_val)
+                if cond2:
+                    lb_pos = mid2
+                    hi2 = mid2 - 1
+                else:
+                    lo2 = mid2 + 1
+            if lb_pos >= 0:
+                chosen = cand[lb_pos]
+        else:
+            # nearest: best strictly < (or <=) vs strictly > (or >=)
+            b_idx: int = cand[ub_pos] if ub_pos >= 0 else -1
+            lo3: int = 0
+            hi3: int = len(cand) - 1
+            lb3: int = -1
+            while lo3 <= hi3:
+                mid3: int = lo3 + ((hi3 - lo3) // 2)
+                mv3: int = rk.get_int(cand[mid3])
+                cond3: bool = (mv3 >= t_val) if allow_exact_matches else (mv3 > t_val)
+                if cond3:
+                    lb3 = mid3
+                    hi3 = mid3 - 1
+                else:
+                    lo3 = mid3 + 1
+            f_idx: int = cand[lb3] if lb3 >= 0 else -1
+            if b_idx >= 0 and f_idx >= 0:
+                db: int = t_val - rk.get_int(b_idx)
+                df: int = rk.get_int(f_idx) - t_val
+                chosen = b_idx if db <= df else f_idx
+            elif b_idx >= 0:
+                chosen = b_idx
+            else:
+                chosen = f_idx
+
+        if chosen >= 0 and tolerance >= 0:
+            diff_abs: int = t_val - rk.get_int(chosen)
+            if diff_abs < 0:
+                diff_abs = -diff_abs
+            if diff_abs > tolerance:
+                chosen = -1
+        out_r[li] = chosen
+        li = li + 1
+
+    # Assemble left + non-key right columns cleanly
+    right_take_cols: list[int] = []
+    out_fields: list[FrameField] = []
+    l_seen: dict[str, bool] = {}
+    lc_i: int = 0
+    while lc_i < left.schema.width():
+        lf_f: FrameField = left.schema.field_at(lc_i)
+        out_fields.append(lf_f)
+        l_seen[lf_f.name()] = True
+        lc_i = lc_i + 1
+    rc_i: int = 0
+    while rc_i < right.schema.width():
+        rf_f: FrameField = right.schema.field_at(rc_i)
+        rnm: str = rf_f.name()
+        if rnm != on:
+            final_nm: str = (rnm + suffix) if (rnm in l_seen) else rnm
+            out_fields.append(FrameField(final_nm, rf_f.dtype(), True))
+            right_take_cols.append(rc_i)
+        rc_i = rc_i + 1
+
+    out_cols: list[Series] = []
+    lc_j: int = 0
+    while lc_j < len(left.cols):
+        out_cols.append(left.cols[lc_j])
+        lc_j = lc_j + 1
+    rc_j: int = 0
+    while rc_j < len(right_take_cols):
+        src_r: Series = right.cols[right_take_cols[rc_j]]
+        out_cols.append(df_relational.take_padded(src_r, out_r).rename(out_fields[len(out_cols)].name()))
+        rc_j = rc_j + 1
+    return RelTable(FrameSchema(out_fields), out_cols, left.row_count)

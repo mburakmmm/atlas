@@ -1,0 +1,275 @@
+# tests/kernels_expr_test.nox — Expansion II E2.2 comprehensive test suite:
+# Vectorized kernels vs scalar oracles, Kleene 3VL truth table, checked overflow,
+# IEEE NaN/Inf vs Null, Turkish I/İ/ı/i & emoji UTF-8, Temporal/Decimal expressions,
+# Binder & AST limits, Trusted UDF barrier, try_cast diagnostics, Legacy Expr adapter, DataFrame DSL, & Property differential tests.
+
+import nox.test
+import nox.decimal
+from nox.decimal import Decimal
+import nox.mathx
+import nox.property
+from nox.property import Rng
+import expr
+from expr import Expr, col_gt_int, expr_and as leg_and, col_eq_str
+import values
+from values import INT64_MIN, INT64_MAX, float_nan, float_inf, is_nan
+import atlas_core
+from atlas_core import (
+    DType, dtype_int64, dtype_float64, dtype_bool, dtype_utf8, dtype_decimal, dtype_datetime,
+    Series, DataFrame, ColExpr, BoundExpr, EvalResult, TryCastResult, KernelMeta,
+    series_ints, series_floats, series_bools, series_strs, series_decimals, series_datetimes,
+    series_opt_ints, series_opt_floats, series_opt_bools, series_opt_strs,
+    dataframe_from_series,
+    col, lit_int, lit_float, lit_bool, lit_str, lit_decimal, lit_datetime, lit_null,
+    expr_add, expr_sub, expr_mul, expr_div, expr_floordiv, expr_mod,
+    expr_gt, expr_eq, col_and, col_or, col_not,
+    expr_sum, expr_mean, when, coalesce, udf_expr, expr_from_legacy,
+    bind_expr, eval_expr_columns, eval_expr_with_diagnostics,
+    semantic_registry_lookup, kernel_binary_arith, scalar_oracle_binary_arith,
+    kernel_compare, scalar_oracle_compare, kernel_kleene_and, kernel_kleene_or, kernel_kleene_not,
+    kernel_is_null, kernel_is_nan, kernel_is_finite, kernel_fill_nan, kernel_try_cast,
+    kernel_str_tr_lower, kernel_str_tr_upper, kernel_str_casefold,
+    AtlasError, DTypeError, ColumnNotFoundError, ShapeError, AggregationError,
+    TypeConversionError, ResourceLimitError, UnsupportedFeatureError
+)
+
+def test_semantic_registry_and_checked_overflow() -> None:
+    m_div: KernelMeta = semantic_registry_lookup("floordiv")
+    assert m_div.pushdown_safe and m_div.overflow_policy == "checked_MIN_neg1_and_zero", "registry meta failed"
+    m_sum: KernelMeta = semantic_registry_lookup("sum")
+    assert not m_sum.pushdown_safe and m_sum.deterministic, "sum meta failed"
+
+    # Checked INT64_MIN // -1 and div by 0
+    s_min: Series = series_ints("a", [INT64_MIN])
+    s_neg1: Series = series_ints("b", [-1])
+    s_zero: Series = series_ints("z", [0])
+
+    threw_min: bool = False
+    try:
+        _r: Series = kernel_binary_arith("floordiv", s_min, s_neg1)
+    except AggregationError:
+        threw_min = True
+    assert threw_min, "INT64_MIN // -1 must raise AggregationError"
+
+    threw_z: bool = False
+    try:
+        _r2: Series = kernel_binary_arith("mod", s_min, s_zero)
+    except AggregationError:
+        threw_z = True
+    assert threw_z, "mod by 0 must raise AggregationError"
+
+    # Broadcast shape mismatch (len 3 vs len 2 -> ShapeError)
+    bad_bc: bool = False
+    try:
+        _r3: Series = kernel_binary_arith("add", series_ints("x", [1, 2, 3]), series_ints("y", [4, 5]))
+    except ShapeError:
+        bad_bc = True
+    assert bad_bc, "incompatible broadcast lengths must raise ShapeError"
+
+def test_kleene_3vl_truth_table_and_nan_vs_null() -> None:
+    # Full Kleene 3x3 combinations: True, False, Null
+    a: Series = series_opt_bools("a", [True, True, True, False, False, False, False, False, False], [True, True, True, True, True, True, False, False, False])
+    b: Series = series_opt_bools("b", [True, False, False, True, False, False, True, False, False], [True, True, False, True, True, False, True, True, False])
+
+    and_res: Series = kernel_kleene_and(a, b)
+    assert and_res.is_valid(0) and and_res.get_bool(0), "T & T == T"
+    assert and_res.is_valid(1) and not and_res.get_bool(1), "T & F == F"
+    assert and_res.is_null(2), "T & Null == Null"
+    assert and_res.is_valid(3) and not and_res.get_bool(3), "F & T == F"
+    assert and_res.is_valid(5) and not and_res.get_bool(5), "F & Null == F"
+    assert and_res.is_null(6), "Null & T == Null"
+    assert and_res.is_valid(7) and not and_res.get_bool(7), "Null & F == F"
+    assert and_res.is_null(8), "Null & Null == Null"
+
+    or_res: Series = kernel_kleene_or(a, b)
+    assert or_res.is_valid(2) and or_res.get_bool(2), "T | Null == T"
+    assert or_res.is_null(5), "F | Null == Null"
+    assert or_res.is_valid(6) and or_res.get_bool(6), "Null | T == T"
+    assert or_res.is_null(7), "Null | F == Null"
+    assert or_res.is_null(8), "Null | Null == Null"
+
+    not_res: Series = kernel_kleene_not(series_opt_bools("n", [True, False, False], [True, True, False]))
+    assert not not_res.get_bool(0) and not_res.get_bool(1) and not_res.is_null(2), "Kleene NOT failed"
+
+    # NaN vs Null separation on Float64
+    sf: Series = series_opt_floats("f", [1.0, float_nan(), float_inf(), 0.0], [True, True, True, False])
+    n_null: Series = kernel_is_null(sf)
+    n_nan: Series = kernel_is_nan(sf)
+    n_fin: Series = kernel_is_finite(sf)
+    assert not n_null.get_bool(1) and n_null.get_bool(3), "is_null must distinguish NaN vs Null"
+    assert n_nan.get_bool(1) and not n_nan.get_bool(3), "is_nan must be True for NaN and False for Null"
+    assert n_fin.get_bool(0) and not n_fin.get_bool(1) and not n_fin.get_bool(2) and not n_fin.get_bool(3), "is_finite failed"
+
+    filled_nan: Series = kernel_fill_nan(sf, -1.0)
+    assert filled_nan.get_float(1) == -1.0 and filled_nan.is_null(3), "fill_nan must preserve Null"
+
+def test_math_decimal_temporal_and_strings() -> None:
+    df: DataFrame = dataframe_from_series([
+        series_floats("x", [4.0, 9.0, 2.345]),
+        series_decimals("amt", [nox.decimal.parse("10.10"), nox.decimal.parse("20.20"), nox.decimal.parse("0.70")]),
+        series_datetimes("ts", [1700000000000, 1700086400000, 0]),
+        series_strs("txt", ["  IĞDIR  ", "İstanbul", "a🚀b"])
+    ])
+
+    proj: DataFrame = df.select_exprs([
+        col("x").sqrt().alias("sq"),
+        col("x").round(1).alias("rd"),
+        col("amt").add(lit_decimal(nox.decimal.parse("1.00"))).alias("amt_plus"),
+        col("ts").dt_year().alias("yr"),
+        col("txt").str_trim().str_tr_lower().alias("tr_lo"),
+        col("txt").str_trim().str_casefold().alias("cf"),
+        col("txt").str_len().alias("c_len"),
+        col("txt").str_byte_len().alias("b_len")
+    ])
+
+    assert proj.column("sq").get_float(0) == 2.0 and proj.column("sq").get_float(1) == 3.0, "sqrt failed"
+    assert proj.column("rd").get_float(2) == 2.3, "round half-even failed"
+    assert str(proj.column("amt_plus").get_decimal(0)) == "11.10", "Decimal add expr failed"
+    assert proj.column("yr").get_int(0) == 2023 and proj.column("yr").get_int(2) == 1970, "dt_year failed"
+
+    # Turkish I/İ/ı/i deterministic rules independent of OS locale
+    assert proj.column("tr_lo").get_str(0) == "ığdır", "tr_lower failed: " + proj.column("tr_lo").get_str(0)
+    assert proj.column("tr_lo").get_str(1) == "istanbul", "tr_lower İ failed: " + proj.column("tr_lo").get_str(1)
+    assert proj.column("cf").get_str(0) == "iğdir", "casefold failed: " + proj.column("cf").get_str(0)
+    assert proj.column("c_len").get_int(2) == 3 and proj.column("b_len").get_int(2) == 6, "codepoint vs byte len failed"
+
+    # Turkish tr_upper check
+    up_tr: Series = kernel_str_tr_upper(series_strs("u", ["iğdır"]))
+    assert up_tr.get_str(0) == "İĞDIR", "tr_upper failed: " + up_tr.get_str(0)
+
+def test_when_coalesce_try_cast_and_binder() -> None:
+    df: DataFrame = dataframe_from_series([
+        series_opt_ints("a", [10, 0, 30], [True, False, True]),
+        series_opt_ints("b", [1, 20, 0], [True, True, False]),
+        series_strs("num_s", ["42", "bad", "-7"])
+    ])
+
+    res: DataFrame = df.with_columns([
+        when(col("a").gt(lit_int(15))).then(col("a")).otherwise(lit_int(-1)).alias("w"),
+        coalesce([col("a"), col("b"), lit_int(99)]).alias("coal")
+    ])
+    assert res.column("w").get_int(0) == -1 and res.column("w").get_int(1) == -1 and res.column("w").get_int(2) == 30, "when 3VL Null->otherwise failed"
+    assert res.column("coal").get_int(0) == 10 and res.column("coal").get_int(1) == 20 and res.column("coal").get_int(2) == 30, "coalesce failed"
+
+    # try_cast tracks invalid conversion count explicitly instead of silent failure
+    diag: EvalResult = eval_expr_with_diagnostics(col("num_s").try_cast(dtype_int64()).alias("parsed"), df.schema(), df.columns(), df.height())
+    assert diag.try_cast_failed_count == 1, "try_cast diagnostic fail count mismatch"
+    assert diag.series.get_int(0) == 42 and diag.series.is_null(1) and diag.series.get_int(2) == -7, "try_cast values mismatch"
+
+    # AST depth guard check (> 128 levels)
+    deep: ColExpr = col("a")
+    d: int = 0
+    depth_caught: bool = False
+    try:
+        while d < 140:
+            deep = deep.add(lit_int(1))
+            d = d + 1
+    except ResourceLimitError:
+        depth_caught = True
+    assert depth_caught, "AST depth limit (>128) must raise ResourceLimitError"
+
+    # Binder dependencies & disallowing agg inside filter
+    b_ok: BoundExpr = bind_expr(col("a").add(col("b")).alias("sum_ab"), df.schema(), False)
+    assert len(b_ok.dependencies) == 2 and b_ok.output_dtype.equals(dtype_int64()), "binder deps/dtype failed"
+    agg_in_filter: bool = False
+    try:
+        _bad_b: BoundExpr = bind_expr(col("a").sum().gt(lit_int(0)), df.schema(), False)
+    except DTypeError:
+        agg_in_filter = True
+    assert agg_in_filter, "aggregate in non-agg context must raise DTypeError"
+
+def _udf_double_plus_one(inputs: list[Series]) -> Series:
+    s: Series = inputs[0]
+    out: list[int] = []
+    i: int = 0
+    while i < s.len():
+        out.append(s.get_int(i) * 2 + 1)
+        i = i + 1
+    return series_ints("out", out)
+
+def test_udf_barrier_filter_sort_describe_and_legacy_bridge() -> None:
+    df: DataFrame = dataframe_from_series([
+        series_strs("dept", ["Eng", "Sales", "Eng", "HR"]),
+        series_opt_ints("sal", [100, 80, 0, 100], [True, True, False, True]),
+        series_ints("id", [1, 2, 3, 4])
+    ])
+
+    # UDF with optimizer barrier + strict schema check
+    u_expr: ColExpr = udf_expr("dbl1", [col("id")], [dtype_int64()], dtype_int64(), _udf_double_plus_one, True, True, False, True).alias("id2")
+    bu: BoundExpr = bind_expr(u_expr, df.schema(), False)
+    assert bu.has_udf and bu.optimizer_barrier, "UDF must default to optimizer barrier"
+    df_u: DataFrame = df.with_columns([u_expr])
+    assert df_u.column("id2").get_int(0) == 3 and df_u.column("id2").get_int(3) == 9, "UDF eval failed"
+
+    # Filter keeps ONLY True rows (row 2 has Null sal -> excluded!)
+    filtered: DataFrame = df_u.filter_expr(col("sal").gt(lit_int(85)))
+    assert filtered.height() == 2 and filtered.column("id").get_int(0) == 1 and filtered.column("id").get_int(1) == 4, "3VL filter_expr failed"
+
+    # Explicit legacy Expr bridge vs legacy Table.filter parity (when non-null)
+    leg_pred: Expr = leg_and(col_gt_int("sal", 85), col_eq_str("dept", "Eng"))
+    bridged: ColExpr = expr_from_legacy(leg_pred)
+    f_br: DataFrame = df_u.filter_expr(bridged)
+    assert f_br.height() == 1 and f_br.column("id").get_int(0) == 1, "legacy Expr bridge failed"
+
+    # Stable multi-key sort (Null last by default; tie on sal=100 preserves id 1 before id 4)
+    sorted_df: DataFrame = df.sort_by_keys(["sal", "id"], [False, True], False)
+    assert sorted_df.column("id").get_int(0) == 1 and sorted_df.column("id").get_int(1) == 4 and sorted_df.column("sal").is_null(3), "stable sort_by_keys failed"
+
+    # Describe summary & scalar aggregation select_exprs
+    desc: DataFrame = df.describe()
+    assert desc.height() == 6 and desc.width() == 4, "describe shape failed"
+    aggs: DataFrame = df.select_exprs([col("sal").sum().alias("sum_sal"), col("sal").mean().alias("avg_sal"), col("sal").count_valid().alias("n_valid")])
+    assert aggs.height() == 1 and aggs.column("sum_sal").get_int(0) == 280 and aggs.column("n_valid").get_int(0) == 3, "agg select_exprs failed"
+
+def test_randomized_kernel_vs_scalar_oracle_differential() -> None:
+    rng: Rng = Rng(20261120, 64)
+    trial: int = 0
+    while trial < 12:
+        n: int = rng.int_range(1, 90)
+        va: list[int] = []
+        vb: list[int] = []
+        fa: list[bool] = []
+        fb: list[bool] = []
+        i: int = 0
+        while i < n:
+            va.append(rng.int_range(-5000, 5000))
+            b_val: int = rng.int_range(-500, 500)
+            if b_val == 0:
+                b_val = 1
+            vb.append(b_val)
+            fa.append(rng.int_range(0, 5) != 0)
+            fb.append(rng.int_range(0, 5) != 0)
+            i = i + 1
+
+        sa: Series = series_opt_ints("a", va, fa).rechunk(23)
+        sb: Series = series_opt_ints("b", vb, fb).rechunk(19)
+
+        for op in ["add", "sub", "mul", "floordiv", "mod"]:
+            k_res: Series = kernel_binary_arith(op, sa, sb)
+            o_res: Series = scalar_oracle_binary_arith(op, sa, sb)
+            assert k_res.len() == o_res.len() and k_res.null_count() == o_res.null_count(), "diff len/null on " + op
+            j: int = 0
+            while j < n:
+                assert k_res.is_null(j) == o_res.is_null(j), "diff null idx"
+                if k_res.is_valid(j):
+                    assert k_res.get_int(j) == o_res.get_int(j), "diff value mismatch on " + op
+                j = j + 1
+
+        for cmp_op in ["eq", "neq", "lt", "lte", "gt", "gte"]:
+            kc: Series = kernel_compare(cmp_op, sa, sb)
+            oc: Series = scalar_oracle_compare(cmp_op, sa, sb)
+            j2: int = 0
+            while j2 < n:
+                assert kc.is_null(j2) == oc.is_null(j2), "cmp diff null"
+                if kc.is_valid(j2):
+                    assert kc.get_bool(j2) == oc.get_bool(j2), "cmp diff bool"
+                j2 = j2 + 1
+        trial = trial + 1
+
+test_semantic_registry_and_checked_overflow()
+test_kleene_3vl_truth_table_and_nan_vs_null()
+test_math_decimal_temporal_and_strings()
+test_when_coalesce_try_cast_and_binder()
+test_udf_barrier_filter_sort_describe_and_legacy_bridge()
+test_randomized_kernel_vs_scalar_oracle_differential()
+print("kernels_expr_test passed")

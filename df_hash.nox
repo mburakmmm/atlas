@@ -1,0 +1,164 @@
+# df_hash.nox — Expansion II Collision-Safe Canonical Typed Hash Keys & Post-Hash Exact Equality.
+# Preserves exact Int64 (>2^53) distinction from Float64, canonicalizes -0.0 == +0.0,
+# separates Null vs NaN, normalizes Decimal numeric equivalence when requested,
+# length-prefixes composite values, and enforces post-hash typed comparison on every bucket hit.
+# Pure Nox, 100% freestanding & wasm32-wasi portable.
+
+__all__: list[str] = [
+    "canonical_scalar_key", "canonical_composite_key", "keys_equal_rows"
+]
+
+import nox.decimal
+from nox.decimal import Decimal
+import nox.strings
+import errors
+from errors import DTypeError, UnsupportedFeatureError
+import values
+from values import is_nan
+import df_types
+from df_types import DType
+import df_series
+from df_series import Series
+
+def _normalize_dec_str(d: Decimal) -> str:
+    s: str = str(d)
+    if nox.strings.contains(s, "."):
+        end: int = len(s)
+        while end > 0 and s[end - 1] == "0":
+            end = end - 1
+        if end > 0 and s[end - 1] == ".":
+            end = end - 1
+        s = s[0:end]
+    if s == "-0" or s == "":
+        return "0"
+    return s
+
+def _float_to_canonical_int_str(f: float) -> str:
+    # Check if finite float represents an exact integer within safe [-2^53, 2^53]
+    if is_nan(f):
+        return "F:NaN"
+    if f == 0.0:
+        return "N:0"
+    if f > -9007199254740992.0 and f < 9007199254740992.0:
+        iv: int = int(f)
+        if float(iv) == f:
+            return "N:" + str(iv)
+    return "F:" + str(f)
+
+def canonical_scalar_key(s: Series, row: int, cross_numeric_eq: bool = False) -> str:
+    """Lossless length/type-tagged hash key for single columnar element at row."""
+    if s.is_null(row):
+        return "0:"
+    dt: DType = s.dtype()
+    c: int = dt.id_code()
+    if c == 1:
+        return "B:1" if s.get_bool(row) else "B:0"
+    if dt.is_signed_int() or (dt.is_unsigned_int() and c != 9):
+        iv: int = s.get_int(row)
+        if cross_numeric_eq:
+            return "N:" + str(iv)
+        return "I:" + str(iv)
+    if c == 9:
+        uv: u64 = s.get_u64(row)
+        if cross_numeric_eq and uv <= u64(9223372036854775807):
+            return "N:" + str(uv)
+        return "U:" + str(uv)
+    if c == 11:
+        fv: float = s.get_float(row)
+        if is_nan(fv):
+            return "F:NaN"
+        if fv == 0.0:
+            return "N:0" if cross_numeric_eq else "F:0.0"
+        if cross_numeric_eq:
+            return _float_to_canonical_int_str(fv)
+        return "F:" + str(fv)
+    if c == 12 or c == 17:
+        sv: str = s.get_str(row)
+        return "S:" + str(nox.strings.byte_len(sv)) + ":" + sv
+    if c == 14:
+        return "D:" + str(s.get_int(row))
+    if c == 15:
+        return "T:" + dt.time_unit() + ":" + dt.timezone() + ":" + str(s.get_int(row))
+    if c == 18:
+        return "DUR:" + dt.time_unit() + ":" + str(s.get_int(row))
+    if c == 16:
+        ds: str = _normalize_dec_str(s.get_decimal(row))
+        if cross_numeric_eq:
+            return "N:" + ds
+        return "M:" + ds
+    raise UnsupportedFeatureError("hashing unsupported on dtype: " + dt.name())
+
+def canonical_composite_key(cols: list[Series], row: int, cross_numeric_eq: bool = False) -> str:
+    """Length-prefixed composite hash key preventing boundary delimiter ambiguity."""
+    nc: int = len(cols)
+    if nc == 1:
+        return canonical_scalar_key(cols[0], row, cross_numeric_eq)
+    parts: list[str] = []
+    i: int = 0
+    while i < nc:
+        k: str = canonical_scalar_key(cols[i], row, cross_numeric_eq)
+        parts.append(str(nox.strings.byte_len(k)))
+        parts.append(":")
+        parts.append(k)
+        parts.append("|")
+        i = i + 1
+    return nox.strings.join(parts, "")
+
+def _scalar_eq(sa: Series, r1: int, sb: Series, r2: int, nulls_equal: bool, nan_equal: bool, cross_numeric_eq: bool) -> bool:
+    na: bool = sa.is_null(r1)
+    nb: bool = sb.is_null(r2)
+    if na or nb:
+        return nulls_equal and na and nb
+    da: DType = sa.dtype()
+    db: DType = sb.dtype()
+    ca: int = da.id_code()
+    cb: int = db.id_code()
+
+    if not cross_numeric_eq:
+        # Strict dtype-family equality (Int8..Int64 compatible with Int64, Float64 with Float64, Utf8/Cat compatible)
+        if ca == 1 and cb == 1:
+            return sa.get_bool(r1) == sb.get_bool(r2)
+        if (da.is_signed_int() or (da.is_unsigned_int() and ca != 9)) and (db.is_signed_int() or (db.is_unsigned_int() and cb != 9)):
+            return sa.get_int(r1) == sb.get_int(r2)
+        if ca == 9 and cb == 9:
+            return sa.get_u64(r1) == sb.get_u64(r2)
+        if ca == 11 and cb == 11:
+            f1: float = sa.get_float(r1)
+            f2: float = sb.get_float(r2)
+            if is_nan(f1) and is_nan(f2):
+                return nan_equal
+            if is_nan(f1) or is_nan(f2):
+                return False
+            return f1 == f2  # IEEE -0.0 == +0.0 is True
+        if (ca == 12 or ca == 17) and (cb == 12 or cb == 17):
+            return sa.get_str(r1) == sb.get_str(r2)
+        if ca == 14 and cb == 14:
+            return sa.get_int(r1) == sb.get_int(r2)
+        if ca == 15 and cb == 15:
+            return da.equals(db) and sa.get_int(r1) == sb.get_int(r2)
+        if ca == 16 and cb == 16:
+            return sa.get_decimal(r1) == sb.get_decimal(r2)
+        return False
+
+    # Cross-numeric lossless mode (for explicit legacy key parity)
+    return canonical_scalar_key(sa, r1, True) == canonical_scalar_key(sb, r2, True)
+
+def keys_equal_rows(
+    left_cols: list[Series],
+    r1: int,
+    right_cols: list[Series],
+    r2: int,
+    nulls_equal: bool = False,
+    nan_equal: bool = True,
+    cross_numeric_eq: bool = False
+) -> bool:
+    """Exact post-hash equality check on composite key tuples across left/right Series lists."""
+    k: int = len(left_cols)
+    if k != len(right_cols):
+        return False
+    i: int = 0
+    while i < k:
+        if not _scalar_eq(left_cols[i], r1, right_cols[i], r2, nulls_equal, nan_equal, cross_numeric_eq):
+            return False
+        i = i + 1
+    return True

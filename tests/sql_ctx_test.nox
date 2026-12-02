@@ -1,0 +1,211 @@
+# tests/sql_ctx_test.nox — Expansion II E2.11 SQLContext & atlas_sql_v1 Tests.
+# Covers fluent API vs SQL parity, SQL NULL 3VL, typed positional/named params, SQLi fuzz &
+# unauthorized statement/function rejection, ambiguous columns, CTE/subquery/JOIN/UNION/WINDOW,
+# CancelToken/budget enforcement, and read-only `atlas sql` CLI runner.
+
+import nox.test
+import nox.fs
+import nox.tempfile
+import nox.decimal
+from nox.decimal import parse as dec_parse
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_utf8, dtype_bool,
+    FrameField, FrameSchema, Series, RelTable, DataFrame, LazyFrame,
+    col, lit_int, lit_float, lit_str, expr_gt, expr_eq,
+    series_ints, series_floats, series_strs, series_opt_ints, series_opt_floats, series_opt_strs,
+    lazy_frame, GroupAggSpec,
+    CancelToken, ExecutionOptions,
+    SqlError, ResourceLimitError, CancelledQueryError,
+    SqlLimits, SqlParam, sql_param_null, sql_param_int, sql_param_float, sql_param_str,
+    sql_dialect_capabilities, SQLContext, run_sql_cli
+)
+
+def _build_users_df() -> DataFrame:
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("name", dtype_utf8(), False),
+        FrameField("dept", dtype_utf8(), False),
+        FrameField("salary", dtype_float64(), True)
+    ])
+    return DataFrame(sch, [
+        series_ints("id", [1, 2, 3, 4, 5, 6]),
+        series_strs("name", ["Alice", "Bob", "Charlie", "Diana", "Evan", "Fiona"]),
+        series_strs("dept", ["Eng", "Eng", "Mkt", "Eng", "Mkt", "Sales"]),
+        series_opt_floats("salary", [95000.0, 82000.0, 0.0, 110000.0, 65000.0, 72000.0], [True, True, False, True, True, True])
+    ], 6)
+
+def _build_orders_df() -> DataFrame:
+    sch: FrameSchema = FrameSchema([
+        FrameField("oid", dtype_int64(), False),
+        FrameField("user_id", dtype_int64(), False),
+        FrameField("amount", dtype_float64(), False)
+    ])
+    return DataFrame(sch, [
+        series_ints("oid", [101, 102, 103, 104]),
+        series_ints("user_id", [1, 1, 4, 6]),
+        series_floats("amount", [500.0, 250.0, 900.0, 120.0])
+    ], 4)
+
+def test_fluent_parity_and_optimizer_reuse() -> None:
+    df_u: DataFrame = _build_users_df()
+    ctx: SQLContext = SQLContext()
+    ctx.register("users", df_u)
+
+    caps: dict[str, str] = sql_dialect_capabilities()
+    nox.test.assert_eq_str("atlas_sql_v1", caps["dialect"], "dialect == atlas_sql_v1")
+
+    sql: str = "SELECT dept, COUNT(*) AS cnt, SUM(salary) AS tot FROM users WHERE salary > 70000.0 GROUP BY dept ORDER BY dept ASC LIMIT 2"
+    df_sql: DataFrame = ctx.execute(sql)
+    df_flu: DataFrame = (
+        lazy_frame(df_u)
+        .filter(expr_gt(col("salary"), lit_float(70000.0)))
+        .group_by(["dept"])
+        .agg_specs([GroupAggSpec("count", "", "cnt"), GroupAggSpec("sum", "salary", "tot")])
+        .sort(["dept"], [True])
+        .limit(2)
+        .collect()
+    )
+    nox.test.assert_eq_int(df_flu.row_count(), df_sql.row_count(), "SQL vs Fluent row_count")
+    nox.test.assert_eq_str(df_flu.columns()[0].get_str(0), df_sql.columns()[0].get_str(0), "SQL vs Fluent row 0 dept")
+    nox.test.assert_eq_int(df_flu.columns()[1].get_int(0), df_sql.columns()[1].get_int(0), "SQL vs Fluent row 0 cnt")
+    nox.test.assert_eq_str(df_flu.columns()[0].get_str(1), df_sql.columns()[0].get_str(1), "SQL vs Fluent row 1 dept")
+
+    # Optimizer reuse check via explain()
+    exp_opt: str = ctx.explain(sql, None, None, True)
+    nox.test.assert_true(len(exp_opt) > 0, "explain() produces plan text")
+
+def test_null_3vl_and_typed_parameters() -> None:
+    ctx: SQLContext = SQLContext()
+    ctx.register("users", _build_users_df())
+
+    # SQL 3VL: x = NULL is UNKNOWN (0 rows), NOT IN (1, NULL) is UNKNOWN (0 rows)
+    r_eq_null: DataFrame = ctx.execute("SELECT id FROM users WHERE salary = NULL")
+    nox.test.assert_eq_int(0, r_eq_null.row_count(), "salary = NULL returns 0 rows")
+    r_not_in_null: DataFrame = ctx.execute("SELECT id FROM users WHERE id NOT IN (1, NULL)")
+    nox.test.assert_eq_int(0, r_not_in_null.row_count(), "NOT IN (1, NULL) returns 0 rows")
+
+    # Empty-table ungrouped COUNT(*) returns 1 row with 0
+    r_empty_cnt: DataFrame = ctx.execute("SELECT COUNT(*) AS cnt, SUM(salary) AS tot FROM users WHERE id < 0")
+    nox.test.assert_eq_int(1, r_empty_cnt.row_count(), "empty ungrouped COUNT(*) returns 1 row")
+    nox.test.assert_eq_int(0, r_empty_cnt.columns()[0].get_int(0), "empty ungrouped COUNT(*) == 0")
+    nox.test.assert_true(r_empty_cnt.columns()[1].is_null(0), "empty ungrouped SUM() == NULL")
+
+    # Positional (? / $1) & named (:dept) typed params — SQLi payload in string param is treated strictly as literal!
+    r_pos: DataFrame = ctx.execute(
+        "SELECT id, name FROM users WHERE dept = ? AND salary >= ? ORDER BY id ASC",
+        [sql_param_str("Eng"), sql_param_float(95000.0)]
+    )
+    nox.test.assert_eq_int(2, r_pos.row_count(), "positional params matched 2 rows")
+    nox.test.assert_eq_str("Alice", r_pos.columns()[1].get_str(0), "pos param row 0 Alice")
+
+    r_named: DataFrame = ctx.execute(
+        "SELECT id FROM users WHERE name = :nm",
+        None,
+        {"nm": sql_param_str("' OR '1'='1")}
+    )
+    nox.test.assert_eq_int(0, r_named.row_count(), "SQLi string in named param treated strictly as literal")
+
+def test_joins_ctes_subqueries_union_and_window() -> None:
+    ctx: SQLContext = SQLContext()
+    ctx.register("users", _build_users_df())
+    ctx.register("orders", _build_orders_df())
+
+    # Semi-join via IN (SELECT ...)
+    r_in_sub: DataFrame = ctx.execute("SELECT id, name FROM users WHERE id IN (SELECT user_id FROM orders) ORDER BY id ASC")
+    nox.test.assert_eq_int(3, r_in_sub.row_count(), "IN (SELECT ...) matched 3 distinct users")
+    nox.test.assert_eq_int(1, r_in_sub.columns()[0].get_int(0), "first user id 1")
+    nox.test.assert_eq_int(6, r_in_sub.columns()[0].get_int(2), "third user id 6")
+
+    # Anti-join via NOT IN (SELECT ...)
+    r_not_in_sub: DataFrame = ctx.execute("SELECT id FROM users WHERE id NOT IN (SELECT user_id FROM orders) ORDER BY id ASC")
+    nox.test.assert_eq_int(3, r_not_in_sub.row_count(), "NOT IN (SELECT ...) matched 3 users")
+
+    # UNION ALL + CTE
+    r_cte: DataFrame = ctx.execute(
+        "WITH big AS (SELECT user_id FROM orders WHERE amount >= 500.0) "
+        "SELECT u.name FROM users u INNER JOIN big b ON u.id = b.user_id ORDER BY u.name ASC"
+    )
+    nox.test.assert_eq_int(2, r_cte.row_count(), "CTE + INNER JOIN matched 2 rows")
+
+    # Window ROW_NUMBER() OVER
+    r_win: DataFrame = ctx.execute(
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY salary DESC) AS rn "
+        "FROM users WHERE salary IS NOT NULL ORDER BY id ASC"
+    )
+    nox.test.assert_eq_int(5, r_win.row_count(), "window query matched 5 non-null rows")
+
+    # Ambiguous column in JOIN must raise SqlError
+    got_ambig: bool = False
+    try:
+        _r: DataFrame = ctx.execute("SELECT id FROM users u1 JOIN users u2 ON u1.id = u2.id")
+    except SqlError:
+        got_ambig = True
+    nox.test.assert_true(got_ambig, "ambiguous unqualified column raises SqlError")
+
+def test_sqli_fuzz_security_and_limits() -> None:
+    ctx: SQLContext = SQLContext()
+    ctx.register("users", _build_users_df())
+
+    bad_queries: list[str] = [
+        "SELECT * FROM users; DROP TABLE users",
+        "INSERT INTO users VALUES (9, 'X', 'Eng', 1.0)",
+        "UPDATE users SET salary = 0",
+        "DELETE FROM users",
+        "CREATE TABLE evil (x INT)",
+        "PRAGMA table_info('users')",
+        "COPY users TO '/tmp/leak.csv'",
+        "WITH RECURSIVE r AS (SELECT id FROM users) SELECT * FROM r",
+        "SELECT read_csv('/etc/passwd') FROM users",
+        "SELECT eval('1+1') FROM users",
+        "SELECT * FROM users WHERE name = 'unterminated",
+        "SELECT /* unterminated comment * FROM users"
+    ]
+    for bq in bad_queries:
+        got_err: bool = False
+        try:
+            _df: DataFrame = ctx.execute(bq)
+        except SqlError:
+            got_err = True
+        nox.test.assert_true(got_err, "expected SqlError on rejected query: " + bq)
+
+    # Token limit guard
+    tiny_lim: SqlLimits = SqlLimits(65536, 4, 8, 16, 4, 4, 16)
+    got_tok_lim: bool = False
+    try:
+        _df2: DataFrame = ctx.execute("SELECT id, name, dept, salary FROM users", None, None, None, tiny_lim)
+    except ResourceLimitError:
+        got_tok_lim = True
+    nox.test.assert_true(got_tok_lim, "token limit exceeded raises ResourceLimitError")
+
+def test_cancellation_and_cli_runner() -> None:
+    ctx: SQLContext = SQLContext()
+    ctx.register("users", _build_users_df())
+
+    tok: CancelToken = CancelToken()
+    tok.cancel()
+    opts: ExecutionOptions = ExecutionOptions()
+    got_cancel: bool = False
+    try:
+        _df: DataFrame = ctx.execute("SELECT id FROM users", None, None, opts, None, tok)
+    except CancelledQueryError:
+        got_cancel = True
+    nox.test.assert_true(got_cancel, "pre-cancelled CancelToken raises CancelledQueryError")
+
+    # Read-only CLI `run_sql_cli` with confined --root-dir
+    tmp: str = nox.tempfile.mkdtemp("atlas_sql_cli_")
+    try:
+        nox.fs.write_string(tmp + "/items.csv", "id,cat,price\n1,A,10.0\n2,B,25.0\n3,A,15.0\n")
+        csv_out: str = run_sql_cli(["--root-dir", tmp, "--table", "items=items.csv", "--query", "SELECT cat, SUM(price) AS tot FROM items GROUP BY cat ORDER BY cat ASC"])
+        nox.test.assert_true(csv_out.find("A,25") >= 0, "CLI CSV output contains A,25")
+        exp_out: str = run_sql_cli(["--root-dir", tmp, "--table", "items=items.csv", "--explain", "--query", "SELECT id FROM items WHERE price > 12.0"])
+        nox.test.assert_true(len(exp_out) > 0, "CLI --explain returns plan")
+    finally:
+        nox.fs.remove_dir_all(tmp)
+
+test_fluent_parity_and_optimizer_reuse()
+test_null_3vl_and_typed_parameters()
+test_joins_ctes_subqueries_union_and_window()
+test_sqli_fuzz_security_and_limits()
+test_cancellation_and_cli_runner()
+print("sql_ctx_test passed")

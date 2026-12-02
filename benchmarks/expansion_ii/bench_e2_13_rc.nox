@@ -1,0 +1,177 @@
+# benchmarks/expansion_ii/bench_e2_13_rc.nox
+# E2.13 RC Unified Benchmark: Atlas Legacy vs Atlas Columnar vs SQL (for Peer Matrix vs Polars & Pandas).
+
+import nox.os
+import nox.time
+import atlas
+from atlas import (
+    Table, Schema, ColumnDef, Cell, cell_int, cell_float, TYPE_INT, TYPE_FLOAT,
+    group_by, agg_sum, agg_count, join_inner, col_gt,
+    DataFrame, Series, series_ints, series_floats, dataframe_from_series,
+    col, lit_float, expr_gt, GroupAggSpec, lazy_frame, SQLContext
+)
+
+def _mk_legacy_main(n: int) -> Table:
+    s: Schema = Schema([
+        ColumnDef("id", TYPE_INT, False),
+        ColumnDef("grp", TYPE_INT, False),
+        ColumnDef("val", TYPE_FLOAT, False)
+    ])
+    rows: list[list[Cell]] = []
+    i: int = 0
+    while i < n:
+        v: float = float((i * 17) % 10000) / 10.0
+        rows.append([cell_int(i), cell_int(i % 1000), cell_float(v)])
+        i = i + 1
+    return Table(s, rows)
+
+def _mk_df_main(n: int) -> DataFrame:
+    ids: list[int] = [0] * n
+    grps: list[int] = [0] * n
+    vals: list[float] = [0.0] * n
+    i: int = 0
+    while i < n:
+        ids[i] = i
+        grps[i] = i % 1000
+        vals[i] = float((i * 17) % 10000) / 10.0
+        i = i + 1
+    return dataframe_from_series([
+        series_ints("id", ids),
+        series_ints("grp", grps),
+        series_floats("val", vals)
+    ])
+
+def _mk_join_leg_l(n: int) -> Table:
+    s: Schema = Schema([ColumnDef("k", TYPE_INT, False), ColumnDef("lv", TYPE_INT, False)])
+    rows: list[list[Cell]] = []
+    i: int = 0
+    while i < n:
+        rows.append([cell_int(i), cell_int(i * 3)])
+        i = i + 1
+    return Table(s, rows)
+
+def _mk_join_leg_r(m: int) -> Table:
+    s: Schema = Schema([ColumnDef("k", TYPE_INT, False), ColumnDef("rv", TYPE_INT, False)])
+    rows: list[list[Cell]] = []
+    i: int = 0
+    while i < m:
+        rows.append([cell_int((i * 2) % m), cell_int(i * 5)])
+        i = i + 1
+    return Table(s, rows)
+
+def _mk_join_df_l(n: int) -> DataFrame:
+    ks: list[int] = [0] * n
+    lvs: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        ks[i] = i
+        lvs[i] = i * 3
+        i = i + 1
+    return dataframe_from_series([series_ints("k", ks), series_ints("lv", lvs)])
+
+def _mk_join_df_r(m: int) -> DataFrame:
+    ks: list[int] = [0] * m
+    rvs: list[int] = [0] * m
+    i: int = 0
+    while i < m:
+        ks[i] = (i * 2) % m
+        rvs[i] = i * 5
+        i = i + 1
+    return dataframe_from_series([series_ints("k", ks), series_ints("rv", rvs)])
+
+def _run_bench() -> None:
+    mode: str = nox.os.arg(1)
+    n: int = int(nox.os.arg(2))
+    total_iters: int = 9 # 2 warmups + 7 measured
+
+    if mode == "filter_sum_legacy":
+        t: Table = _mk_legacy_main(n)
+        r: int = 0
+        while r < total_iters:
+            t0: int = nox.time.monotonic_ns()
+            f: Table = t.filter(col_gt("val", cell_float(250.0)))
+            s: float = f.sum_val("val")
+            t1: int = nox.time.monotonic_ns()
+            chk: int = int(s * 10.0 + 0.5)
+            if r >= 2:
+                print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r - 2) + "|" + str(t1 - t0) + "|" + str(chk))
+            r = r + 1
+    elif mode == "filter_sum_columnar":
+        df: DataFrame = _mk_df_main(n)
+        r2: int = 0
+        while r2 < total_iters:
+            t0: int = nox.time.monotonic_ns()
+            f2: DataFrame = lazy_frame(df).filter(expr_gt(col("val"), lit_float(250.0))).select([col("val")]).collect()
+            s2: float = f2.column("val").sum_float()
+            t1: int = nox.time.monotonic_ns()
+            chk2: int = int(s2 * 10.0 + 0.5)
+            if r2 >= 2:
+                print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r2 - 2) + "|" + str(t1 - t0) + "|" + str(chk2))
+            r2 = r2 + 1
+    elif mode == "groupby_legacy":
+        t2: Table = _mk_legacy_main(n)
+        r3: int = 0
+        while r3 < total_iters:
+            t0: int = nox.time.monotonic_ns()
+            g: Table = group_by(t2, ["grp"]).aggregate([agg_sum("val", "v_sum"), agg_count("cnt")])
+            chk3: int = int(g.sum_val("v_sum") * 10.0 + 0.5) + int(g.sum_val("cnt")) + g.row_count()
+            t1: int = nox.time.monotonic_ns()
+            if r3 >= 2:
+                print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r3 - 2) + "|" + str(t1 - t0) + "|" + str(chk3))
+            r3 = r3 + 1
+    elif mode == "groupby_columnar":
+        df2: DataFrame = _mk_df_main(n)
+        r4: int = 0
+        while r4 < total_iters:
+            t0: int = nox.time.monotonic_ns()
+            g2: DataFrame = df2.group_by(["grp"]).agg_specs([
+                GroupAggSpec("sum", "val", "v_sum"),
+                GroupAggSpec("count", "", "cnt")
+            ])
+            chk4: int = int(g2.column("v_sum").sum_float() * 10.0 + 0.5) + g2.column("cnt").sum_int() + g2.height()
+            t1: int = nox.time.monotonic_ns()
+            if r4 >= 2:
+                print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r4 - 2) + "|" + str(t1 - t0) + "|" + str(chk4))
+            r4 = r4 + 1
+    elif mode == "join_legacy":
+        lt: Table = _mk_join_leg_l(n)
+        rt: Table = _mk_join_leg_r(n)
+        r5: int = 0
+        while r5 < total_iters:
+            t0: int = nox.time.monotonic_ns()
+            jt: Table = join_inner(lt, rt, ["k"])
+            chk5: int = int(jt.sum_val("lv")) + int(jt.sum_val("rv")) + jt.row_count()
+            t1: int = nox.time.monotonic_ns()
+            if r5 >= 2:
+                print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r5 - 2) + "|" + str(t1 - t0) + "|" + str(chk5))
+            r5 = r5 + 1
+    elif mode == "join_columnar":
+        ld: DataFrame = _mk_join_df_l(n)
+        rd: DataFrame = _mk_join_df_r(n)
+        r6: int = 0
+        while r6 < total_iters:
+            t0: int = nox.time.monotonic_ns()
+            jd: DataFrame = ld.join(rd, ["k"], None, None, "inner")
+            chk6: int = jd.column("lv").sum_int() + jd.column("rv").sum_int() + jd.height()
+            t1: int = nox.time.monotonic_ns()
+            if r6 >= 2:
+                print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r6 - 2) + "|" + str(t1 - t0) + "|" + str(chk6))
+            r6 = r6 + 1
+    elif mode == "sql_filter_groupby":
+        df3: DataFrame = _mk_df_main(n)
+        ctx: SQLContext = SQLContext()
+        ctx.register("t", df3)
+        q: str = "SELECT grp, SUM(val) AS v_sum, COUNT(*) AS cnt FROM t WHERE val > 250.0 GROUP BY grp"
+        r7: int = 0
+        while r7 < total_iters:
+            t0: int = nox.time.monotonic_ns()
+            out: DataFrame = ctx.execute(q)
+            chk7: int = int(out.column("v_sum").sum_float() * 10.0 + 0.5) + out.column("cnt").sum_int() + out.height()
+            t1: int = nox.time.monotonic_ns()
+            if r7 >= 2:
+                print("SAMPLE|" + mode + "|" + str(n) + "|" + str(r7 - 2) + "|" + str(t1 - t0) + "|" + str(chk7))
+            r7 = r7 + 1
+    else:
+        raise ValueError("unknown mode: " + mode)
+
+_run_bench()

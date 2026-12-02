@@ -1,0 +1,471 @@
+# df_series.nox — Expansion II named immutable columnar Series + Cell snapshot converters.
+# Pure Nox, 100% freestanding & wasm32-wasi portable.
+
+__all__: list[str] = [
+    "Series",
+    "series_from_chunked", "series_all_null",
+    "series_ints", "series_int_width", "series_u64s", "series_floats",
+    "series_bools", "series_strs", "series_bytes",
+    "series_decimals", "series_dates", "series_datetimes", "series_categorical",
+    "series_opt_ints", "series_opt_floats", "series_opt_bools", "series_opt_strs",
+    "series_from_cells"
+]
+
+import nox.decimal
+from nox.decimal import Decimal
+import errors
+from errors import DTypeError, ShapeError, TypeConversionError, MissingValueError, UnsupportedFeatureError
+import values
+from values import (
+    Cell, cell_null, cell_int, cell_float, cell_str, cell_bool, cell_decimal, cell_datetime_ms,
+    TYPE_NULL, TYPE_INT, TYPE_FLOAT, TYPE_STR, TYPE_BOOL, TYPE_DECIMAL, TYPE_DATETIME
+)
+import df_types
+from df_types import (
+    DType, MemoryTracker, checked_mul_nonneg,
+    dtype_null, dtype_bool, dtype_int8, dtype_int16, dtype_int32, dtype_int64,
+    dtype_uint8, dtype_uint16, dtype_uint32, dtype_uint64, dtype_float64,
+    dtype_utf8, dtype_binary, dtype_date, dtype_datetime, dtype_decimal, dtype_categorical
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, UInt64ColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, BinaryColumnBuilder, DecimalColumnBuilder, CategoricalColumnBuilder,
+    chunk_all_null, chunk_from_ints, chunk_from_u64s, chunk_from_floats,
+    chunk_from_bools, chunk_from_strs, chunk_from_decimals, chunk_from_categorical
+)
+
+class Series:
+    _name: str
+    _data: ChunkedArray
+
+    def __init__(self: Series, name: str, data: ChunkedArray) -> None:
+        if name == "":
+            raise DTypeError("Series name cannot be empty")
+        self._name = name
+        self._data = data
+
+    def name(self: Series) -> str:
+        return self._name
+
+    def dtype(self: Series) -> DType:
+        return self._data.dtype()
+
+    def chunked(self: Series) -> ChunkedArray:
+        return self._data
+
+    def len(self: Series) -> int:
+        return self._data.len()
+
+    def null_count(self: Series) -> int:
+        return self._data.null_count()
+
+    def num_chunks(self: Series) -> int:
+        return self._data.num_chunks()
+
+    def logical_bytes(self: Series) -> int:
+        return self._data.logical_bytes()
+
+    def rename(self: Series, new_name: str) -> Series:
+        return Series(new_name, self._data)
+
+    def is_valid(self: Series, idx: int) -> bool:
+        return self._data.is_valid(idx)
+
+    def is_null(self: Series, idx: int) -> bool:
+        return self._data.is_null(idx)
+
+    def get_int(self: Series, idx: int) -> int:
+        return self._data.get_int(idx)
+
+    def get_u64(self: Series, idx: int) -> u64:
+        return self._data.get_u64(idx)
+
+    def get_float(self: Series, idx: int) -> float:
+        return self._data.get_float(idx)
+
+    def get_bool(self: Series, idx: int) -> bool:
+        return self._data.get_bool(idx)
+
+    def get_str(self: Series, idx: int) -> str:
+        return self._data.get_str(idx)
+
+    def get_bytes(self: Series, idx: int) -> list[u8]:
+        return self._data.get_bytes(idx)
+
+    def get_decimal(self: Series, idx: int) -> Decimal:
+        return self._data.get_decimal(idx)
+
+    def slice(self: Series, offset: int, length: int) -> Series:
+        return Series(self._name, self._data.slice(offset, length))
+
+    def head(self: Series, n: int = 5) -> Series:
+        if n < 0:
+            raise ShapeError("head count cannot be negative: " + str(n))
+        limit: int = n
+        if limit > self._data.len():
+            limit = self._data.len()
+        return self.slice(0, limit)
+
+    def tail(self: Series, n: int = 5) -> Series:
+        if n < 0:
+            raise ShapeError("tail count cannot be negative: " + str(n))
+        total: int = self._data.len()
+        start: int = total - n
+        if start < 0:
+            start = 0
+        return self.slice(start, total - start)
+
+    def take(self: Series, indices: list[int]) -> Series:
+        return Series(self._name, self._data.take(indices))
+
+    def rechunk(self: Series, target_chunk_rows: int = 65536) -> Series:
+        return Series(self._name, self._data.rechunk(target_chunk_rows))
+
+    def concat(self: Series, other: Series) -> Series:
+        return Series(self._name, self._data.concat(other._data))
+
+    def cast(self: Series, target: DType) -> Series:
+        return Series(self._name, self._data.cross_cast(target))
+
+    def sum_int(self: Series) -> int:
+        return self._data.sum_int()
+
+    def sum_float(self: Series) -> float:
+        return self._data.sum_float()
+
+    def to_cells(self: Series) -> list[Cell]:
+        """Materialize deep Cell snapshot list (for Table conversion bridge only)."""
+        n: int = self._data.len()
+        out: list[Cell] = []
+        c: int = self._data.dtype().id_code()
+        i: int = 0
+        while i < n:
+            if self._data.is_null(i):
+                out.append(cell_null())
+            elif c == 0:
+                out.append(cell_null())
+            elif c == 1:
+                out.append(cell_bool(self._data.get_bool(i)))
+            elif c >= 2 and c <= 8:
+                out.append(cell_int(self._data.get_int(i)))
+            elif c == 9:
+                uv: u64 = self._data.get_u64(i)
+                if uv > u64(9223372036854775807):
+                    raise TypeConversionError("UInt64 value exceeds signed Int64 Cell limit at row " + str(i))
+                out.append(cell_int(int(uv)))
+            elif c == 11:
+                out.append(cell_float(self._data.get_float(i)))
+            elif c == 12 or c == 17:
+                out.append(cell_str(self._data.get_str(i)))
+            elif c == 13:
+                raise UnsupportedFeatureError("Binary Series cannot convert to legacy Cell")
+            elif c == 14 or c == 15:
+                out.append(cell_datetime_ms(self._data.get_int(i)))
+            elif c == 16:
+                out.append(cell_decimal(self._data.get_decimal(i)))
+            else:
+                raise DTypeError("unmapped dtype in Series.to_cells")
+            i = i + 1
+        return out
+
+# --- Constructors & Chunking Helpers ---
+
+def _split_chunked_build_budget(n: int, bytes_per_row: int, tracker: MemoryTracker | None) -> None:
+    if tracker is not None and n > 0:
+        need: int = checked_mul_nonneg(n, bytes_per_row, "Series allocation")
+        tracker.allocate(need)
+
+def series_from_chunked(name: str, arr: ChunkedArray) -> Series:
+    return Series(name, arr)
+
+def series_all_null(name: str, dt: DType, length: int) -> Series:
+    ck: ColChunk = chunk_all_null(dt, length)
+    return Series(name, ChunkedArray(dt, [ck]).rechunk(default_chunk_rows()))
+
+def series_ints(name: str, vals: list[int], tracker: MemoryTracker | None = None) -> Series:
+    return series_int_width(name, dtype_int64(), vals, tracker)
+
+def series_int_width(name: str, dt: DType, vals: list[int], tracker: MemoryTracker | None = None) -> Series:
+    if dt.physical_kind() != "int64":
+        raise DTypeError("series_int_width requires integer/Date/DateTime DType, got: " + dt.name())
+    n: int = len(vals)
+    _split_chunked_build_budget(n, dt.bit_width() // 8, tracker)
+    step: int = default_chunk_rows()
+    chunks: list[ColChunk] = []
+    off: int = 0
+    while off < n:
+        end: int = off + step
+        if end > n:
+            end = n
+        chunks.append(chunk_from_ints(dt, vals[off:end]))
+        off = end
+    return Series(name, ChunkedArray(dt, chunks))
+
+def series_u64s(name: str, vals: list[u64], tracker: MemoryTracker | None = None) -> Series:
+    n: int = len(vals)
+    _split_chunked_build_budget(n, 8, tracker)
+    step: int = default_chunk_rows()
+    chunks: list[ColChunk] = []
+    off: int = 0
+    while off < n:
+        end: int = off + step
+        if end > n:
+            end = n
+        chunks.append(chunk_from_u64s(vals[off:end]))
+        off = end
+    return Series(name, ChunkedArray(dtype_uint64(), chunks))
+
+def series_floats(name: str, vals: list[float], tracker: MemoryTracker | None = None) -> Series:
+    n: int = len(vals)
+    _split_chunked_build_budget(n, 8, tracker)
+    step: int = default_chunk_rows()
+    chunks: list[ColChunk] = []
+    off: int = 0
+    while off < n:
+        end: int = off + step
+        if end > n:
+            end = n
+        chunks.append(chunk_from_floats(vals[off:end]))
+        off = end
+    return Series(name, ChunkedArray(dtype_float64(), chunks))
+
+def series_bools(name: str, vals: list[bool], tracker: MemoryTracker | None = None) -> Series:
+    n: int = len(vals)
+    _split_chunked_build_budget((n + 7) // 8, 1, tracker)
+    step: int = default_chunk_rows()
+    chunks: list[ColChunk] = []
+    off: int = 0
+    while off < n:
+        end: int = off + step
+        if end > n:
+            end = n
+        chunks.append(chunk_from_bools(vals[off:end]))
+        off = end
+    return Series(name, ChunkedArray(dtype_bool(), chunks))
+
+def series_strs(name: str, vals: list[str], replace_invalid: bool = False, tracker: MemoryTracker | None = None) -> Series:
+    n: int = len(vals)
+    _split_chunked_build_budget(n, 16, tracker)
+    step: int = default_chunk_rows()
+    chunks: list[ColChunk] = []
+    off: int = 0
+    while off < n:
+        end: int = off + step
+        if end > n:
+            end = n
+        chunks.append(chunk_from_strs(vals[off:end], replace_invalid))
+        off = end
+    return Series(name, ChunkedArray(dtype_utf8(), chunks))
+
+def series_bytes(name: str, vals: list[list[u8]], tracker: MemoryTracker | None = None) -> Series:
+    n: int = len(vals)
+    _split_chunked_build_budget(n, 16, tracker)
+    b: BinaryColumnBuilder = BinaryColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        b.append_bytes(vals[i])
+        i = i + 1
+    return Series(name, ChunkedArray(dtype_binary(), [b.finish()]).rechunk(default_chunk_rows()))
+
+def series_decimals(name: str, vals: list[Decimal], precision: int = 38, scale: int = 10, tracker: MemoryTracker | None = None) -> Series:
+    n: int = len(vals)
+    _split_chunked_build_budget(n, 32, tracker)
+    dt: DType = dtype_decimal(precision, scale)
+    step: int = default_chunk_rows()
+    chunks: list[ColChunk] = []
+    off: int = 0
+    while off < n:
+        end: int = off + step
+        if end > n:
+            end = n
+        chunks.append(chunk_from_decimals(vals[off:end], precision, scale))
+        off = end
+    return Series(name, ChunkedArray(dt, chunks))
+
+def series_dates(name: str, epoch_days: list[int], tracker: MemoryTracker | None = None) -> Series:
+    return series_int_width(name, dtype_date(), epoch_days, tracker)
+
+def series_datetimes(name: str, epoch_vals: list[int], time_unit: str = "ms", timezone: str = "UTC", tracker: MemoryTracker | None = None) -> Series:
+    return series_int_width(name, dtype_datetime(time_unit, timezone), epoch_vals, tracker)
+
+def series_categorical(name: str, dict_vals: list[str], codes: list[int], valid_flags: list[bool] | None = None) -> Series:
+    ck: ColChunk = chunk_from_categorical(dict_vals, codes, valid_flags)
+    return Series(name, ChunkedArray(dtype_categorical(), [ck]).rechunk(default_chunk_rows()))
+
+def series_opt_ints(name: str, vals: list[int], valid_flags: list[bool], dt: DType | None = None) -> Series:
+    target: DType = dtype_int64()
+    if dt is not None:
+        target = dt
+    n: int = len(vals)
+    if len(valid_flags) != n:
+        raise ShapeError("valid_flags length must match vals length")
+    b: IntColumnBuilder = IntColumnBuilder(target, n)
+    i: int = 0
+    while i < n:
+        if not valid_flags[i]:
+            b.append_null()
+        else:
+            b.append_int(vals[i])
+        i = i + 1
+    return Series(name, ChunkedArray(target, [b.finish()]).rechunk(default_chunk_rows()))
+
+def series_opt_floats(name: str, vals: list[float], valid_flags: list[bool]) -> Series:
+    n: int = len(vals)
+    if len(valid_flags) != n:
+        raise ShapeError("valid_flags length must match vals length")
+    b: FloatColumnBuilder = FloatColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if not valid_flags[i]:
+            b.append_null()
+        else:
+            b.append_float(vals[i])
+        i = i + 1
+    return Series(name, ChunkedArray(dtype_float64(), [b.finish()]).rechunk(default_chunk_rows()))
+
+def series_opt_bools(name: str, vals: list[bool], valid_flags: list[bool]) -> Series:
+    n: int = len(vals)
+    if len(valid_flags) != n:
+        raise ShapeError("valid_flags length must match vals length")
+    b: BoolColumnBuilder = BoolColumnBuilder(n)
+    i: int = 0
+    while i < n:
+        if not valid_flags[i]:
+            b.append_null()
+        else:
+            b.append_bool(vals[i])
+        i = i + 1
+    return Series(name, ChunkedArray(dtype_bool(), [b.finish()]).rechunk(default_chunk_rows()))
+
+def series_opt_strs(name: str, vals: list[str], valid_flags: list[bool], replace_invalid: bool = False) -> Series:
+    n: int = len(vals)
+    if len(valid_flags) != n:
+        raise ShapeError("valid_flags length must match vals length")
+    b: Utf8ColumnBuilder = Utf8ColumnBuilder(n, replace_invalid)
+    i: int = 0
+    while i < n:
+        if not valid_flags[i]:
+            b.append_null()
+        else:
+            b.append_str(vals[i])
+        i = i + 1
+    return Series(name, ChunkedArray(dtype_utf8(), [b.finish()]).rechunk(default_chunk_rows()))
+
+def series_from_cells(name: str, dt: DType, cells: list[Cell], nullable: bool = True) -> Series:
+    """Deep-copy cells list into a typed Series (Table -> DataFrame bridge boundary)."""
+    n: int = len(cells)
+    c: int = dt.id_code()
+    if c == 0:
+        i0: int = 0
+        while i0 < n:
+            if not cells[i0].is_missing():
+                raise TypeConversionError("non-null Cell in Null column '" + name + "' at row " + str(i0))
+            i0 = i0 + 1
+        return series_all_null(name, dtype_null(), n)
+
+    if dt.physical_kind() == "int64":
+        ib: IntColumnBuilder = IntColumnBuilder(dt, n)
+        i1: int = 0
+        while i1 < n:
+            cl: Cell = cells[i1]
+            if cl.is_missing():
+                if not nullable:
+                    raise MissingValueError("missing value in non-nullable column '" + name + "' at row " + str(i1))
+                ib.append_null()
+            elif c == 14 or c == 15:
+                ib.append_int(cl.as_epoch_ms())
+            else:
+                ib.append_int(cl.as_int())
+            i1 = i1 + 1
+        return Series(name, ChunkedArray(dt, [ib.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 9:
+        ub: UInt64ColumnBuilder = UInt64ColumnBuilder(n)
+        i2: int = 0
+        while i2 < n:
+            cl2: Cell = cells[i2]
+            if cl2.is_missing():
+                if not nullable:
+                    raise MissingValueError("missing value in non-nullable column '" + name + "' at row " + str(i2))
+                ub.append_null()
+            else:
+                iv: int = cl2.as_int()
+                if iv < 0:
+                    raise TypeConversionError("negative integer for UInt64 at row " + str(i2))
+                ub.append_u64(u64(iv))
+            i2 = i2 + 1
+        return Series(name, ChunkedArray(dt, [ub.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 11:
+        fb: FloatColumnBuilder = FloatColumnBuilder(n)
+        i3: int = 0
+        while i3 < n:
+            cl3: Cell = cells[i3]
+            if cl3.is_missing():
+                if not nullable:
+                    raise MissingValueError("missing value in non-nullable column '" + name + "' at row " + str(i3))
+                fb.append_null()
+            else:
+                fb.append_float(cl3.as_float())
+            i3 = i3 + 1
+        return Series(name, ChunkedArray(dt, [fb.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 1:
+        bb: BoolColumnBuilder = BoolColumnBuilder(n)
+        i4: int = 0
+        while i4 < n:
+            cl4: Cell = cells[i4]
+            if cl4.is_missing():
+                if not nullable:
+                    raise MissingValueError("missing value in non-nullable column '" + name + "' at row " + str(i4))
+                bb.append_null()
+            else:
+                bb.append_bool(cl4.as_bool())
+            i4 = i4 + 1
+        return Series(name, ChunkedArray(dt, [bb.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 12:
+        sb: Utf8ColumnBuilder = Utf8ColumnBuilder(n, False)
+        i5: int = 0
+        while i5 < n:
+            cl5: Cell = cells[i5]
+            if cl5.is_missing():
+                if not nullable:
+                    raise MissingValueError("missing value in non-nullable column '" + name + "' at row " + str(i5))
+                sb.append_null()
+            else:
+                sb.append_str(cl5.as_str())
+            i5 = i5 + 1
+        return Series(name, ChunkedArray(dt, [sb.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 16:
+        db: DecimalColumnBuilder = DecimalColumnBuilder(dt, n)
+        i6: int = 0
+        while i6 < n:
+            cl6: Cell = cells[i6]
+            if cl6.is_missing():
+                if not nullable:
+                    raise MissingValueError("missing value in non-nullable column '" + name + "' at row " + str(i6))
+                db.append_null()
+            else:
+                db.append_decimal(cl6.as_decimal())
+            i6 = i6 + 1
+        return Series(name, ChunkedArray(dt, [db.finish()]).rechunk(default_chunk_rows()))
+
+    if c == 17:
+        cb: CategoricalColumnBuilder = CategoricalColumnBuilder(None)
+        i7: int = 0
+        while i7 < n:
+            cl7: Cell = cells[i7]
+            if cl7.is_missing():
+                if not nullable:
+                    raise MissingValueError("missing value in non-nullable column '" + name + "' at row " + str(i7))
+                cb.append_null()
+            else:
+                cb.append_str(cl7.as_str())
+            i7 = i7 + 1
+        return Series(name, ChunkedArray(dt, [cb.finish()]).rechunk(default_chunk_rows()))
+
+    raise UnsupportedFeatureError("unsupported dtype in series_from_cells: " + dt.name())

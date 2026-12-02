@@ -1,0 +1,247 @@
+# tests/arrow_ipc_test.nox — Expansion II E2.9 Apache Arrow IPC (Stream & File) Tests.
+# Covers IEEE-754 f64 & Decimal128 codecs, 18 flat DTypes + Categorical DictionaryBatch,
+# nested List/Struct batches, PyArrow 26.0.1 corpus fixtures, negative unsupported fixtures,
+# corrupt/fuzz metadata bounds, and safe hosted Arrow file I/O.
+
+import nox.test
+import nox.fs
+import nox.tempfile
+import nox.decimal
+from nox.decimal import Decimal, parse as dec_parse
+import values
+from values import float_nan, float_inf, float_neg_inf, is_nan, is_inf
+import atlas
+from atlas import (
+    DType, dtype_int8, dtype_int16, dtype_int32, dtype_int64,
+    dtype_uint8, dtype_uint16, dtype_uint32, dtype_uint64,
+    dtype_float64, dtype_bool, dtype_utf8, dtype_binary,
+    dtype_date, dtype_datetime, dtype_duration, dtype_decimal, dtype_categorical,
+    FrameField, FrameSchema, Series, RelTable, RecordBatch,
+    ListColumn, StructColumn,
+    series_ints, series_u64s, series_floats, series_bools, series_strs,
+    series_bytes, series_decimals, series_categorical,
+    series_opt_ints, series_opt_floats, series_opt_bools, series_opt_strs,
+    ArrowIpcLimits, ArrowNestedBatch, ArrowWriteOptions,
+    arrow_supported_dtypes,
+    f64_to_ieee_bits, f64_from_ieee_bits,
+    decimal128_to_le16, decimal128_from_le16,
+    encode_arrow_ipc_stream, decode_arrow_ipc_stream,
+    encode_arrow_ipc_file, decode_arrow_ipc_file,
+    rel_to_arrow_ipc_stream_bytes, rel_from_arrow_ipc_stream_bytes,
+    rel_to_arrow_ipc_file_bytes, rel_from_arrow_ipc_file_bytes,
+    encode_arrow_nested_file, decode_arrow_nested_file,
+    write_ipc_file, read_ipc_file,
+    write_ipc_stream_file, read_ipc_stream_file,
+    write_ipc_nested_file, read_ipc_nested_file,
+    FormatError, UnsupportedFeatureError, ResourceLimitError, CsvImportError
+)
+
+def _make_rt(cols: list[Series]) -> RelTable:
+    fields: list[FrameField] = []
+    nrows: int = 0
+    if len(cols) > 0:
+        nrows = cols[0].len()
+    i: int = 0
+    while i < len(cols):
+        fields.append(FrameField(cols[i].name(), cols[i].dtype(), True))
+        i = i + 1
+    return RelTable(FrameSchema(fields), cols, nrows)
+
+def _col(rt: RelTable, name: str) -> Series:
+    return rt.cols[rt.schema.index_of(name)]
+
+def test_ieee754_and_decimal128_codecs() -> None:
+    pos0_bits: u64 = f64_to_ieee_bits(0.0)
+    neg0_bits: u64 = f64_to_ieee_bits(-0.0)
+    nox.test.assert_true(pos0_bits == u64(0), "+0.0 bits == 0")
+    nox.test.assert_true(neg0_bits == u64(9223372036854775807) + u64(1), "-0.0 sign bit set")
+    nox.test.assert_true(f64_to_ieee_bits(f64_from_ieee_bits(neg0_bits)) == neg0_bits, "-0.0 roundtrip")
+
+    nan_bits: u64 = f64_to_ieee_bits(float_nan())
+    nox.test.assert_true(is_nan(f64_from_ieee_bits(nan_bits)), "NaN roundtrip")
+    pinf_bits: u64 = f64_to_ieee_bits(float_inf())
+    ninf_bits: u64 = f64_to_ieee_bits(float_neg_inf())
+    nox.test.assert_true(is_inf(f64_from_ieee_bits(pinf_bits)) and f64_from_ieee_bits(pinf_bits) > 0.0, "+Inf roundtrip")
+    nox.test.assert_true(is_inf(f64_from_ieee_bits(ninf_bits)) and f64_from_ieee_bits(ninf_bits) < 0.0, "-Inf roundtrip")
+
+    sub_v: float = f64_from_ieee_bits(u64(1))
+    nox.test.assert_true(sub_v > 0.0, "subnormal positive")
+    nox.test.assert_true(f64_to_ieee_bits(sub_v) == u64(1), "subnormal bit 1 roundtrip")
+
+    pi_v: float = 3.141592653589793
+    nox.test.assert_true(f64_from_ieee_bits(f64_to_ieee_bits(pi_v)) == pi_v, "pi roundtrip")
+
+    d1: Decimal = dec_parse("12345678901234.56")
+    d2: Decimal = dec_parse("0.00")
+    d3: Decimal = dec_parse("-0.05")
+    b1: list[u8] = decimal128_to_le16(d1, 2)
+    b2: list[u8] = decimal128_to_le16(d2, 2)
+    b3: list[u8] = decimal128_to_le16(d3, 2)
+    nox.test.assert_eq_int(16, len(b1), "Decimal128 is 16 bytes")
+    nox.test.assert_eq_str(str(d1), str(decimal128_from_le16(b1, 0, 2)), "dec1 roundtrip")
+    nox.test.assert_eq_str("0.00", str(decimal128_from_le16(b2, 0, 2)), "dec2 zero roundtrip")
+    nox.test.assert_eq_str("-0.05", str(decimal128_from_le16(b3, 0, 2)), "dec3 negative roundtrip")
+
+def test_supported_dtypes_and_flat_roundtrip() -> None:
+    sup: dict[str, str] = arrow_supported_dtypes()
+    nox.test.assert_true("Int64" in sup, "Int64 supported")
+    nox.test.assert_true("Float64" in sup, "Float64 supported")
+    nox.test.assert_true("Decimal" in sup, "Decimal supported")
+    nox.test.assert_true("Categorical" in sup, "Categorical supported")
+
+    s_i8: Series = series_opt_ints("i8", [-128, 0, 127], [True, False, True], dtype_int8())
+    s_i16: Series = series_opt_ints("i16", [-32768, 0, 32767], [True, True, False], dtype_int16())
+    s_i32: Series = series_opt_ints("i32", [0, -123456, 2147483647], [False, True, True], dtype_int32())
+    s_i64: Series = series_opt_ints("i64", [-9007199254740993, 0, 9007199254740993], [True, False, True], dtype_int64())
+    s_u8: Series = series_opt_ints("u8", [0, 255, 0], [True, True, False], dtype_uint8())
+    s_u16: Series = series_opt_ints("u16", [0, 65535, 1], [False, True, True], dtype_uint16())
+    s_u32: Series = series_opt_ints("u32", [0, 4294967295, 0], [True, True, False], dtype_uint32())
+    s_u64: Series = series_u64s("u64", [u64(0), u64(42), u64(9223372036854775807) + u64(8)])
+    s_f64: Series = series_floats("f64", [-0.0, float_nan(), float_inf()])
+    s_b: Series = series_opt_bools("b", [True, False, False], [True, True, False])
+    s_str: Series = series_opt_strs("s", ["alpha", "", "Şişli"], [True, False, True])
+    s_bin: Series = series_bytes("bin", [[u8(0), u8(1), u8(255)], [u8(65)], [u8(111), u8(107)]])
+    s_d32: Series = series_opt_ints("d32", [19723, 0, -1], [True, False, True], dtype_date())
+    s_ts: Series = series_opt_ints("ts", [1700000000000, 0, -86400000], [True, False, True], dtype_datetime("ms", "UTC"))
+    s_dur: Series = series_opt_ints("dur", [500, 0, -250], [True, False, True], dtype_duration("ms"))
+    s_dec: Series = series_decimals("dec", [dec_parse("12345678901234.56"), dec_parse("0.00"), dec_parse("-0.05")], 18, 2)
+    s_cat: Series = series_categorical("cat", ["x", "y"], [0, 1, 0], [True, True, False])
+
+    rt: RelTable = _make_rt([
+        s_i8, s_i16, s_i32, s_i64, s_u8, s_u16, s_u32, s_u64,
+        s_f64, s_b, s_str, s_bin, s_d32, s_ts, s_dur, s_dec, s_cat
+    ])
+
+    # Stream roundtrip
+    stream_bytes: list[u8] = rel_to_arrow_ipc_stream_bytes(rt)
+    rt_s: RelTable = rel_from_arrow_ipc_stream_bytes(stream_bytes)
+    nox.test.assert_eq_int(3, rt_s.row_count, "stream rows == 3")
+    nox.test.assert_eq_int(17, rt_s.schema.width(), "stream cols == 17")
+    nox.test.assert_eq_int(-9007199254740993, _col(rt_s, "i64").get_int(0), "stream >2^53 i64")
+    nox.test.assert_true(_col(rt_s, "i64").is_null(1), "stream i64 null")
+    nox.test.assert_true(_col(rt_s, "u64").get_u64(2) == (u64(9223372036854775807) + u64(8)), "stream u64 > INT64_MAX")
+    nox.test.assert_eq_str("Şişli", _col(rt_s, "s").get_str(2), "stream utf8")
+    nox.test.assert_eq_str("x", _col(rt_s, "cat").get_str(0), "stream categorical")
+    nox.test.assert_true(_col(rt_s, "cat").is_null(2), "stream categorical null")
+
+    # File roundtrip
+    file_bytes: list[u8] = rel_to_arrow_ipc_file_bytes(rt)
+    rt_f: RelTable = rel_from_arrow_ipc_file_bytes(file_bytes)
+    nox.test.assert_eq_int(3, rt_f.row_count, "file rows == 3")
+    nox.test.assert_eq_int(19723, _col(rt_f, "d32").get_int(0), "file Date32")
+    nox.test.assert_eq_int(-1, _col(rt_f, "d32").get_int(2), "file Date32 pre-1970")
+    nox.test.assert_eq_int(-250, _col(rt_f, "dur").get_int(2), "file Duration")
+    nox.test.assert_eq_str("12345678901234.56", str(_col(rt_f, "dec").get_decimal(0)), "file Decimal128")
+    nox.test.assert_true(is_nan(_col(rt_f, "f64").get_float(1)), "file NaN")
+
+def test_pyarrow_corpus_and_negative_fixtures() -> None:
+    fix_dir: str = "tests/expansion_ii/fixtures/arrow_ipc"
+    rt_file: RelTable = read_ipc_file(fix_dir + "/flat_all_types.arrow")
+    nox.test.assert_eq_int(3, rt_file.row_count, "PyArrow file rows == 3")
+    nox.test.assert_eq_int(17, rt_file.schema.width(), "PyArrow file cols == 17")
+    nox.test.assert_eq_int(-9007199254740993, _col(rt_file, "i64").get_int(0), "PyArrow >2^53 i64")
+    nox.test.assert_eq_str("Şişli", _col(rt_file, "s").get_str(2), "PyArrow UTF-8")
+    nox.test.assert_eq_int(-1, _col(rt_file, "d32").get_int(2), "PyArrow Date32")
+
+    rt_stream: RelTable = read_ipc_stream_file(fix_dir + "/flat_all_types.arrows")
+    nox.test.assert_eq_int(3, rt_stream.row_count, "PyArrow stream rows == 3")
+    nox.test.assert_eq_int(17, rt_stream.schema.width(), "PyArrow stream cols == 17")
+
+    nb: ArrowNestedBatch = read_ipc_nested_file(fix_dir + "/nested_list_struct.arrow")
+    nox.test.assert_eq_int(3, nb.flat.row_count, "nested flat rows == 3")
+    nox.test.assert_eq_int(1, len(nb.list_cols), "nested list_cols == 1")
+    nox.test.assert_eq_int(1, len(nb.struct_cols), "nested struct_cols == 1")
+    nb_bytes: list[u8] = encode_arrow_nested_file(nb)
+    nb_back: ArrowNestedBatch = decode_arrow_nested_file(nb_bytes)
+    nox.test.assert_eq_int(3, nb_back.flat.row_count, "nested roundtrip rows == 3")
+    nox.test.assert_eq_int(1, len(nb_back.list_cols), "nested roundtrip list_cols == 1")
+    nox.test.assert_eq_int(1, len(nb_back.struct_cols), "nested roundtrip struct_cols == 1")
+
+    nb_sliced: ArrowNestedBatch = read_ipc_nested_file(fix_dir + "/sliced_offsets.arrow")
+    nox.test.assert_eq_int(3, nb_sliced.flat.row_count, "sliced rows == 3")
+    nox.test.assert_eq_int(3, _col(nb_sliced.flat, "id").get_int(0), "sliced first id == 3")
+
+    neg_files: list[str] = [
+        fix_dir + "/unsupported_f32.arrow",
+        fix_dir + "/unsupported_large_utf8.arrow",
+        fix_dir + "/unsupported_tz_ny.arrow",
+        fix_dir + "/unsupported_zstd.arrow"
+    ]
+    for nf in neg_files:
+        got_unsupported: bool = False
+        try:
+            _rt: RelTable = read_ipc_file(nf)
+        except UnsupportedFeatureError:
+            got_unsupported = True
+        nox.test.assert_true(got_unsupported, "expected UnsupportedFeatureError on " + nf)
+
+def test_corrupt_metadata_and_fuzz_bounds() -> None:
+    bad_magic: list[u8] = [u8(66), u8(65), u8(68), u8(49), u8(0), u8(0), u8(0), u8(0), u8(65), u8(82), u8(82), u8(79), u8(87), u8(49)]
+    got_fmt: bool = False
+    try:
+        _r: RelTable = rel_from_arrow_ipc_file_bytes(bad_magic)
+    except FormatError:
+        got_fmt = True
+    nox.test.assert_true(got_fmt, "bad magic raises FormatError")
+
+    got_trunc: bool = False
+    try:
+        _r2: RelTable = rel_from_arrow_ipc_file_bytes([u8(65), u8(82), u8(82), u8(79), u8(87), u8(49)])
+    except FormatError:
+        got_trunc = True
+    nox.test.assert_true(got_trunc, "truncated footer raises FormatError")
+
+    rt: RelTable = _make_rt([series_ints("x", [1, 2, 3])])
+    valid_file: list[u8] = rel_to_arrow_ipc_file_bytes(rt)
+    tiny_limits: ArrowIpcLimits = ArrowIpcLimits(16, 1000, 16, 16, 1024, 8)
+    got_lim: bool = False
+    try:
+        _r3: RelTable = rel_from_arrow_ipc_file_bytes(valid_file, tiny_limits)
+    except ResourceLimitError:
+        got_lim = True
+    nox.test.assert_true(got_lim, "metadata exceeding max_metadata_bytes raises ResourceLimitError")
+
+    got_stream_err: bool = False
+    try:
+        _r4: RelTable = rel_from_arrow_ipc_stream_bytes([u8(1), u8(2), u8(3)])
+    except FormatError:
+        got_stream_err = True
+    nox.test.assert_true(got_stream_err, "truncated stream raises FormatError")
+
+def test_hosted_io_safety_and_roundtrip() -> None:
+    tmp: str = nox.tempfile.mkdtemp("atlas_arrow_test_")
+    try:
+        rt: RelTable = _make_rt([
+            series_ints("id", [1, 2]),
+            series_strs("city", ["Ankara", "Izmir"])
+        ])
+        out_p: str = "data.arrow"
+        written: int = write_ipc_file(rt, out_p, ArrowWriteOptions(False, tmp))
+        nox.test.assert_true(written > 0, "wrote > 0 bytes")
+
+        got_no_overwrite: bool = False
+        try:
+            _w2: int = write_ipc_file(rt, out_p, ArrowWriteOptions(False, tmp))
+        except CsvImportError:
+            got_no_overwrite = True
+        nox.test.assert_true(got_no_overwrite, "overwrite=False refuses existing file")
+
+        got_escape: bool = False
+        try:
+            _w3: int = write_ipc_file(rt, "../escape.arrow", ArrowWriteOptions(True, tmp))
+        except Exception:
+            got_escape = True
+        nox.test.assert_true(got_escape, "path traversal outside root_dir blocked")
+
+        back: RelTable = read_ipc_file(out_p, None, tmp)
+        nox.test.assert_eq_int(2, back.row_count, "hosted read rows == 2")
+        nox.test.assert_eq_str("Izmir", _col(back, "city").get_str(1), "hosted read city == Izmir")
+    finally:
+        nox.fs.remove_dir_all(tmp)
+
+test_ieee754_and_decimal128_codecs()
+test_supported_dtypes_and_flat_roundtrip()
+test_pyarrow_corpus_and_negative_fixtures()
+test_corrupt_metadata_and_fuzz_bounds()
+test_hosted_io_safety_and_roundtrip()
+print("arrow_ipc_test passed")

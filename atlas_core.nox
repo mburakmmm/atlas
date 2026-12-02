@@ -1,0 +1,216 @@
+# atlas_core.nox — Portable core facade for Atlas (v1.x Table + Expansion II Columnar DataFrame/Series)
+# Free of noxclibs (atlas_fast) and nox.zstd (archive) so desktop, QBE, and wasm32-wasi targets compile cleanly.
+
+import nox.decimal
+from nox.decimal import Decimal
+import errors
+from errors import (
+    AtlasError, SchemaError, ColumnNotFoundError, TypeConversionError,
+    DTypeError, MissingValueError, CsvImportError, JsonImportError,
+    ShapeError, AggregationError, SortError, ResourceLimitError, UnsupportedFeatureError, PlanError,
+    ExecutionError, CancelledQueryError, BudgetExceededError, FormatError, SqlError
+)
+import values
+from values import (
+    Cell, CellKind, cell_kind_from_int, cell_kind_to_int, cell_kind_name,
+    cell_null, cell_int, cell_float, cell_str, cell_bool, cell_decimal, cell_decimal_str,
+    cell_datetime, cell_datetime_ms, cell_date, cell_datetime_str,
+    cell_nan, cell_inf, cell_neg_inf, float_nan, float_inf, float_neg_inf,
+    is_nan, is_inf, is_pos_inf, is_neg_inf, parse_cell, parse_datetime_ms,
+    TYPE_NULL, TYPE_INT, TYPE_FLOAT, TYPE_STR, TYPE_BOOL, TYPE_DECIMAL, TYPE_DATETIME, TYPE_DATE,
+    checked_add_int64, checked_sub_int64, checked_mul_int64, checked_div_int64, INT64_MAX, INT64_MIN
+)
+import schema
+from schema import ColumnDef, Schema, schema_from_names_and_types, schema_from_names
+import expr
+from expr import Expr, ExprOp
+import table
+from table import Table, create_table
+import df_types
+from df_types import (
+    DTypeId, DType, FrameField, FrameSchema, NullBitmap, NullBitmapBuilder,
+    MemoryTracker, checked_mul_nonneg, checked_add_nonneg, checked_slice_bounds,
+    validate_utf8_bytes, utf8_bytes_from_str, utf8_str_from_bytes,
+    dtype_null, dtype_bool, dtype_int8, dtype_int16, dtype_int32, dtype_int64,
+    dtype_uint8, dtype_uint16, dtype_uint32, dtype_uint64,
+    dtype_float32, dtype_float64, dtype_utf8, dtype_binary,
+    dtype_date, dtype_datetime, dtype_duration, dtype_decimal, dtype_categorical,
+    dtype_id_int, dtype_from_legacy, dtype_to_legacy,
+    bitmap_all_valid, bitmap_all_null, bitmap_from_bools,
+    schema_from_legacy, frame_schema_from_legacy, memory_tracker_unbounded
+)
+import df_array
+from df_array import (
+    default_chunk_rows, default_chunk_bytes_budget,
+    ColChunk, ChunkedArray,
+    IntColumnBuilder, UInt64ColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, BinaryColumnBuilder, DecimalColumnBuilder, CategoricalColumnBuilder,
+    chunk_all_null, chunk_from_ints, chunk_from_u64s, chunk_from_floats,
+    chunk_from_bools, chunk_from_strs, chunk_from_decimals, chunk_from_categorical
+)
+import df_series
+from df_series import (
+    Series,
+    series_from_chunked, series_all_null,
+    series_ints, series_int_width, series_u64s, series_floats,
+    series_bools, series_strs, series_bytes,
+    series_decimals, series_dates, series_datetimes, series_categorical,
+    series_opt_ints, series_opt_floats, series_opt_bools, series_opt_strs,
+    series_from_cells
+)
+import df_frame
+from df_frame import (
+    DataFrame, FrameGroupBy, FrameWindowContext,
+    dataframe_from_series, dataframe_empty, dataframe_zero_col,
+    dataframe_from_table, dataframe_to_table, concat_frames
+)
+import df_hash
+from df_hash import canonical_scalar_key, canonical_composite_key, keys_equal_rows
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec, PartialAggState, rel_group_by_agg, rel_group_by_specs
+import df_relational
+from df_relational import (
+    ListColumn, StructColumn, WindowOpSpec,
+    rel_join, rel_join_sorted_merge, rel_join_asof,
+    rel_unique, rel_is_duplicated, rel_top_k, rel_concat,
+    rel_unpivot, rel_pivot, rel_crosstab, rel_transpose,
+    rel_value_counts, rel_rank, rel_sample,
+    rel_explode_list, rel_unnest_struct, rel_window_apply
+)
+import df_kernels
+from df_kernels import (
+    KernelMeta, TryCastResult, semantic_registry_lookup,
+    checked_floordiv_int64, checked_mod_int64,
+    kernel_binary_arith, scalar_oracle_binary_arith,
+    kernel_unary_math, scalar_oracle_unary_math,
+    kernel_clip, kernel_round,
+    kernel_compare, scalar_oracle_compare,
+    kernel_kleene_and, kernel_kleene_or, kernel_kleene_not,
+    kernel_is_null, kernel_is_not_null, kernel_is_nan, kernel_is_not_nan, kernel_is_finite,
+    kernel_fill_null, kernel_fill_nan,
+    kernel_sum, kernel_mean, kernel_min, kernel_max,
+    kernel_variance, kernel_std, kernel_count_valid, kernel_count_rows,
+    kernel_any, kernel_all, kernel_cumsum, kernel_diff,
+    kernel_str_len, kernel_str_byte_len, kernel_str_contains, kernel_str_starts_with, kernel_str_ends_with,
+    kernel_str_trim, kernel_str_casefold, kernel_str_tr_lower, kernel_str_tr_upper,
+    kernel_str_replace, kernel_str_slice, kernel_str_split, kernel_str_concat, kernel_str_regex_match,
+    kernel_dt_part, kernel_where, kernel_coalesce, kernel_cast, kernel_try_cast,
+    mask_to_selection_indices, series_filter_mask, stable_sort_indices_multi
+)
+import df_expr
+from df_expr import (
+    UdfSpec, ColExpr, WhenBuilder, WhenThenBuilder, BoundExpr, EvalResult,
+    col, lit_int, lit_float, lit_bool, lit_str, lit_decimal, lit_datetime, lit_null,
+    expr_add, expr_sub, expr_mul, expr_div, expr_floordiv, expr_mod,
+    expr_eq, expr_neq, expr_lt, expr_lte, expr_gt, expr_gte,
+    expr_and as col_and, expr_or as col_or, expr_not as col_not,
+    expr_sum, expr_mean, expr_min, expr_max, expr_count, expr_count_valid,
+    when, coalesce, udf_expr, expr_from_legacy,
+    bind_expr, eval_expr_columns, eval_expr_with_diagnostics
+)
+import df_plan
+from df_plan import (
+    ScanSourceSpec, PlanNode, LogicalPlan, make_scan_spec,
+    plan_to_json, plan_validate_serialized_json
+)
+import df_optimizer
+from df_optimizer import (
+    OptimizerConfig, OperatorProfile, ExecutionProfile, PlanExecResult,
+    optimize_plan, execute_plan
+)
+import df_lazy
+from df_lazy import (
+    LazyCollectResult, LazyGroupBy, LazyFrame,
+    lazy_frame, scan_lazy_source, concat_lazy
+)
+import df_exec
+from df_exec import (
+    CancelToken, ExecutionOptions, execution_options_unbounded,
+    QueryMetrics, QueryContext,
+    RecordBatch, BatchPullResult, BoundedBatchQueue,
+    BatchSource, BatchSink,
+    check_plan_streaming_eligibility, execute_plan_streaming, execute_plan_with_context
+)
+import df_temporal
+from df_temporal import (
+    DateComponents, FixedDuration, CalendarInterval, FixedOffset,
+    is_leap_year, days_in_month, days_from_civil, civil_from_days,
+    parse_iso_date_days, parse_iso_datetime_unit, format_iso_date, format_iso_datetime_utc,
+    add_calendar_interval_utc, series_durations,
+    series_parse_date, series_parse_datetime,
+    series_add_duration, series_sub_duration, series_diff_datetime, series_add_calendar_interval,
+    series_dt_truncate, series_dt_part,
+    rel_group_by_dynamic, rel_resample, series_interpolate, rel_join_asof_ex
+)
+import df_window_ext
+from df_window_ext import (
+    series_rolling, series_rolling_time,
+    series_shift, series_diff, series_pct_change,
+    series_ewm_mean, series_ffill, series_bfill,
+    rel_partition_fill, rel_partition_rolling
+)
+import df_stats
+from df_stats import (
+    HistogramResult,
+    series_weighted_mean, series_weighted_variance,
+    series_quantile_exact, series_iqr_exact,
+    series_skewness, series_kurtosis,
+    series_mode, series_percentile_rank,
+    series_histogram, rel_describe_stats,
+    series_cov, series_corr, rel_corr_matrix,
+    HllSketch, approx_n_unique_hll,
+    KllQuantileSketch, approx_quantile_kll
+)
+import df_arrow_ipc
+from df_arrow_ipc import (
+    ArrowIpcLimits, ArrowNestedBatch,
+    arrow_supported_dtypes,
+    f64_to_ieee_bits, f64_from_ieee_bits,
+    decimal128_to_le16, decimal128_from_le16,
+    encode_arrow_ipc_stream, decode_arrow_ipc_stream,
+    encode_arrow_ipc_file, decode_arrow_ipc_file,
+    rel_to_arrow_ipc_stream_bytes, rel_from_arrow_ipc_stream_bytes,
+    rel_to_arrow_ipc_file_bytes, rel_from_arrow_ipc_file_bytes,
+    encode_arrow_nested_file, decode_arrow_nested_file
+)
+import df_parquet
+from df_parquet import (
+    ParquetLimits, ParquetExtCodec, ParquetWriteOptions, ParquetScanOptions,
+    ParquetColumnStats, ParquetColumnChunkMeta, ParquetRowGroupMeta, ParquetFileMeta,
+    ParquetScanStats, ParquetReadResult, ParquetBatchReader,
+    parquet_supported_features,
+    snappy_compress, snappy_decompress,
+    encode_parquet_bytes, decode_parquet_metadata,
+    decode_parquet_bytes, open_parquet_batch_reader
+)
+import df_sql_ast
+from df_sql_ast import (
+    SqlLimits, SqlToken, SqlExpr, SqlSelectItem, SqlTableRef,
+    SqlJoin, SqlOrderItem, SqlCte, SqlSelect, SqlQuery,
+    tokenize_sql, parse_sql_query
+)
+import df_sql
+from df_sql import (
+    SqlParam, sql_param_null, sql_param_int, sql_param_float,
+    sql_param_bool, sql_param_str, sql_param_decimal,
+    sql_dialect_capabilities, SqlRegistry,
+    plan_sql_with_registry, explain_sql_with_registry, execute_sql_with_registry
+)
+import df_index
+from df_index import (
+    Index, MultiIndex, IndexedFrame, AlignedPair,
+    indexed_from_rel, align_indexed
+)
+import df_features
+from df_features import (
+    SplitResult,
+    one_hot_encode_rel, series_cut, series_qcut,
+    rel_lag_features, series_clean_strings,
+    train_test_split_rel, group_apply_rel
+)
+import df_analytics
+from df_analytics import (
+    DenseMatrix, mat_transpose, mat_mul,
+    OlsResult, ols_fit, ols_fit_rel, ols_predict,
+    chart_histogram_json, chart_bar_json, chart_line_json, chart_scatter_json
+)

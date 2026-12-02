@@ -1,0 +1,344 @@
+# tests/parallel_scheduler_test.nox — Expansion II E2.5 Shared-Nothing Parallel Scheduler & Parity Suite.
+# Verified under noxc test (LLVM), --release (M:N work-stealing), --backend qbe, and --strict-spawn-shared.
+
+import nox.test
+import nox.tasks
+from nox.tasks import TaskGroup, TaskHandle, CancelledError
+import nox.thread
+import nox.decimal
+from nox.decimal import Decimal, parse as dec_parse
+import values
+from values import float_nan, is_nan, INT64_MAX
+import df_expr
+from df_expr import expr_and as col_and
+import atlas
+from atlas import (
+    DType, dtype_int64, dtype_float64, dtype_bool, dtype_utf8, dtype_decimal,
+    FrameField, FrameSchema, NullBitmap, bitmap_from_bools,
+    Series, DataFrame, RelTable, GroupAggSpec,
+    series_ints, series_floats, series_bools, series_strs, series_decimals,
+    series_opt_ints, series_opt_floats, series_opt_strs,
+    dataframe_from_series,
+    ColExpr, col, lit_int, lit_float, lit_bool, lit_str,
+    expr_add, expr_mul, expr_eq, expr_gt, expr_gte,
+    expr_sum, expr_mean, expr_min, expr_max, expr_count, expr_count_valid,
+    LogicalPlan, OptimizerConfig, ExecutionProfile,
+    LazyCollectResult, LazyFrame, lazy_frame, optimize_plan,
+    CancelToken, ExecutionOptions, QueryContext,
+    ParallelPlanResult,
+    clone_isolated_dtype, clone_isolated_frame_schema,
+    clone_isolated_series, clone_isolated_rel_slice, clone_isolated_col_expr,
+    resolve_parallel_workers,
+    parallel_filter_project_rel, parallel_group_by_rel, collect_parallel_async,
+    AtlasError, CancelledQueryError, AggregationError, ResourceLimitError,
+    PlanError, ExecutionError
+)
+
+def _abs_f_ps(x: float) -> float:
+    return -x if x < 0.0 else x
+
+def _rels_equal_exact(a: RelTable, b: RelTable, label: str) -> None:
+    nox.test.assert_eq_int(a.row_count, b.row_count, label + ": row_count")
+    nox.test.assert_eq_int(len(a.cols), len(b.cols), label + ": col_count")
+    ci: int = 0
+    while ci < len(a.cols):
+        sa: Series = a.cols[ci]
+        sb: Series = b.cols[ci]
+        nox.test.assert_eq_str(sa.name(), sb.name(), label + ": col name #" + str(ci))
+        nox.test.assert_true(sa.dtype().equals(sb.dtype()), label + ": dtype col " + sa.name())
+        pk: str = sa.dtype().physical_kind()
+        ri: int = 0
+        while ri < a.row_count:
+            va: bool = sa.is_valid(ri)
+            vb: bool = sb.is_valid(ri)
+            nox.test.assert_true(va == vb, label + ": nullity match col=" + sa.name() + " row=" + str(ri))
+            if va:
+                if pk == "int64":
+                    nox.test.assert_eq_int(sa.get_int(ri), sb.get_int(ri), label + ": int match row=" + str(ri))
+                elif pk == "float64":
+                    fa: float = sa.get_float(ri)
+                    fb: float = sb.get_float(ri)
+                    if is_nan(fa) or is_nan(fb):
+                        nox.test.assert_true(is_nan(fa) and is_nan(fb), label + ": NaN match row=" + str(ri))
+                    else:
+                        nox.test.assert_true(_abs_f_ps(fa - fb) <= 1e-9, label + ": float match col=" + sa.name() + " row=" + str(ri))
+                elif pk == "utf8_offsets" or pk == "categorical":
+                    nox.test.assert_eq_str(sa.get_str(ri), sb.get_str(ri), label + ": str match row=" + str(ri))
+                elif pk == "bitpack":
+                    nox.test.assert_true(sa.get_bool(ri) == sb.get_bool(ri), label + ": bool match row=" + str(ri))
+                elif pk == "decimal":
+                    nox.test.assert_eq_str(str(sa.get_decimal(ri)), str(sb.get_decimal(ri)), label + ": decimal match row=" + str(ri))
+            ri = ri + 1
+        ci = ci + 1
+
+def _build_test_rel(n: int) -> RelTable:
+    grps: list[str] = []
+    g_val: list[bool] = []
+    k_ints: list[int] = []
+    k_ival: list[bool] = []
+    v_ints: list[int] = []
+    v_ival: list[bool] = []
+    v_flts: list[float] = []
+    v_fval: list[bool] = []
+    v_decs: list[Decimal] = []
+    v_dval: list[bool] = []
+
+    i: int = 0
+    while i < n:
+        # Skewed + null groups: rows divisible by 19 get null grp, 70% get "G0"
+        if i % 19 == 0:
+            grps.append("")
+            g_val.append(False)
+        elif (i % 10) < 7:
+            grps.append("G0")
+            g_val.append(True)
+        else:
+            grps.append("G" + str((i % 7) + 1))
+            g_val.append(True)
+
+        if i % 17 == 0:
+            k_ints.append(0)
+            k_ival.append(False)
+        else:
+            k_ints.append(i % 5)
+            k_ival.append(True)
+
+        if i % 13 == 0:
+            v_ints.append(0)
+            v_ival.append(False)
+        else:
+            v_ints.append(((i * 37) % 200) - 50)
+            v_ival.append(True)
+
+        if i % 23 == 0:
+            v_flts.append(0.0)
+            v_fval.append(False)
+        elif i % 97 == 0:
+            v_flts.append(float_nan())
+            v_fval.append(True)
+        else:
+            v_flts.append(float((i * 11) % 83) * 0.25 - 4.0)
+            v_fval.append(True)
+
+        v_decs.append(dec_parse(str((i % 50) + 1) + ".25"))
+        v_dval.append(True)
+        i = i + 1
+
+    s_grp: Series = series_opt_strs("grp", grps, g_val)
+    s_ki: Series = series_opt_ints("ki", k_ints, k_ival)
+    # Build multi-chunk v_int by concatenating slices via clone_isolated_series / Series concat
+    s_vi_full: Series = series_opt_ints("vi", v_ints, v_ival)
+    half: int = n // 2
+    s_vi: Series = s_vi_full.slice(0, half).concat(s_vi_full.slice(half, n - half))
+    s_vf: Series = series_opt_floats("vf", v_flts, v_fval)
+    s_dec: Series = series_decimals("vd", v_decs, 38, 10)
+
+    fs: FrameSchema = FrameSchema([
+        FrameField("grp", dtype_utf8(), True),
+        FrameField("ki", dtype_int64(), True),
+        FrameField("vi", dtype_int64(), True),
+        FrameField("vf", dtype_float64(), True),
+        FrameField("vd", dtype_decimal(38, 10), False)
+    ])
+    return RelTable(fs, [s_grp, s_ki, s_vi, s_vf, s_dec], n)
+
+def _verify_isolation_cloning() -> None:
+    rel: RelTable = _build_test_rel(600)
+    cl_rel: RelTable = clone_isolated_rel_slice(rel, 100, 200)
+    nox.test.assert_eq_int(cl_rel.row_count, 200, "cloned slice height")
+    nox.test.assert_eq_int(cl_rel.cols[1].get_int(0) if cl_rel.cols[1].is_valid(0) else -999, rel.cols[1].get_int(100) if rel.cols[1].is_valid(100) else -999, "cloned slice offset element match")
+    e: ColExpr = col_and(expr_gt(col("vi"), lit_int(0)), expr_eq(col("grp"), lit_str("G0")))
+    ce: ColExpr = clone_isolated_col_expr(e)
+    nox.test.assert_eq_str(ce.op, e.op, "cloned expr preserves op")
+
+async def _concurrent_query_worker(qid: int, cancel_it: bool) -> int:
+    rt_local: RelTable = _build_test_rel(2400)
+    df_local: DataFrame = DataFrame(rt_local.schema, rt_local.cols, rt_local.row_count)
+    opts_local: ExecutionOptions = ExecutionOptions(67108864, 0, 0, 0, 0, 2, 1024, 8388608, 0, True, False, "", True, "auto", 500)
+    tok_local: CancelToken = CancelToken()
+    if cancel_it:
+        tok_local.cancel("concurrent cancel query #" + str(qid))
+    ctx_local: QueryContext = QueryContext(opts_local, qid, tok_local)
+    plan_local: LogicalPlan = optimize_plan(lazy_frame(df_local).filter(expr_gt(col("vi"), lit_int(0))).logical_plan())
+    res_local: ParallelPlanResult = await (spawn collect_parallel_async(plan_local, ctx_local, "auto"))
+    return res_local.table.row_count
+
+async def _async_parity_and_scheduler_suite() -> None:
+    rt: RelTable = _build_test_rel(10000)
+    df: DataFrame = DataFrame(rt.schema, rt.cols, rt.row_count)
+
+    # Options: min_parallel_rows=1000 so 10000 rows trigger parallel execution for 2w & 4w
+    opts_1w: ExecutionOptions = ExecutionOptions(67108864, 0, 0, 0, 0, 1, 2048, 8388608, 0, True, False, "", True, "auto", 1000)
+    opts_2w: ExecutionOptions = ExecutionOptions(67108864, 0, 0, 0, 0, 2, 2048, 8388608, 0, True, False, "", True, "auto", 1000)
+    opts_4w: ExecutionOptions = ExecutionOptions(67108864, 0, 0, 0, 0, 4, 2048, 8388608, 0, True, False, "", True, "auto", 1000)
+
+    # --- A. Filter + Project + WithColumns parity across Eager vs Lazy vs 1w vs 2w vs 4w ---
+    pred_fp: ColExpr = expr_gt(col("vi"), lit_int(10))
+    lf_fp: LazyFrame = (
+        lazy_frame(df)
+        .filter(pred_fp)
+        .with_columns([expr_add(col("vi"), lit_int(5)).alias("vi5")])
+        .select([col("grp"), col("ki"), col("vi5"), col("vd")])
+    )
+    eager_fp_df: DataFrame = (
+        df.filter_expr(pred_fp)
+        .with_columns([expr_add(col("vi"), lit_int(5)).alias("vi5")])
+        .select(["grp", "ki", "vi5", "vd"])
+    )
+    eager_fp_rel: RelTable = RelTable(eager_fp_df.schema(), eager_fp_df.columns(), eager_fp_df.height())
+    lazy_fp_df: DataFrame = lf_fp.collect(True)
+    lazy_fp_rel: RelTable = RelTable(lazy_fp_df.schema(), lazy_fp_df.columns(), lazy_fp_df.height())
+
+    _rels_equal_exact(eager_fp_rel, lazy_fp_rel, "eager vs lazy filter+project")
+
+    # Direct parallel_filter_project_rel parity (1w, 2w, 4w)
+    r_fp_1: ParallelPlanResult = await (spawn parallel_filter_project_rel(
+        rt, [pred_fp],
+        [col("grp"), col("ki"), col("vi5"), col("vd")],
+        [expr_add(col("vi"), lit_int(5)).alias("vi5")],
+        QueryContext(opts_1w, 1), "auto", 0
+    ))
+    r_fp_2: ParallelPlanResult = await (spawn parallel_filter_project_rel(
+        rt, [pred_fp],
+        [col("grp"), col("ki"), col("vi5"), col("vd")],
+        [expr_add(col("vi"), lit_int(5)).alias("vi5")],
+        QueryContext(opts_2w, 2), "auto", 0
+    ))
+    r_fp_4: ParallelPlanResult = await (spawn parallel_filter_project_rel(
+        rt, [pred_fp],
+        [col("grp"), col("ki"), col("vi5"), col("vd")],
+        [expr_add(col("vi"), lit_int(5)).alias("vi5")],
+        QueryContext(opts_4w, 3), "auto", 0
+    ))
+    _rels_equal_exact(eager_fp_rel, r_fp_1.table, "fp eager vs 1w")
+    _rels_equal_exact(eager_fp_rel, r_fp_2.table, "fp eager vs 2w")
+    _rels_equal_exact(eager_fp_rel, r_fp_4.table, "fp eager vs 4w")
+    nox.test.assert_eq_int(r_fp_1.profile.actual_workers, 1, "1w filter actual_workers=1")
+    nox.test.assert_eq_int(r_fp_2.profile.actual_workers, 2, "2w filter actual_workers=2")
+    nox.test.assert_eq_int(r_fp_4.profile.actual_workers, 4, "4w filter actual_workers=4")
+    nox.test.assert_eq_str(r_fp_4.profile.backend_reported, "llvm_task_group", "4w backend_reported")
+    nox.test.assert_true(r_fp_4.profile.isolation_clone_bytes > 0, "4w isolation_clone_bytes > 0")
+    nox.test.assert_true(r_fp_4.profile.isolation_clone_ns >= 0, "4w isolation_clone_ns >= 0")
+
+    # --- B. GroupBy multi-aggregate parity across 1w vs 2w vs 4w & composite/null/NaN/Decimal keys ---
+    specs: list[GroupAggSpec] = [
+        GroupAggSpec("count", "", "cnt"),
+        GroupAggSpec("count_valid", "vi", "cv_i"),
+        GroupAggSpec("sum", "vi", "sum_i"),
+        GroupAggSpec("mean", "vi", "mean_i"),
+        GroupAggSpec("variance", "vi", "var_i", 1),
+        GroupAggSpec("std", "vi", "std_i", 1),
+        GroupAggSpec("min", "vi", "min_i"),
+        GroupAggSpec("max", "vi", "max_i"),
+        GroupAggSpec("first", "vi", "first_i"),
+        GroupAggSpec("last", "vi", "last_i"),
+        GroupAggSpec("n_unique", "vi", "nu_i"),
+        GroupAggSpec("sum", "vd", "sum_d"),
+        GroupAggSpec("min", "vf", "min_f"),
+        GroupAggSpec("max", "vf", "max_f")
+    ]
+
+    r_gb_1: ParallelPlanResult = await (spawn parallel_group_by_rel(rt, ["grp", "ki"], specs, QueryContext(opts_1w, 10), False, True, 0, "auto", 0))
+    r_gb_2: ParallelPlanResult = await (spawn parallel_group_by_rel(rt, ["grp", "ki"], specs, QueryContext(opts_2w, 11), False, True, 0, "auto", 0))
+    r_gb_4: ParallelPlanResult = await (spawn parallel_group_by_rel(rt, ["grp", "ki"], specs, QueryContext(opts_4w, 12), False, True, 0, "auto", 0))
+
+    _rels_equal_exact(r_gb_1.table, r_gb_2.table, "gb 1w vs 2w exact order+values")
+    _rels_equal_exact(r_gb_1.table, r_gb_4.table, "gb 1w vs 4w exact order+values")
+    nox.test.assert_eq_int(r_gb_4.profile.actual_workers, 4, "4w gb actual_workers=4")
+    nox.test.assert_true(r_gb_4.profile.isolation_clone_bytes > 0, "4w gb isolation_clone_bytes > 0")
+
+    # Decimal key GroupBy parity
+    r_gb_dec1: ParallelPlanResult = await (spawn parallel_group_by_rel(rt, ["vd"], [GroupAggSpec("sum", "vi", "sv"), GroupAggSpec("count", "", "cn")], QueryContext(opts_1w, 13), False, True, 0, "auto", 0))
+    r_gb_dec4: ParallelPlanResult = await (spawn parallel_group_by_rel(rt, ["vd"], [GroupAggSpec("sum", "vi", "sv"), GroupAggSpec("count", "", "cn")], QueryContext(opts_4w, 14), False, True, 0, "auto", 0))
+    _rels_equal_exact(r_gb_dec1.table, r_gb_dec4.table, "gb Decimal key 1w vs 4w")
+
+    # --- C. LogicalPlan collect_parallel_async + Aggregate-over-Filter + QBE serial fallback ---
+    plan_agg_filt: LogicalPlan = optimize_plan(
+        lazy_frame(df)
+        .filter(expr_gte(col("vi"), lit_int(0)))
+        .group_by(["grp"])
+        .agg([expr_sum(col("vi")).alias("s_vi"), expr_mean(col("vi")).alias("m_vi"), expr_count(col("vi")).alias("c_vi")])
+        .logical_plan()
+    )
+    ser_collect: LazyCollectResult = (
+        lazy_frame(df)
+        .filter(expr_gte(col("vi"), lit_int(0)))
+        .group_by(["grp"])
+        .agg([expr_sum(col("vi")).alias("s_vi"), expr_mean(col("vi")).alias("m_vi"), expr_count(col("vi")).alias("c_vi")])
+        .collect_with_profile(True)
+    )
+    ser_rel: RelTable = RelTable(ser_collect.frame.schema(), ser_collect.frame.columns(), ser_collect.frame.height())
+
+    par_plan_res: ParallelPlanResult = await (spawn collect_parallel_async(plan_agg_filt, QueryContext(opts_4w, 20), "auto"))
+    _rels_equal_exact(ser_rel, par_plan_res.table, "collect_parallel_async 4w vs serial")
+    nox.test.assert_eq_int(par_plan_res.profile.actual_workers, 4, "collect_parallel_async 4w workers=4")
+
+    # QBE explicit serial fallback reporting
+    qbe_res: ParallelPlanResult = await (spawn collect_parallel_async(plan_agg_filt, QueryContext(opts_4w, 21), "qbe"))
+    _rels_equal_exact(ser_rel, qbe_res.table, "collect_parallel_async qbe fallback parity")
+    nox.test.assert_eq_int(qbe_res.profile.actual_workers, 1, "qbe fallback actual_workers=1")
+    nox.test.assert_eq_str(qbe_res.profile.backend_reported, "qbe_serial_fallback", "qbe fallback backend_reported")
+
+    # --- D. Nested QueryContext Deadlock-Free MaxThreads Clamping ---
+    parent_ctx: QueryContext = QueryContext(opts_4w, 30)
+    child_ctx: QueryContext = parent_ctx.child_context()
+    nested_res: ParallelPlanResult = await (spawn collect_parallel_async(plan_agg_filt, child_ctx, "auto"))
+    _rels_equal_exact(ser_rel, nested_res.table, "nested child_context exact parity")
+    nox.test.assert_eq_int(nested_res.profile.actual_workers, 1, "nested child_context clamped to 1 worker")
+
+    # --- E. Worker Exception Propagation & Sibling Drain ---
+    ov_n: int = 2000
+    ov_grps: list[str] = ["G0"] * ov_n
+    ov_vals: list[int] = [1] * ov_n
+    ov_vals[900] = INT64_MAX
+    ov_vals[901] = 5
+    rt_ov: RelTable = RelTable(
+        FrameSchema([FrameField("grp", dtype_utf8(), False), FrameField("v", dtype_int64(), False)]),
+        [series_strs("grp", ov_grps), series_ints("v", ov_vals)],
+        ov_n
+    )
+    opts_ov: ExecutionOptions = ExecutionOptions(67108864, 0, 0, 0, 0, 4, 2048, 8388608, 0, True, False, "", True, "auto", 500)
+    caught_worker_err: bool = False
+    try:
+        _bad_res: ParallelPlanResult = await (spawn parallel_group_by_rel(
+            rt_ov, ["grp"], [GroupAggSpec("sum", "v", "s")],
+            QueryContext(opts_ov, 40), False, True, 0, "auto", 0
+        ))
+    except AggregationError:
+        caught_worker_err = True
+    except AtlasError:
+        caught_worker_err = True
+    nox.test.assert_true(caught_worker_err, "parallel worker overflow propagates error & drains siblings cleanly")
+
+    # Verify scheduler stays healthy after worker exception
+    empty_fp_e: list[ColExpr] = []
+    post_ok: ParallelPlanResult = await (spawn parallel_filter_project_rel(rt, [pred_fp], empty_fp_e, empty_fp_e, QueryContext(opts_4w, 41), "auto", 0))
+    nox.test.assert_eq_int(post_ok.table.row_count, eager_fp_df.height(), "scheduler healthy after worker exception")
+
+    # --- F. Concurrent Multi-Query Isolation (4 Concurrent QueryContexts, 1 Cancelled) ---
+    tg_c: TaskGroup[int] = TaskGroup[int]()
+    tg_c.add(spawn _concurrent_query_worker(60, False))
+    tg_c.add(spawn _concurrent_query_worker(61, False))
+    tg_c.add(spawn _concurrent_query_worker(62, True))
+    tg_c.add(spawn _concurrent_query_worker(63, False))
+
+    hs_c: list[TaskHandle[int]] = tg_c.handles()
+    n_c0: int = await hs_c[0].task
+    n_c1: int = await hs_c[1].task
+    c2_cancelled: bool = False
+    try:
+        _n_c2: int = await hs_c[2].task
+    except CancelledQueryError:
+        c2_cancelled = True
+    except CancelledError:
+        c2_cancelled = True
+    n_c3: int = await hs_c[3].task
+
+    nox.test.assert_true(c2_cancelled, "cancelled QueryContext #2 raises CancelledQueryError")
+    nox.test.assert_eq_int(n_c0, n_c1, "concurrent Q0 == Q1 unaffected by Q2 cancel")
+    nox.test.assert_eq_int(n_c1, n_c3, "concurrent Q1 == Q3 unaffected by Q2 cancel")
+    nox.test.assert_true(n_c0 > 0, "concurrent surviving queries produced non-empty rows")
+
+_verify_isolation_cloning()
+nox.thread.pool_run(4, _async_parity_and_scheduler_suite)
+print("parallel_scheduler_test passed")

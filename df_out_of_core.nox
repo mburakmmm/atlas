@@ -1,0 +1,2034 @@
+# df_out_of_core.nox — Expansion II E2.6 Out-of-Core External Sort, Partitioned Hash GroupBy & Join,
+# Skew Fallback, Bounded Open FDs & Guaranteed Spill Cleanup.
+# Hosted pure Nox module (uses df_spill + nox.time); exported via atlas.nox (NOT atlas_core.nox).
+
+__all__: list[str] = [
+    "external_sort_rel", "external_top_k_rel",
+    "external_group_by_rel",
+    "external_join_rel",
+    "execute_plan_out_of_core"
+]
+
+import nox.time
+import nox.tempfile
+import nox.mathx
+import nox.decimal
+from nox.decimal import Decimal
+import errors
+from errors import (
+    AtlasError, DTypeError, SchemaError, ColumnNotFoundError, ShapeError,
+    AggregationError, SortError, ResourceLimitError, UnsupportedFeatureError,
+    PlanError, ExecutionError, CancelledQueryError, BudgetExceededError, FormatError
+)
+import values
+from values import is_nan, checked_add_int64
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, NullBitmap,
+    checked_add_nonneg, checked_mul_nonneg,
+    dtype_int64, dtype_float64, dtype_bool, dtype_utf8
+)
+import df_array
+from df_array import (
+    ColChunk, ChunkedArray, default_chunk_rows,
+    IntColumnBuilder, UInt64ColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
+    Utf8ColumnBuilder, BinaryColumnBuilder, DecimalColumnBuilder, CategoricalColumnBuilder
+)
+import df_series
+from df_series import Series, series_from_chunked, series_ints, series_all_null
+import df_kernels
+from df_kernels import mask_to_selection_indices, stable_sort_indices_multi
+import df_expr
+from df_expr import ColExpr, eval_expr_columns
+import df_hash
+from df_hash import canonical_scalar_key, canonical_composite_key, keys_equal_rows
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec, PartialAggState, rel_group_by_specs
+import df_relational
+from df_relational import (
+    ListColumn, rel_join, rel_unique, rel_top_k, rel_concat, rel_explode_list, rel_window_apply
+)
+import df_plan
+from df_plan import LogicalPlan, PlanNode, ScanSourceSpec
+import df_optimizer
+from df_optimizer import ExecutionProfile, OperatorProfile, PlanExecResult
+import df_exec
+from df_exec import (
+    ExecutionOptions, QueryContext, RecordBatch, BatchPullResult, BatchSink,
+    execute_plan_streaming
+)
+import df_spill
+from df_spill import SpillConfig, SpillStore, SpillRunWriter, SpillRunReader
+
+_ORD_COL: str = "__atlas_ooc_ord"
+_LORD_COL: str = "__atlas_ooc_lord"
+_RORD_COL: str = "__atlas_ooc_rord"
+
+# --- 1. RelTable & Typed Row Utilities ---
+
+def _rel_bytes(rt: RelTable) -> int:
+    tot: int = 0
+    i: int = 0
+    while i < len(rt.cols):
+        tot = checked_add_nonneg(tot, rt.cols[i].logical_bytes(), "ooc._rel_bytes")
+        i = i + 1
+    return tot
+
+def _slice_rel(rt: RelTable, off: int, length: int) -> RelTable:
+    cols: list[Series] = []
+    i: int = 0
+    while i < len(rt.cols):
+        cols.append(rt.cols[i].slice(off, length))
+        i = i + 1
+    return RelTable(rt.schema, cols, length)
+
+def _take_rel(rt: RelTable, indices: list[int]) -> RelTable:
+    cols: list[Series] = []
+    i: int = 0
+    while i < len(rt.cols):
+        cols.append(rt.cols[i].take(indices))
+        i = i + 1
+    return RelTable(rt.schema, cols, len(indices))
+
+def _empty_rel(fs: FrameSchema) -> RelTable:
+    cols: list[Series] = []
+    i: int = 0
+    while i < fs.width():
+        f: FrameField = fs.field_at(i)
+        cols.append(series_all_null(f.name(), f.dtype(), 0))
+        i = i + 1
+    return RelTable(fs, cols, 0)
+
+def _attach_ord_col(rt: RelTable, ord_name: str, base_offset: int = 0) -> RelTable:
+    ords: list[int] = [0] * rt.row_count
+    i: int = 0
+    while i < rt.row_count:
+        ords[i] = base_offset + i
+        i = i + 1
+    fields: list[FrameField] = []
+    cols: list[Series] = []
+    j: int = 0
+    while j < rt.schema.width():
+        fields.append(rt.schema.field_at(j))
+        cols.append(rt.cols[j])
+        j = j + 1
+    fields.append(FrameField(ord_name, dtype_int64(), False))
+    cols.append(series_ints(ord_name, ords))
+    return RelTable(FrameSchema(fields), cols, rt.row_count)
+
+def _strip_col(rt: RelTable, name: str) -> RelTable:
+    idx: int = rt.schema.index_of(name)
+    if idx < 0:
+        return rt
+    fields: list[FrameField] = []
+    cols: list[Series] = []
+    i: int = 0
+    while i < rt.schema.width():
+        if i != idx:
+            fields.append(rt.schema.field_at(i))
+            cols.append(rt.cols[i])
+        i = i + 1
+    return RelTable(FrameSchema(fields), cols, rt.row_count)
+
+class _RowBufferAppender:
+    """Streaming columnar batch assembler backed by sealed builders for K-way merge and partitions."""
+    schema: FrameSchema
+    cols_count: int
+    nrows: int
+    _ibs: list[IntColumnBuilder]
+    _u64bs: list[UInt64ColumnBuilder]
+    _fbs: list[FloatColumnBuilder]
+    _bbs: list[BoolColumnBuilder]
+    _ubs: list[Utf8ColumnBuilder]
+    _bnbs: list[BinaryColumnBuilder]
+    _dbs: list[DecimalColumnBuilder]
+    _cbs: list[CategoricalColumnBuilder]
+    _kind_map: list[str]
+    _slot_map: list[int]
+
+    def __init__(self: _RowBufferAppender, fs: FrameSchema, cap_hint: int = 0) -> None:
+        self.schema = fs
+        self.cols_count = fs.width()
+        self.nrows = 0
+        self._ibs = []
+        self._u64bs = []
+        self._fbs = []
+        self._bbs = []
+        self._ubs = []
+        self._bnbs = []
+        self._dbs = []
+        self._cbs = []
+        self._kind_map = []
+        self._slot_map = []
+        self._init_builders(cap_hint)
+
+    def _init_builders(self: _RowBufferAppender, cap_hint: int) -> None:
+        self._ibs = []
+        self._u64bs = []
+        self._fbs = []
+        self._bbs = []
+        self._ubs = []
+        self._bnbs = []
+        self._dbs = []
+        self._cbs = []
+        self._kind_map = []
+        self._slot_map = []
+        i: int = 0
+        while i < self.cols_count:
+            dt: DType = self.schema.field_at(i).dtype()
+            pk: str = dt.physical_kind()
+            self._kind_map.append(pk)
+            if pk == "int64":
+                self._slot_map.append(len(self._ibs))
+                self._ibs.append(IntColumnBuilder(dt, cap_hint))
+            elif pk == "u64":
+                self._slot_map.append(len(self._u64bs))
+                self._u64bs.append(UInt64ColumnBuilder(cap_hint))
+            elif pk == "float64":
+                self._slot_map.append(len(self._fbs))
+                self._fbs.append(FloatColumnBuilder(cap_hint))
+            elif pk == "bitpack":
+                self._slot_map.append(len(self._bbs))
+                self._bbs.append(BoolColumnBuilder(cap_hint))
+            elif pk == "utf8_offsets":
+                self._slot_map.append(len(self._ubs))
+                self._ubs.append(Utf8ColumnBuilder(cap_hint, False))
+            elif pk == "binary_offsets":
+                self._slot_map.append(len(self._bnbs))
+                self._bnbs.append(BinaryColumnBuilder(cap_hint))
+            elif pk == "decimal":
+                self._slot_map.append(len(self._dbs))
+                self._dbs.append(DecimalColumnBuilder(dt, cap_hint))
+            elif pk == "categorical":
+                self._slot_map.append(len(self._cbs))
+                self._cbs.append(CategoricalColumnBuilder())
+            else:
+                self._slot_map.append(0)
+            i = i + 1
+
+    def append_row_from(self: _RowBufferAppender, src: RelTable, r: int) -> None:
+        ci: int = 0
+        while ci < self.cols_count:
+            s: Series = src.cols[ci]
+            pk: str = self._kind_map[ci]
+            sl: int = self._slot_map[ci]
+            valid: bool = s.is_valid(r)
+            if pk == "null":
+                pass
+            elif pk == "int64":
+                if valid:
+                    self._ibs[sl].append_int(s.get_int(r))
+                else:
+                    self._ibs[sl].append_null()
+            elif pk == "u64":
+                if valid:
+                    self._u64bs[sl].append_u64(s.get_u64(r))
+                else:
+                    self._u64bs[sl].append_null()
+            elif pk == "float64":
+                if valid:
+                    self._fbs[sl].append_float(s.get_float(r))
+                else:
+                    self._fbs[sl].append_null()
+            elif pk == "bitpack":
+                if valid:
+                    self._bbs[sl].append_bool(s.get_bool(r))
+                else:
+                    self._bbs[sl].append_null()
+            elif pk == "utf8_offsets":
+                if valid:
+                    self._ubs[sl].append_str(s.get_str(r))
+                else:
+                    self._ubs[sl].append_null()
+            elif pk == "binary_offsets":
+                if valid:
+                    rb: list[u8] = s.get_bytes(r)
+                    self._bnbs[sl].append_bytes(rb[0:len(rb)])
+                else:
+                    self._bnbs[sl].append_null()
+            elif pk == "decimal":
+                if valid:
+                    self._dbs[sl].append_decimal(s.get_decimal(r))
+                else:
+                    self._dbs[sl].append_null()
+            elif pk == "categorical":
+                if valid:
+                    self._cbs[sl].append_str(s.get_str(r))
+                else:
+                    self._cbs[sl].append_null()
+            ci = ci + 1
+        self.nrows = self.nrows + 1
+
+    def finish_batch(self: _RowBufferAppender, batch_id: int = 0, cap_hint: int = 0) -> RecordBatch:
+        cols: list[Series] = []
+        n: int = self.nrows
+        ci: int = 0
+        while ci < self.cols_count:
+            fld: FrameField = self.schema.field_at(ci)
+            dt: DType = fld.dtype()
+            pk: str = self._kind_map[ci]
+            sl: int = self._slot_map[ci]
+            if pk == "null":
+                cols.append(series_all_null(fld.name(), dt, n))
+            elif pk == "int64":
+                cols.append(series_from_chunked(fld.name(), ChunkedArray(dt, [self._ibs[sl].finish()]).rechunk(default_chunk_rows())))
+            elif pk == "u64":
+                cols.append(series_from_chunked(fld.name(), ChunkedArray(dt, [self._u64bs[sl].finish()]).rechunk(default_chunk_rows())))
+            elif pk == "float64":
+                cols.append(series_from_chunked(fld.name(), ChunkedArray(dt, [self._fbs[sl].finish()]).rechunk(default_chunk_rows())))
+            elif pk == "bitpack":
+                cols.append(series_from_chunked(fld.name(), ChunkedArray(dt, [self._bbs[sl].finish()]).rechunk(default_chunk_rows())))
+            elif pk == "utf8_offsets":
+                cols.append(series_from_chunked(fld.name(), ChunkedArray(dt, [self._ubs[sl].finish()]).rechunk(default_chunk_rows())))
+            elif pk == "binary_offsets":
+                cols.append(series_from_chunked(fld.name(), ChunkedArray(dt, [self._bnbs[sl].finish()]).rechunk(default_chunk_rows())))
+            elif pk == "decimal":
+                cols.append(series_from_chunked(fld.name(), ChunkedArray(dt, [self._dbs[sl].finish()]).rechunk(default_chunk_rows())))
+            elif pk == "categorical":
+                cols.append(series_from_chunked(fld.name(), ChunkedArray(dt, [self._cbs[sl].finish()]).rechunk(default_chunk_rows())))
+            ci = ci + 1
+        rb: RecordBatch = RecordBatch(self.schema, cols, n, batch_id)
+        self.nrows = 0
+        self._init_builders(cap_hint)
+        return rb
+
+# --- 2. External Stable Merge Sort & Top-K (E2.6.2) ---
+
+def _compare_two_rows(
+    rt_a: RelTable, ra: int,
+    rt_b: RelTable, rb: int,
+    key_col_idxs: list[int],
+    asc_flags: list[bool],
+    nulls_first: bool,
+    ord_col_idx: int
+) -> int:
+    nk: int = len(key_col_idxs)
+    i: int = 0
+    while i < nk:
+        ci: int = key_col_idxs[i]
+        sa: Series = rt_a.cols[ci]
+        sb: Series = rt_b.cols[ci]
+        asc: bool = asc_flags[i]
+        n1: bool = sa.is_null(ra)
+        n2: bool = sb.is_null(rb)
+        if n1 and n2:
+            i = i + 1
+            continue
+        if n1:
+            return -1 if nulls_first else 1
+        if n2:
+            return 1 if nulls_first else -1
+
+        dt: DType = sa.dtype()
+        c: int = dt.id_code()
+        cmp_val: int = 0
+        if c == 11:
+            f1: float = sa.get_float(ra)
+            f2: float = sb.get_float(rb)
+            nan1: bool = is_nan(f1)
+            nan2: bool = is_nan(f2)
+            if nan1 and nan2:
+                cmp_val = 0
+            elif nan1:
+                cmp_val = 1
+            elif nan2:
+                cmp_val = -1
+            elif f1 < f2:
+                cmp_val = -1
+            elif f1 > f2:
+                cmp_val = 1
+        elif dt.is_signed_int() or (dt.is_unsigned_int() and c != 9) or dt.is_temporal():
+            v1: int = sa.get_int(ra)
+            v2: int = sb.get_int(rb)
+            if v1 < v2:
+                cmp_val = -1
+            elif v1 > v2:
+                cmp_val = 1
+        elif c == 9:
+            u1: u64 = sa.get_u64(ra)
+            u2: u64 = sb.get_u64(rb)
+            if u1 < u2:
+                cmp_val = -1
+            elif u1 > u2:
+                cmp_val = 1
+        elif c == 12 or c == 17:
+            s1: str = sa.get_str(ra)
+            s2: str = sb.get_str(rb)
+            if s1 < s2:
+                cmp_val = -1
+            elif s1 > s2:
+                cmp_val = 1
+        elif c == 1:
+            b1: int = 1 if sa.get_bool(ra) else 0
+            b2: int = 1 if sb.get_bool(rb) else 0
+            if b1 < b2:
+                cmp_val = -1
+            elif b1 > b2:
+                cmp_val = 1
+        elif c == 16:
+            d1: Decimal = sa.get_decimal(ra)
+            d2: Decimal = sb.get_decimal(rb)
+            if d1 < d2:
+                cmp_val = -1
+            elif d1 > d2:
+                cmp_val = 1
+        else:
+            raise SortError("external_sort unsupported on dtype: " + dt.name())
+
+        if cmp_val != 0:
+            return cmp_val if asc else -cmp_val
+        i = i + 1
+
+    # Stable tie break across runs via global input ordinal
+    if ord_col_idx >= 0:
+        o1: int = rt_a.cols[ord_col_idx].get_int(ra)
+        o2: int = rt_b.cols[ord_col_idx].get_int(rb)
+        if o1 < o2:
+            return -1
+        if o1 > o2:
+            return 1
+    return 0
+
+def _merge_runs_kway(
+    store: SpillStore,
+    ctx: QueryContext,
+    run_ids: list[str],
+    schema_with_ord: FrameSchema,
+    key_col_idxs: list[int],
+    asc_flags: list[bool],
+    nulls_first: bool,
+    ord_col_idx: int,
+    limit_n: int,
+    writer: SpillRunWriter | None,
+    collect_chunks: list[RelTable]
+) -> int:
+    """Streams and merges K open sorted spill runs using strictly bounded FDs and batch memory."""
+    k: int = len(run_ids)
+    readers: list[SpillRunReader] = []
+    cur_rels: list[RelTable] = []
+    cur_pos: list[int] = [0] * k
+    cur_bytes: list[int] = [0] * k
+    exhausted: list[bool] = [False] * k
+    dummy_rel: RelTable = _empty_rel(schema_with_ord)
+    emitted_total: int = 0
+    out_buf: _RowBufferAppender = _RowBufferAppender(schema_with_ord, 0)
+    nf_m: int = schema_with_ord.width()
+    if nf_m < 1:
+        nf_m = 1
+    row_est_m: int = nf_m * 16
+    bgt_slot_m: int = ctx.options.memory_budget_bytes // ((k + 2) * 4)
+    bgt_rows_m: int = bgt_slot_m // row_est_m
+    if bgt_rows_m < 2:
+        bgt_rows_m = 2
+    flush_rows: int = ctx.options.batch_rows if ctx.options.batch_rows > 0 else 4096
+    if flush_rows > bgt_rows_m:
+        flush_rows = bgt_rows_m
+    if flush_rows > 8192:
+        flush_rows = 8192
+
+    try:
+        ri: int = 0
+        while ri < k:
+            rd: SpillRunReader = store.open_reader(run_ids[ri])
+            readers.append(rd)
+            pr: BatchPullResult = rd.next_batch(ctx, 0)
+            if pr.is_eos():
+                cur_rels.append(dummy_rel)
+                exhausted[ri] = True
+            else:
+                rb: RecordBatch = pr.unwrap()
+                cur_rels.append(rb.to_rel())
+                cur_bytes[ri] = rb.logical_bytes()
+                if cur_rels[ri].row_count == 0:
+                    exhausted[ri] = True
+            ri = ri + 1
+
+        bid: int = 0
+        while True:
+            if limit_n >= 0 and emitted_total >= limit_n:
+                break
+            ctx.check_alive(0)
+            best_i: int = -1
+            rj: int = 0
+            while rj < k:
+                if not exhausted[rj]:
+                    if best_i < 0:
+                        best_i = rj
+                    else:
+                        if _compare_two_rows(
+                            cur_rels[rj], cur_pos[rj],
+                            cur_rels[best_i], cur_pos[best_i],
+                            key_col_idxs, asc_flags, nulls_first, ord_col_idx
+                        ) < 0:
+                            best_i = rj
+                rj = rj + 1
+            if best_i < 0:
+                break
+
+            out_buf.append_row_from(cur_rels[best_i], cur_pos[best_i])
+            emitted_total = emitted_total + 1
+            cur_pos[best_i] = cur_pos[best_i] + 1
+
+            # Advance exhausted batch for winner stream
+            while not exhausted[best_i] and cur_pos[best_i] >= cur_rels[best_i].row_count:
+                if cur_bytes[best_i] > 0:
+                    ctx.release_bytes(cur_bytes[best_i])
+                    cur_bytes[best_i] = 0
+                pr_next: BatchPullResult = readers[best_i].next_batch(ctx, 0)
+                if pr_next.is_eos():
+                    exhausted[best_i] = True
+                    cur_rels[best_i] = dummy_rel
+                    cur_pos[best_i] = 0
+                elif pr_next.has_batch():
+                    rb_n: RecordBatch = pr_next.unwrap()
+                    cur_rels[best_i] = rb_n.to_rel()
+                    cur_bytes[best_i] = rb_n.logical_bytes()
+                    cur_pos[best_i] = 0
+
+            if out_buf.nrows >= flush_rows or (limit_n >= 0 and emitted_total >= limit_n):
+                fb: RecordBatch = out_buf.finish_batch(bid, 0)
+                bid = bid + 1
+                if writer != None:
+                    w_ok: SpillRunWriter = writer
+                    w_ok.write_batch(ctx, fb, 0)
+                else:
+                    b_sz: int = fb.logical_bytes()
+                    ctx.reserve_bytes(b_sz, "external_sort.collect_chunk")
+                    collect_chunks.append(fb.to_rel())
+                    ctx.release_bytes(b_sz)
+
+        if out_buf.nrows > 0:
+            fb2: RecordBatch = out_buf.finish_batch(bid, 0)
+            if writer != None:
+                w_ok2: SpillRunWriter = writer
+                w_ok2.write_batch(ctx, fb2, 0)
+            else:
+                b_sz2: int = fb2.logical_bytes()
+                ctx.reserve_bytes(b_sz2, "external_sort.collect_chunk")
+                collect_chunks.append(fb2.to_rel())
+                ctx.release_bytes(b_sz2)
+    finally:
+        # Always release held reader batch bytes and close every FD
+        ri_c: int = 0
+        while ri_c < len(readers):
+            if ri_c < len(cur_bytes) and cur_bytes[ri_c] > 0:
+                ctx.release_bytes(cur_bytes[ri_c])
+                cur_bytes[ri_c] = 0
+            readers[ri_c].close()
+            ri_c = ri_c + 1
+    return emitted_total
+
+def _normalize_sort_flags(col_names: list[str], ascending: list[bool] | None) -> list[bool]:
+    if len(col_names) == 0:
+        raise SortError("external_sort requires at least one sort column")
+    out: list[bool] = []
+    if ascending is not None:
+        if len(ascending) != len(col_names):
+            raise ShapeError("sort ascending list length mismatch")
+        i: int = 0
+        while i < len(ascending):
+            out.append(ascending[i])
+            i = i + 1
+    else:
+        j: int = 0
+        while j < len(col_names):
+            out.append(True)
+            j = j + 1
+    return out
+
+def _external_sort_internal(
+    rt: RelTable,
+    col_names: list[str],
+    asc_flags: list[bool],
+    nulls_first: bool,
+    limit_n: int,
+    ctx: QueryContext,
+    spill_cfg: SpillConfig,
+    fan_in: int = 4
+) -> RelTable:
+    ctx.check_alive(0)
+    if fan_in < 2:
+        raise PlanError("external_sort fan_in must be >= 2")
+    if limit_n == 0 or rt.row_count == 0:
+        return _empty_rel(rt.schema)
+
+    ki: int = 0
+    while ki < len(col_names):
+        if rt.schema.index_of(col_names[ki]) < 0:
+            raise ColumnNotFoundError("sort column not found: '" + col_names[ki] + "'")
+        ki = ki + 1
+
+    # Fast in-memory path if total logical table fits budget cleanly
+    tot_bytes: int = _rel_bytes(rt)
+    if (ctx.options.unbounded or tot_bytes <= ctx.options.memory_budget_bytes):
+        ctx.reserve_bytes(tot_bytes, "sort.in_memory")
+        if limit_n > 0 and limit_n < rt.row_count:
+            res_tk: RelTable = rel_top_k(rt, limit_n, col_names, asc_flags, nulls_first)
+            ctx.release_bytes(tot_bytes)
+            return res_tk
+        skeys: list[Series] = []
+        ski: int = 0
+        while ski < len(col_names):
+            skeys.append(rt.cols[rt.schema.index_of(col_names[ski])])
+            ski = ski + 1
+        ord_i: list[int] = stable_sort_indices_multi(skeys, asc_flags, nulls_first)
+        res_mem: RelTable = _take_rel(rt, ord_i)
+        ctx.release_bytes(tot_bytes)
+        if limit_n > 0 and res_mem.row_count > limit_n:
+            return _slice_rel(res_mem, 0, limit_n)
+        return res_mem
+
+    # Out-of-core external merge sort with monotonic ordinal column
+    rt_ord: RelTable = _attach_ord_col(rt, _ORD_COL, 0)
+    schema_ord: FrameSchema = rt_ord.schema
+    ord_col_idx: int = schema_ord.index_of(_ORD_COL)
+    key_col_idxs: list[int] = []
+    ki2: int = 0
+    while ki2 < len(col_names):
+        key_col_idxs.append(schema_ord.index_of(col_names[ki2]))
+        ki2 = ki2 + 1
+    sort_cols_with_ord: list[str] = col_names[0:len(col_names)]
+    sort_cols_with_ord.append(_ORD_COL)
+    asc_with_ord: list[bool] = asc_flags[0:len(asc_flags)]
+    asc_with_ord.append(True)
+
+    # Compute bounded run row count fitting budget (force <= memory_budget_bytes // 3)
+    bpr: int = (tot_bytes // rt.row_count) if rt.row_count > 0 else 8
+    if bpr < 8:
+        bpr = 8
+    run_mem_cap: int = ctx.options.memory_budget_bytes // 3
+    if run_mem_cap < 2048:
+        run_mem_cap = 2048
+    run_rows: int = run_mem_cap // bpr
+    if run_rows < 2:
+        run_rows = 2
+    if ctx.options.batch_rows > 0 and run_rows > ctx.options.batch_rows:
+        run_rows = ctx.options.batch_rows
+
+    eff_fan_in: int = fan_in
+    if eff_fan_in > spill_cfg.max_open_fds - 1:
+        eff_fan_in = spill_cfg.max_open_fds - 1
+    if eff_fan_in < 2:
+        eff_fan_in = 2
+
+    sub_mem_cap: int = ctx.options.memory_budget_bytes // (eff_fan_in * 4)
+    if sub_mem_cap < 512:
+        sub_mem_cap = 512
+    sub_rows: int = sub_mem_cap // bpr
+    if sub_rows < 2:
+        sub_rows = 2
+    if ctx.options.batch_rows > 0 and sub_rows > ctx.options.batch_rows:
+        sub_rows = ctx.options.batch_rows
+
+    store: SpillStore = SpillStore(spill_cfg, ctx.query_id)
+    run_ids: list[str] = []
+    try:
+        # Phase A: Generate bounded sorted runs
+        pos: int = 0
+        while pos < rt_ord.row_count:
+            ctx.check_alive(0)
+            take_n: int = run_rows
+            if pos + take_n > rt_ord.row_count:
+                take_n = rt_ord.row_count - pos
+            chunk_rt: RelTable = _slice_rel(rt_ord, pos, take_n)
+            pos = pos + take_n
+
+            c_bytes: int = _rel_bytes(chunk_rt)
+            ctx.reserve_bytes(c_bytes, "external_sort.run_gen")
+            skeys_r: list[Series] = []
+            si_r: int = 0
+            while si_r < len(sort_cols_with_ord):
+                skeys_r.append(chunk_rt.cols[chunk_rt.schema.index_of(sort_cols_with_ord[si_r])])
+                si_r = si_r + 1
+            sorted_idx: list[int] = stable_sort_indices_multi(skeys_r, asc_with_ord, nulls_first)
+            if limit_n > 0 and len(sorted_idx) > limit_n:
+                sorted_idx = sorted_idx[0:limit_n]
+            sorted_run: RelTable = _take_rel(chunk_rt, sorted_idx)
+
+            seg: str = store.new_segment_id("sort_run")
+            wr: SpillRunWriter = store.open_writer(seg)
+            try:
+                sr_pos: int = 0
+                sr_bid: int = 0
+                while sr_pos < sorted_run.row_count:
+                    sr_take: int = sub_rows
+                    if sr_pos + sr_take > sorted_run.row_count:
+                        sr_take = sorted_run.row_count - sr_pos
+                    sub_run_rt: RelTable = _slice_rel(sorted_run, sr_pos, sr_take)
+                    wr.write_batch(ctx, RecordBatch(sub_run_rt.schema, sub_run_rt.cols, sub_run_rt.row_count, sr_bid), 0)
+                    sr_pos = sr_pos + sr_take
+                    sr_bid = sr_bid + 1
+                _fin_seg: str = wr.finish()
+            except AtlasError as we:
+                wr.abort()
+                ctx.release_bytes(c_bytes)
+                raise we
+            ctx.release_bytes(c_bytes)
+            run_ids.append(seg)
+
+        # Phase B: Multi-pass bounded fan-in merge until len(run_ids) <= eff_fan_in
+        while len(run_ids) > eff_fan_in:
+            ctx.check_alive(0)
+            next_runs: list[str] = []
+            gi: int = 0
+            while gi < len(run_ids):
+                end_g: int = gi + eff_fan_in
+                if end_g > len(run_ids):
+                    end_g = len(run_ids)
+                group: list[str] = run_ids[gi:end_g]
+                if len(group) == 1:
+                    next_runs.append(group[0])
+                else:
+                    out_seg: str = store.new_segment_id("sort_mrg")
+                    m_wr: SpillRunWriter = store.open_writer(out_seg)
+                    dummy_chunks: list[RelTable] = []
+                    try:
+                        _m_rows: int = _merge_runs_kway(
+                            store, ctx, group, schema_ord, key_col_idxs,
+                            asc_flags, nulls_first, ord_col_idx, limit_n, m_wr, dummy_chunks
+                        )
+                        _ok_m: str = m_wr.finish()
+                    except AtlasError as me:
+                        m_wr.abort()
+                        raise me
+                    di: int = 0
+                    while di < len(group):
+                        store.remove_segment(group[di])
+                        di = di + 1
+                    next_runs.append(out_seg)
+                gi = end_g
+            run_ids = next_runs
+
+        # Phase C: Final K-way merge to result & strip ordinal column
+        final_chunks: list[RelTable] = []
+        _fin_cnt: int = _merge_runs_kway(
+            store, ctx, run_ids, schema_ord, key_col_idxs,
+            asc_flags, nulls_first, ord_col_idx, limit_n, None, final_chunks
+        )
+        # Note: final collect memory accounted by _merge_runs_kway; strip __atlas_ooc_ord cleanly
+        if len(final_chunks) == 0:
+            return _empty_rel(rt.schema)
+        stripped_chunks: list[RelTable] = []
+        ci_f: int = 0
+        while ci_f < len(final_chunks):
+            ch_f: RelTable = final_chunks[ci_f]
+            stripped_chunks.append(_strip_col(ch_f, _ORD_COL))
+            ci_f = ci_f + 1
+        out_res: RelTable = stripped_chunks[0] if len(stripped_chunks) == 1 else rel_concat(stripped_chunks, "vertical")
+        return out_res
+    except AtlasError as se:
+        store.cleanup()
+        raise se
+    finally:
+        store.cleanup()
+
+def external_sort_rel(
+    rt: RelTable,
+    col_names: list[str],
+    ascending: list[bool] | None = None,
+    nulls_first: bool = False,
+    ctx: QueryContext | None = None,
+    spill_cfg: SpillConfig | None = None,
+    fan_in: int = 4
+) -> RelTable:
+    c_opt: QueryContext | None = ctx
+    use_ctx: QueryContext = QueryContext(ExecutionOptions(), 1) if c_opt == None else c_opt
+    s_opt: SpillConfig | None = spill_cfg
+    use_sp: SpillConfig = SpillConfig(nox.tempfile.gettempdir()) if s_opt == None else s_opt
+    asc_flags: list[bool] = _normalize_sort_flags(col_names, ascending)
+    return _external_sort_internal(rt, col_names, asc_flags, nulls_first, -1, use_ctx, use_sp, fan_in)
+
+def external_top_k_rel(
+    rt: RelTable,
+    k: int,
+    col_names: list[str],
+    ascending: list[bool] | None = None,
+    nulls_first: bool = False,
+    ctx: QueryContext | None = None,
+    spill_cfg: SpillConfig | None = None,
+    fan_in: int = 4
+) -> RelTable:
+    if k < 0:
+        raise ShapeError("external_top_k_rel k cannot be negative")
+    c_opt: QueryContext | None = ctx
+    use_ctx: QueryContext = QueryContext(ExecutionOptions(), 1) if c_opt == None else c_opt
+    s_opt: SpillConfig | None = spill_cfg
+    use_sp: SpillConfig = SpillConfig(nox.tempfile.gettempdir()) if s_opt == None else s_opt
+    asc_flags: list[bool] = _normalize_sort_flags(col_names, ascending)
+    return _external_sort_internal(rt, col_names, asc_flags, nulls_first, k, use_ctx, use_sp, fan_in)
+
+# --- 3. Partitioned Hash Aggregation with Skew Fallback (E2.6.3) ---
+
+def _salt_hash_key(key: str, seed: int, mod_p: int) -> int:
+    # Deterministic FNV-1a salted mod_p (< 2^53 safe)
+    h: int = 2166136261 + seed * 16777619
+    bs: list[int] = [0]
+    n: int = len(key)
+    i: int = 0
+    while i < n:
+        ch_b: int = nox.strings.byte_at(key, i) if i < nox.strings.byte_len(key) else 0
+        h = (h * 131 + ch_b + seed) % 9007199254740881
+        i = i + 1
+    r: int = h % mod_p
+    return -r if r < 0 else r
+
+def _load_segments_table(
+    store: SpillStore,
+    ctx: QueryContext,
+    seg_ids: list[str],
+    fallback_schema: FrameSchema
+) -> RelTable:
+    chunks: list[RelTable] = []
+    si: int = 0
+    while si < len(seg_ids):
+        rd: SpillRunReader = store.open_reader(seg_ids[si])
+        try:
+            while True:
+                pr: BatchPullResult = rd.next_batch(ctx, 0)
+                if pr.is_eos():
+                    break
+                if pr.has_batch():
+                    chunks.append(pr.unwrap().to_rel())
+        finally:
+            rd.close()
+        si = si + 1
+    if len(chunks) == 0:
+        return _empty_rel(fallback_schema)
+    if len(chunks) == 1:
+        return chunks[0]
+    return rel_concat(chunks, "vertical")
+
+def _flush_partition_appender(
+    store: SpillStore,
+    ctx: QueryContext,
+    app: _RowBufferAppender,
+    seg_lists: list[list[str]],
+    part_idx: int,
+    prefix: str
+) -> int:
+    if app.nrows == 0:
+        return 0
+    rb: RecordBatch = app.finish_batch(0, 0)
+    b_sz: int = rb.logical_bytes()
+    seg: str = store.new_segment_id(prefix + "_p" + str(part_idx))
+    wr: SpillRunWriter = store.open_writer(seg)
+    try:
+        wr.write_batch(ctx, rb, 0)
+        _ok: str = wr.finish()
+    except AtlasError as e:
+        wr.abort()
+        raise e
+    ls: list[str] = seg_lists[part_idx]
+    ls.append(seg)
+    seg_lists[part_idx] = ls
+    return b_sz
+
+def _remove_seg_list(store: SpillStore, segs: list[str]) -> None:
+    i: int = 0
+    while i < len(segs):
+        store.remove_segment(segs[i])
+        i = i + 1
+
+def _ooc_spec_out_dtype(spec: GroupAggSpec, in_dt: DType) -> DType:
+    op: str = spec.op
+    if op == "count" or op == "count_valid" or op == "n_unique":
+        return dtype_int64()
+    if op == "mean" or op == "variance" or op == "std":
+        if not in_dt.is_numeric() or in_dt.id_code() == 16:
+            raise DTypeError(op + " unsupported on dtype: " + in_dt.name())
+        return dtype_float64()
+    if op == "sum":
+        if in_dt.is_signed_int() or (in_dt.is_unsigned_int() and in_dt.id_code() != 9):
+            return dtype_int64()
+        if in_dt.id_code() == 11 or in_dt.id_code() == 16:
+            return in_dt
+        raise DTypeError("sum unsupported on dtype: " + in_dt.name())
+    if op == "min" or op == "max" or op == "first" or op == "last":
+        if in_dt.id_code() == 17:
+            return dtype_utf8()
+        return in_dt
+    raise DTypeError("unknown group agg op: " + op)
+
+def _append_partial_state_to_appender(
+    agg_app: _RowBufferAppender,
+    col_i: int,
+    spec: GroupAggSpec,
+    st: PartialAggState
+) -> None:
+    op: str = spec.op
+    pk: str = agg_app._kind_map[col_i]
+    sl: int = agg_app._slot_map[col_i]
+    if pk == "int64":
+        if op == "count":
+            agg_app._ibs[sl].append_int(st.total_rows)
+        elif op == "count_valid":
+            agg_app._ibs[sl].append_int(st.valid_count)
+        elif op == "n_unique":
+            agg_app._ibs[sl].append_int(len(st.uniq_seen))
+        elif st.valid_count == 0:
+            agg_app._ibs[sl].append_null()
+        elif op == "sum":
+            agg_app._ibs[sl].append_int(st.sum_i)
+        elif op == "min" or op == "max":
+            agg_app._ibs[sl].append_int(st.ext_i)
+        elif op == "first":
+            agg_app._ibs[sl].append_int(st.first_i)
+        elif op == "last":
+            agg_app._ibs[sl].append_int(st.last_i)
+        return
+    if pk == "float64":
+        if st.valid_count == 0:
+            agg_app._fbs[sl].append_null()
+        elif op == "sum":
+            agg_app._fbs[sl].append_float(st.sum_f + st.comp_f)
+        elif op == "mean":
+            agg_app._fbs[sl].append_float((st.sum_f + st.comp_f) / float(st.valid_count))
+        elif op == "variance":
+            if st.valid_count <= st.ddof:
+                agg_app._fbs[sl].append_null()
+            else:
+                agg_app._fbs[sl].append_float(st.w_m2 / float(st.valid_count - st.ddof))
+        elif op == "std":
+            if st.valid_count <= st.ddof:
+                agg_app._fbs[sl].append_null()
+            else:
+                vr: float = st.w_m2 / float(st.valid_count - st.ddof)
+                agg_app._fbs[sl].append_float(0.0 if vr < 0.0 else nox.mathx.sqrt(vr))
+        elif op == "min" or op == "max":
+            agg_app._fbs[sl].append_float(st.ext_f)
+        elif op == "first":
+            agg_app._fbs[sl].append_float(st.first_f)
+        elif op == "last":
+            agg_app._fbs[sl].append_float(st.last_f)
+        return
+    if pk == "utf8_offsets":
+        if st.valid_count == 0:
+            agg_app._ubs[sl].append_null()
+        elif op == "min" or op == "max":
+            agg_app._ubs[sl].append_str(st.ext_s)
+        elif op == "first":
+            agg_app._ubs[sl].append_str(st.first_s)
+        elif op == "last":
+            agg_app._ubs[sl].append_str(st.last_s)
+        return
+    if pk == "bitpack":
+        if st.valid_count == 0:
+            agg_app._bbs[sl].append_null()
+        elif op == "first":
+            agg_app._bbs[sl].append_bool(st.first_b)
+        elif op == "last":
+            agg_app._bbs[sl].append_bool(st.last_b)
+        return
+    if pk == "decimal":
+        if st.valid_count == 0:
+            agg_app._dbs[sl].append_null()
+        elif op == "sum":
+            agg_app._dbs[sl].append_decimal(st.sum_d)
+        elif op == "min" or op == "max":
+            agg_app._dbs[sl].append_decimal(st.ext_d)
+        elif op == "first":
+            agg_app._dbs[sl].append_decimal(st.first_d)
+        elif op == "last":
+            agg_app._dbs[sl].append_decimal(st.last_d)
+        return
+    raise UnsupportedFeatureError("unsupported GroupBy skew output kind: " + pk)
+
+def _extract_single_key_row(key_schema: FrameSchema, src: RelTable, key_col_idxs: list[int], r: int) -> RelTable:
+    cols: list[Series] = []
+    i: int = 0
+    while i < len(key_col_idxs):
+        cols.append(src.cols[key_col_idxs[i]].take([r]))
+        i = i + 1
+    return RelTable(key_schema, cols, 1)
+
+def _spill_sorted_run_chunks(
+    store: SpillStore,
+    ctx: QueryContext,
+    chunks: list[RelTable],
+    chunks_bytes: int,
+    sort_cols_with_ord: list[str],
+    asc_with_ord: list[bool],
+    sub_rows: int
+) -> str:
+    run_tbl: RelTable = chunks[0] if len(chunks) == 1 else rel_concat(chunks, "vertical")
+    skeys: list[Series] = []
+    si: int = 0
+    while si < len(sort_cols_with_ord):
+        skeys.append(run_tbl.cols[run_tbl.schema.index_of(sort_cols_with_ord[si])])
+        si = si + 1
+    sorted_idx: list[int] = stable_sort_indices_multi(skeys, asc_with_ord, True)
+    sorted_run: RelTable = _take_rel(run_tbl, sorted_idx)
+
+    seg: str = store.new_segment_id("gb_skew_run")
+    wr: SpillRunWriter = store.open_writer(seg)
+    try:
+        sr_pos: int = 0
+        sr_bid: int = 0
+        while sr_pos < sorted_run.row_count:
+            sr_take: int = sub_rows
+            if sr_pos + sr_take > sorted_run.row_count:
+                sr_take = sorted_run.row_count - sr_pos
+            sub_rt: RelTable = _slice_rel(sorted_run, sr_pos, sr_take)
+            wr.write_batch(ctx, RecordBatch(sub_rt.schema, sub_rt.cols, sub_rt.row_count, sr_bid), 0)
+            sr_pos = sr_pos + sr_take
+            sr_bid = sr_bid + 1
+        _ok: str = wr.finish()
+        return seg
+    except AtlasError as e:
+        wr.abort()
+        if chunks_bytes > 0:
+            ctx.release_bytes(chunks_bytes)
+        raise e
+    finally:
+        if chunks_bytes > 0:
+            ctx.release_bytes(chunks_bytes)
+
+def _sort_fold_segments_skew(
+    store: SpillStore,
+    ctx: QueryContext,
+    segs_in: list[str],
+    schema_ord: FrameSchema,
+    key_names: list[str],
+    aug_specs: list[GroupAggSpec],
+    drop_nulls: bool,
+    max_groups: int,
+    spill_cfg: SpillConfig,
+    bpr_hint: int
+) -> RelTable:
+    """Severe single-partition skew fallback: bounded-run external sort over spilled segments + O(1)-per-group streaming fold."""
+    has_ord: bool = schema_ord.index_of(_ORD_COL) >= 0
+    ord_col_idx: int = schema_ord.index_of(_ORD_COL)
+    key_col_idxs: list[int] = []
+    key_fields: list[FrameField] = []
+    ki: int = 0
+    while ki < len(key_names):
+        k_idx: int = schema_ord.index_of(key_names[ki])
+        key_col_idxs.append(k_idx)
+        kf: FrameField = schema_ord.field_at(k_idx)
+        key_fields.append(FrameField(kf.name(), kf.dtype(), not drop_nulls))
+        ki = ki + 1
+    key_schema: FrameSchema = FrameSchema(key_fields)
+
+    agg_src_idxs: list[int] = []
+    agg_in_dts: list[DType] = []
+    agg_fields: list[FrameField] = []
+    out_fields_all: list[FrameField] = []
+    kfi: int = 0
+    while kfi < key_schema.width():
+        out_fields_all.append(key_schema.field_at(kfi))
+        kfi = kfi + 1
+
+    ai: int = 0
+    while ai < len(aug_specs):
+        sp: GroupAggSpec = aug_specs[ai]
+        if sp.target_col == "" and sp.op == "count":
+            agg_src_idxs.append(key_col_idxs[0])
+            in_dt0: DType = schema_ord.field_at(key_col_idxs[0]).dtype()
+            agg_in_dts.append(in_dt0)
+            af0: FrameField = FrameField(sp.output_col, dtype_int64(), True)
+            agg_fields.append(af0)
+            out_fields_all.append(af0)
+        else:
+            ti: int = schema_ord.index_of(sp.target_col)
+            agg_src_idxs.append(ti)
+            in_dt: DType = schema_ord.field_at(ti).dtype()
+            agg_in_dts.append(in_dt)
+            o_dt: DType = _ooc_spec_out_dtype(sp, in_dt)
+            af: FrameField = FrameField(sp.output_col, o_dt, True)
+            agg_fields.append(af)
+            out_fields_all.append(af)
+        ai = ai + 1
+
+    agg_schema: FrameSchema = FrameSchema(agg_fields)
+    full_out_schema: FrameSchema = FrameSchema(out_fields_all)
+
+    sort_key_idxs: list[int] = key_col_idxs[0:len(key_col_idxs)]
+    sort_cols_with_ord: list[str] = key_names[0:len(key_names)]
+    asc_with_ord: list[bool] = [True] * len(key_names)
+    if has_ord:
+        sort_cols_with_ord.append(_ORD_COL)
+        asc_with_ord.append(True)
+
+    eff_fan_in: int = 4
+    if eff_fan_in > spill_cfg.max_open_fds - 1:
+        eff_fan_in = spill_cfg.max_open_fds - 1
+    if eff_fan_in < 2:
+        eff_fan_in = 2
+
+    run_mem_cap: int = ctx.options.memory_budget_bytes // 3
+    if run_mem_cap < 2048:
+        run_mem_cap = 2048
+    sub_mem_cap: int = ctx.options.memory_budget_bytes // (eff_fan_in * 4)
+    if sub_mem_cap < 512:
+        sub_mem_cap = 512
+    eff_bpr: int = 8 if bpr_hint < 8 else bpr_hint
+    sub_rows: int = sub_mem_cap // eff_bpr
+    if sub_rows < 2:
+        sub_rows = 2
+    if ctx.options.batch_rows > 0 and sub_rows > ctx.options.batch_rows:
+        sub_rows = ctx.options.batch_rows
+
+    run_ids: list[str] = []
+    cur_chunks: list[RelTable] = []
+    cur_bytes: int = 0
+    try:
+        # Phase A: Stream segs_in into bounded sorted runs, deleting input segments eagerly
+        si_in: int = 0
+        while si_in < len(segs_in):
+            seg_name: str = segs_in[si_in]
+            rd_in: SpillRunReader = store.open_reader(seg_name)
+            try:
+                while True:
+                    pr_in: BatchPullResult = rd_in.next_batch(ctx, 0)
+                    if pr_in.is_eos():
+                        break
+                    if pr_in.has_batch():
+                        rb_in: RecordBatch = pr_in.unwrap()
+                        b_rb: int = rb_in.logical_bytes()
+                        if rb_in.row_count > 0:
+                            cur_chunks.append(rb_in.to_rel())
+                            cur_bytes = cur_bytes + b_rb
+                            if cur_bytes >= run_mem_cap:
+                                run_seg: str = _spill_sorted_run_chunks(
+                                    store, ctx, cur_chunks, cur_bytes, sort_cols_with_ord, asc_with_ord, sub_rows
+                                )
+                                run_ids.append(run_seg)
+                                cur_chunks = []
+                                cur_bytes = 0
+                        else:
+                            ctx.release_bytes(b_rb)
+            finally:
+                rd_in.close()
+            store.remove_segment(seg_name)
+            si_in = si_in + 1
+
+        if len(cur_chunks) > 0:
+            run_seg_last: str = _spill_sorted_run_chunks(
+                store, ctx, cur_chunks, cur_bytes, sort_cols_with_ord, asc_with_ord, sub_rows
+            )
+            run_ids.append(run_seg_last)
+            cur_chunks = []
+            cur_bytes = 0
+    except AtlasError as ae:
+        if cur_bytes > 0:
+            ctx.release_bytes(cur_bytes)
+            cur_bytes = 0
+        _remove_seg_list(store, run_ids)
+        raise ae
+
+    if len(run_ids) == 0:
+        return _empty_rel(full_out_schema)
+
+    try:
+        # Phase B: Multi-pass bounded fan-in merge until len(run_ids) <= eff_fan_in
+        while len(run_ids) > eff_fan_in:
+            ctx.check_alive(0)
+            next_runs: list[str] = []
+            gi: int = 0
+            while gi < len(run_ids):
+                end_g: int = gi + eff_fan_in
+                if end_g > len(run_ids):
+                    end_g = len(run_ids)
+                group: list[str] = run_ids[gi:end_g]
+                if len(group) == 1:
+                    next_runs.append(group[0])
+                else:
+                    out_seg: str = store.new_segment_id("gb_skew_mrg")
+                    m_wr: SpillRunWriter = store.open_writer(out_seg)
+                    dummy_chunks: list[RelTable] = []
+                    try:
+                        _m_rows: int = _merge_runs_kway(
+                            store, ctx, group, schema_ord, sort_key_idxs,
+                            [True] * len(sort_key_idxs), True, ord_col_idx, -1, m_wr, dummy_chunks
+                        )
+                        _ok_m: str = m_wr.finish()
+                    except AtlasError as me:
+                        m_wr.abort()
+                        raise me
+                    _remove_seg_list(store, group)
+                    next_runs.append(out_seg)
+                gi = end_g
+            run_ids = next_runs
+
+        # Phase C: Streaming K-way merge + sequential O(1)-state-per-group fold
+        k: int = len(run_ids)
+        readers: list[SpillRunReader] = []
+        r_rels: list[RelTable] = []
+        r_pos: list[int] = [0] * k
+        r_bytes: list[int] = [0] * k
+        r_exh: list[bool] = [False] * k
+        dummy_r: RelTable = _empty_rel(schema_ord)
+
+        key_app: _RowBufferAppender = _RowBufferAppender(key_schema, 0)
+        agg_app: _RowBufferAppender = _RowBufferAppender(agg_schema, 0)
+        has_active: bool = False
+        cur_key_rel: RelTable = _empty_rel(key_schema)
+        cur_states: list[PartialAggState] = []
+        emitted_groups: int = 0
+
+        try:
+            ri: int = 0
+            while ri < k:
+                rd_k: SpillRunReader = store.open_reader(run_ids[ri])
+                readers.append(rd_k)
+                pr_k: BatchPullResult = rd_k.next_batch(ctx, 0)
+                if pr_k.is_eos():
+                    r_rels.append(dummy_r)
+                    r_exh[ri] = True
+                else:
+                    rb_k: RecordBatch = pr_k.unwrap()
+                    r_rels.append(rb_k.to_rel())
+                    r_bytes[ri] = rb_k.logical_bytes()
+                    if r_rels[ri].row_count == 0:
+                        r_exh[ri] = True
+                ri = ri + 1
+
+            while True:
+                ctx.check_alive(0)
+                best_i: int = -1
+                rj: int = 0
+                while rj < k:
+                    if not r_exh[rj]:
+                        if best_i < 0:
+                            best_i = rj
+                        elif _compare_two_rows(
+                            r_rels[rj], r_pos[rj], r_rels[best_i], r_pos[best_i],
+                            sort_key_idxs, [True] * len(sort_key_idxs), True, ord_col_idx
+                        ) < 0:
+                            best_i = rj
+                    rj = rj + 1
+                if best_i < 0:
+                    break
+
+                win_rt: RelTable = r_rels[best_i]
+                win_r: int = r_pos[best_i]
+                skip_null_key: bool = False
+                if drop_nulls:
+                    kni: int = 0
+                    while kni < len(key_col_idxs):
+                        if win_rt.cols[key_col_idxs[kni]].is_null(win_r):
+                            skip_null_key = True
+                            break
+                        kni = kni + 1
+
+                if not skip_null_key:
+                    win_key_cols: list[Series] = []
+                    wki: int = 0
+                    while wki < len(key_col_idxs):
+                        win_key_cols.append(win_rt.cols[key_col_idxs[wki]])
+                        wki = wki + 1
+
+                    same_key: bool = False
+                    if has_active:
+                        same_key = keys_equal_rows(cur_key_rel.cols, 0, win_key_cols, win_r)
+
+                    if not same_key:
+                        if has_active:
+                            if max_groups > 0 and emitted_groups >= max_groups:
+                                raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                            key_app.append_row_from(cur_key_rel, 0)
+                            si_f: int = 0
+                            while si_f < len(aug_specs):
+                                _append_partial_state_to_appender(agg_app, si_f, aug_specs[si_f], cur_states[si_f])
+                                si_f = si_f + 1
+                            agg_app.nrows = agg_app.nrows + 1
+                            emitted_groups = emitted_groups + 1
+                        cur_key_rel = _extract_single_key_row(key_schema, win_rt, key_col_idxs, win_r)
+                        cur_states = []
+                        si_n: int = 0
+                        while si_n < len(aug_specs):
+                            sp_n: GroupAggSpec = aug_specs[si_n]
+                            cur_states.append(PartialAggState(sp_n.op, agg_in_dts[si_n], sp_n.ddof, sp_n.max_unique_state))
+                            si_n = si_n + 1
+                        has_active = True
+
+                    si_u: int = 0
+                    while si_u < len(aug_specs):
+                        cur_states[si_u].update(win_rt.cols[agg_src_idxs[si_u]], win_r)
+                        si_u = si_u + 1
+
+                r_pos[best_i] = r_pos[best_i] + 1
+                while not r_exh[best_i] and r_pos[best_i] >= r_rels[best_i].row_count:
+                    if r_bytes[best_i] > 0:
+                        ctx.release_bytes(r_bytes[best_i])
+                        r_bytes[best_i] = 0
+                    pr_n: BatchPullResult = readers[best_i].next_batch(ctx, 0)
+                    if pr_n.is_eos():
+                        r_exh[best_i] = True
+                        r_rels[best_i] = dummy_r
+                        r_pos[best_i] = 0
+                    elif pr_n.has_batch():
+                        rb_n: RecordBatch = pr_n.unwrap()
+                        r_rels[best_i] = rb_n.to_rel()
+                        r_bytes[best_i] = rb_n.logical_bytes()
+                        r_pos[best_i] = 0
+
+            if has_active:
+                if max_groups > 0 and emitted_groups >= max_groups:
+                    raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                key_app.append_row_from(cur_key_rel, 0)
+                si_f2: int = 0
+                while si_f2 < len(aug_specs):
+                    _append_partial_state_to_appender(agg_app, si_f2, aug_specs[si_f2], cur_states[si_f2])
+                    si_f2 = si_f2 + 1
+                agg_app.nrows = agg_app.nrows + 1
+                emitted_groups = emitted_groups + 1
+        finally:
+            rc_i: int = 0
+            while rc_i < len(readers):
+                if rc_i < len(r_bytes) and r_bytes[rc_i] > 0:
+                    ctx.release_bytes(r_bytes[rc_i])
+                    r_bytes[rc_i] = 0
+                readers[rc_i].close()
+                rc_i = rc_i + 1
+
+        if key_app.nrows == 0:
+            return _empty_rel(full_out_schema)
+        out_k_rb: RecordBatch = key_app.finish_batch(0, 0)
+        out_a_rb: RecordBatch = agg_app.finish_batch(0, 0)
+        out_cols: list[Series] = []
+        ci_o1: int = 0
+        while ci_o1 < len(out_k_rb.cols):
+            out_cols.append(out_k_rb.cols[ci_o1])
+            ci_o1 = ci_o1 + 1
+        ci_o2: int = 0
+        while ci_o2 < len(out_a_rb.cols):
+            out_cols.append(out_a_rb.cols[ci_o2])
+            ci_o2 = ci_o2 + 1
+        return RelTable(full_out_schema, out_cols, key_app.nrows)
+    finally:
+        _remove_seg_list(store, run_ids)
+
+def _reduce_gb_segments(
+    store: SpillStore,
+    ctx: QueryContext,
+    segs_p: list[str],
+    schema_ord: FrameSchema,
+    key_names: list[str],
+    aug_specs: list[GroupAggSpec],
+    drop_nulls: bool,
+    max_groups: int,
+    part_bytes_est: int,
+    depth: int,
+    spill_cfg: SpillConfig,
+    bpr_hint: int
+) -> list[RelTable]:
+    """Reduces one spilled partition streaming batch-by-batch without loading oversized partitions into RAM."""
+    ctx.check_alive(0)
+    if len(segs_p) == 0:
+        return []
+
+    bgt_half: int = ctx.options.memory_budget_bytes // 2
+    if bgt_half < 4096:
+        bgt_half = 4096
+
+    if part_bytes_est <= bgt_half:
+        b_load: int = 0
+        p_rel: RelTable = _empty_rel(schema_ord)
+        try:
+            p_rel = _load_segments_table(store, ctx, segs_p, schema_ord)
+            b_load = _rel_bytes(p_rel)
+            _remove_seg_list(store, segs_p)
+            if p_rel.row_count == 0:
+                return []
+            return [rel_group_by_specs(p_rel.schema, p_rel.cols, p_rel.row_count, key_names, aug_specs, drop_nulls, True, max_groups)]
+        finally:
+            if b_load > 0:
+                ctx.release_bytes(b_load)
+
+    if depth >= 3:
+        return [_sort_fold_segments_skew(store, ctx, segs_p, schema_ord, key_names, aug_specs, drop_nulls, max_groups, spill_cfg, bpr_hint)]
+
+    # Oversized partition at depth < 3: stream segments batch-by-batch with salted hash
+    key_col_idxs: list[int] = []
+    ki: int = 0
+    while ki < len(key_names):
+        key_col_idxs.append(schema_ord.index_of(key_names[ki]))
+        ki = ki + 1
+
+    sub_p: int = 4
+    apps: list[_RowBufferAppender] = []
+    sub_segs: list[list[str]] = []
+    sub_bytes: list[int] = [0] * sub_p
+    non_empty_counts: list[int] = [0] * sub_p
+    pi: int = 0
+    while pi < sub_p:
+        apps.append(_RowBufferAppender(schema_ord, 0))
+        sub_segs.append([])
+        pi = pi + 1
+
+    eff_bpr: int = 8 if bpr_hint < 8 else bpr_hint
+    flush_rows: int = (ctx.options.memory_budget_bytes // (sub_p * 4)) // eff_bpr
+    if flush_rows < 16:
+        flush_rows = 16
+    if flush_rows > 2048:
+        flush_rows = 2048
+
+    total_rows_seen: int = 0
+    si_in: int = 0
+    while si_in < len(segs_p):
+        seg_nm: str = segs_p[si_in]
+        rd_s: SpillRunReader = store.open_reader(seg_nm)
+        try:
+            while True:
+                pr_s: BatchPullResult = rd_s.next_batch(ctx, 0)
+                if pr_s.is_eos():
+                    break
+                if pr_s.has_batch():
+                    rb_s: RecordBatch = pr_s.unwrap()
+                    b_s: int = rb_s.logical_bytes()
+                    batch_rt: RelTable = rb_s.to_rel()
+                    try:
+                        b_kcols: list[Series] = []
+                        bki: int = 0
+                        while bki < len(key_col_idxs):
+                            b_kcols.append(batch_rt.cols[key_col_idxs[bki]])
+                            bki = bki + 1
+                        r: int = 0
+                        while r < batch_rt.row_count:
+                            hk: str = canonical_scalar_key(b_kcols[0], r) if len(b_kcols) == 1 else canonical_composite_key(b_kcols, r)
+                            b_idx: int = _salt_hash_key(hk, depth + 1, sub_p)
+                            apps[b_idx].append_row_from(batch_rt, r)
+                            non_empty_counts[b_idx] = non_empty_counts[b_idx] + 1
+                            total_rows_seen = total_rows_seen + 1
+                            if apps[b_idx].nrows >= flush_rows:
+                                sub_bytes[b_idx] = sub_bytes[b_idx] + _flush_partition_appender(store, ctx, apps[b_idx], sub_segs, b_idx, "gb_rec")
+                            r = r + 1
+                    finally:
+                        ctx.release_bytes(b_s)
+        finally:
+            rd_s.close()
+        store.remove_segment(seg_nm)
+        si_in = si_in + 1
+
+    max_bucket: int = 0
+    hot_bucket: int = -1
+    bi: int = 0
+    while bi < sub_p:
+        sub_bytes[bi] = sub_bytes[bi] + _flush_partition_appender(store, ctx, apps[bi], sub_segs, bi, "gb_rec")
+        if non_empty_counts[bi] > max_bucket:
+            max_bucket = non_empty_counts[bi]
+            hot_bucket = bi
+        bi = bi + 1
+
+    if total_rows_seen > 0 and max_bucket == total_rows_seen and hot_bucket >= 0:
+        return [_sort_fold_segments_skew(store, ctx, sub_segs[hot_bucket], schema_ord, key_names, aug_specs, drop_nulls, max_groups, spill_cfg, bpr_hint)]
+
+    out_tables: list[RelTable] = []
+    pi2: int = 0
+    while pi2 < sub_p:
+        if len(sub_segs[pi2]) > 0:
+            sub_res: list[RelTable] = _reduce_gb_segments(
+                store, ctx, sub_segs[pi2], schema_ord, key_names, aug_specs,
+                drop_nulls, max_groups, sub_bytes[pi2], depth + 1, spill_cfg, bpr_hint
+            )
+            ri_s: int = 0
+            while ri_s < len(sub_res):
+                out_tables.append(sub_res[ri_s])
+                ri_s = ri_s + 1
+        pi2 = pi2 + 1
+    return out_tables
+
+def external_group_by_rel(
+    rt: RelTable,
+    key_names: list[str],
+    specs: list[GroupAggSpec],
+    drop_nulls: bool = False,
+    maintain_order: bool = True,
+    max_groups: int = 0,
+    exact_policy: str = "exact",
+    ctx: QueryContext | None = None,
+    spill_cfg: SpillConfig | None = None
+) -> RelTable:
+    """Partitioned hash GroupBy with spill, bounded recursive repartitioning, and skew sort fallback."""
+    if exact_policy != "exact":
+        raise UnsupportedFeatureError("approximate GroupBy policy unsupported (use exact_policy='exact'); got '" + exact_policy + "'")
+    c_opt: QueryContext | None = ctx
+    use_ctx: QueryContext = QueryContext(ExecutionOptions(), 1) if c_opt == None else c_opt
+    s_opt: SpillConfig | None = spill_cfg
+    use_sp: SpillConfig = SpillConfig(nox.tempfile.gettempdir()) if s_opt == None else s_opt
+    use_ctx.check_alive(0)
+
+    if len(key_names) == 0:
+        raise ColumnNotFoundError("group_by requires at least one key column")
+    ki_v: int = 0
+    while ki_v < len(key_names):
+        if rt.schema.index_of(key_names[ki_v]) < 0:
+            raise ColumnNotFoundError("group key column not found: '" + key_names[ki_v] + "'")
+        ki_v = ki_v + 1
+
+    tot_bytes: int = _rel_bytes(rt)
+    if use_ctx.options.unbounded or tot_bytes <= use_ctx.options.memory_budget_bytes:
+        use_ctx.reserve_bytes(tot_bytes, "groupby.in_memory")
+        res_mem: RelTable = rel_group_by_specs(rt.schema, rt.cols, rt.row_count, key_names, specs, drop_nulls, maintain_order, max_groups)
+        use_ctx.release_bytes(tot_bytes)
+        return res_mem
+
+    rt_ord: RelTable = _attach_ord_col(rt, _ORD_COL, 0) if maintain_order else rt
+    has_ord: bool = maintain_order
+    aug_specs: list[GroupAggSpec] = specs[0:len(specs)]
+    if has_ord:
+        aug_specs.append(GroupAggSpec("min", _ORD_COL, _ORD_COL))
+
+    bgt_slice: int = use_ctx.options.memory_budget_bytes // 3
+    if bgt_slice < 2048:
+        bgt_slice = 2048
+    p_cnt: int = (tot_bytes // bgt_slice) + 2
+    if p_cnt < 4:
+        p_cnt = 4
+    if p_cnt > use_sp.max_partitions:
+        p_cnt = use_sp.max_partitions
+
+    bpr_hint: int = (tot_bytes // rt.row_count) if rt.row_count > 0 else 8
+    if bpr_hint < 8:
+        bpr_hint = 8
+
+    key_cols: list[Series] = []
+    ki: int = 0
+    while ki < len(key_names):
+        key_cols.append(rt_ord.cols[rt_ord.schema.index_of(key_names[ki])])
+        ki = ki + 1
+
+    store: SpillStore = SpillStore(use_sp, use_ctx.query_id)
+    try:
+        apps: list[_RowBufferAppender] = []
+        part_segs: list[list[str]] = []
+        part_bytes: list[int] = [0] * p_cnt
+        pi: int = 0
+        while pi < p_cnt:
+            apps.append(_RowBufferAppender(rt_ord.schema, 0))
+            part_segs.append([])
+            pi = pi + 1
+
+        flush_rows: int = (use_ctx.options.memory_budget_bytes // (p_cnt * 4)) // bpr_hint
+        if flush_rows < 16:
+            flush_rows = 16
+        if flush_rows > 2048:
+            flush_rows = 2048
+
+        r: int = 0
+        while r < rt_ord.row_count:
+            if r % 256 == 0:
+                use_ctx.check_alive(0)
+            hk: str = canonical_scalar_key(key_cols[0], r) if len(key_cols) == 1 else canonical_composite_key(key_cols, r)
+            b_idx: int = _salt_hash_key(hk, 0, p_cnt)
+            apps[b_idx].append_row_from(rt_ord, r)
+            if apps[b_idx].nrows >= flush_rows:
+                part_bytes[b_idx] = part_bytes[b_idx] + _flush_partition_appender(store, use_ctx, apps[b_idx], part_segs, b_idx, "gb")
+            r = r + 1
+
+        pi_f: int = 0
+        while pi_f < p_cnt:
+            part_bytes[pi_f] = part_bytes[pi_f] + _flush_partition_appender(store, use_ctx, apps[pi_f], part_segs, pi_f, "gb")
+            pi_f = pi_f + 1
+
+        # Reduce partition by partition
+        part_results: list[RelTable] = []
+        total_groups: int = 0
+        p2: int = 0
+        while p2 < p_cnt:
+            segs_p: list[str] = part_segs[p2]
+            if len(segs_p) > 0:
+                sub_outs: list[RelTable] = _reduce_gb_segments(
+                    store, use_ctx, segs_p, rt_ord.schema, key_names, aug_specs,
+                    drop_nulls, max_groups, part_bytes[p2], 0, use_sp, bpr_hint
+                )
+                oi: int = 0
+                while oi < len(sub_outs):
+                    t_sub: RelTable = sub_outs[oi]
+                    total_groups = total_groups + t_sub.row_count
+                    if max_groups > 0 and total_groups > max_groups:
+                        raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                    part_results.append(t_sub)
+                    oi = oi + 1
+            p2 = p2 + 1
+
+        if len(part_results) == 0:
+            empty_gb: RelTable = rel_group_by_specs(rt_ord.schema, rt_ord.cols, 0, key_names, aug_specs, drop_nulls, maintain_order, max_groups)
+            return _strip_col(empty_gb, _ORD_COL)
+
+        merged: RelTable = part_results[0] if len(part_results) == 1 else rel_concat(part_results, "vertical")
+        if maintain_order and merged.schema.index_of(_ORD_COL) >= 0:
+            ord_s: Series = merged.cols[merged.schema.index_of(_ORD_COL)]
+            idx_o: list[int] = stable_sort_indices_multi([ord_s], [True], False)
+            merged = _strip_col(_take_rel(merged, idx_o), _ORD_COL)
+        else:
+            merged = _strip_col(merged, _ORD_COL)
+        return merged
+    except AtlasError as ge:
+        store.cleanup()
+        raise ge
+    finally:
+        store.cleanup()
+
+# --- 4. Partitioned Grace Hash Join + Streaming Output (E2.6.4) ---
+
+def _join_key_bucket(key_cols: list[Series], row: int, nulls_equal: bool, mod_p: int) -> int:
+    has_null: bool = False
+    i: int = 0
+    while i < len(key_cols):
+        if key_cols[i].is_null(row):
+            has_null = True
+            break
+        i = i + 1
+    if has_null and (not nulls_equal):
+        return 0
+    hk: str = canonical_scalar_key(key_cols[0], row) if len(key_cols) == 1 else canonical_composite_key(key_cols, row)
+    return _salt_hash_key(hk, 7, mod_p)
+
+def _emit_join_batch_to_sink_or_list(
+    out_b: RelTable,
+    ctx: QueryContext,
+    out_sink: BatchSink | None,
+    collected: list[RelTable],
+    collected_bytes: list[int],
+    total_rows_emitted: int,
+    max_output_rows: int
+) -> int:
+    if out_b.row_count == 0:
+        return total_rows_emitted
+    next_rows: int = checked_add_nonneg(total_rows_emitted, out_b.row_count, "external_join.out_rows")
+    if max_output_rows > 0 and next_rows > max_output_rows:
+        raise ResourceLimitError("join output row count " + str(next_rows) + " exceeds max_output_rows=" + str(max_output_rows))
+    if out_sink != None:
+        s_ok: BatchSink = out_sink
+        chunk_rows: int = ctx.options.batch_rows if ctx.options.batch_rows > 0 else 4096
+        if chunk_rows < 64:
+            chunk_rows = 64
+        pos: int = 0
+        bid: int = 0
+        while pos < out_b.row_count:
+            take_n: int = chunk_rows
+            if pos + take_n > out_b.row_count:
+                take_n = out_b.row_count - pos
+            sub_b: RelTable = _slice_rel(out_b, pos, take_n)
+            rb_s: RecordBatch = RecordBatch(sub_b.schema, sub_b.cols, sub_b.row_count, bid)
+            b_sz_s: int = rb_s.logical_bytes()
+            ctx.reserve_bytes(b_sz_s, "external_join.sink_batch")
+            # BatchSink("count_sum_agg"/"discard") releases b_sz_s; "memory_collect" holds until finish/close
+            s_ok.write_batch(ctx, rb_s, 0)
+            pos = pos + take_n
+            bid = bid + 1
+    else:
+        b_sz: int = _rel_bytes(out_b)
+        collected_bytes[0] = checked_add_nonneg(collected_bytes[0], b_sz, "external_join.out_bytes")
+        if ctx.options.max_output_bytes > 0 and collected_bytes[0] > ctx.options.max_output_bytes:
+            raise BudgetExceededError("external_join output bytes " + str(collected_bytes[0]) + " exceeds max_output_bytes=" + str(ctx.options.max_output_bytes))
+        ctx.reserve_bytes(b_sz, "external_join.output_batch")
+        collected.append(out_b)
+        ctx.release_bytes(b_sz)
+    return next_rows
+
+def external_join_rel(
+    left: RelTable,
+    right: RelTable,
+    left_on: list[str],
+    right_on: list[str],
+    how: str = "inner",
+    suffix: str = "_right",
+    nulls_equal: bool = False,
+    validate: str = "many_to_many",
+    max_output_rows: int = 0,
+    coerce: bool = False,
+    ctx: QueryContext | None = None,
+    spill_cfg: SpillConfig | None = None,
+    out_sink: BatchSink | None = None
+) -> RelTable:
+    """Partitioned hash join supporting inner/left/right/full/semi/anti with bounded spill and streaming sink."""
+    c_opt: QueryContext | None = ctx
+    use_ctx: QueryContext = QueryContext(ExecutionOptions(), 1) if c_opt == None else c_opt
+    s_opt: SpillConfig | None = spill_cfg
+    use_sp: SpillConfig = SpillConfig(nox.tempfile.gettempdir()) if s_opt == None else s_opt
+    use_ctx.check_alive(0)
+
+    if how == "cross":
+        raise UnsupportedFeatureError("external_join_rel does not spill cross joins; use rel_join with max_output_rows")
+
+    tot_in: int = checked_add_nonneg(_rel_bytes(left), _rel_bytes(right), "external_join.in_bytes")
+    if (use_ctx.options.unbounded or tot_in <= use_ctx.options.memory_budget_bytes) and out_sink == None:
+        res_m: RelTable = rel_join(left, right, left_on, right_on, how, suffix, nulls_equal, validate, max_output_rows, coerce)
+        out_m_bytes: int = _rel_bytes(res_m)
+        use_ctx.reserve_bytes(out_m_bytes, "external_join.in_memory_out")
+        use_ctx.release_bytes(out_m_bytes)
+        return res_m
+
+    l_ord: RelTable = _attach_ord_col(left, _LORD_COL, 0)
+    r_ord: RelTable = _attach_ord_col(right, _RORD_COL, 0)
+    bgt_slice: int = use_ctx.options.memory_budget_bytes // 4
+    if bgt_slice < 1024:
+        bgt_slice = 1024
+    p_cnt: int = (tot_in // bgt_slice) + 2
+    if p_cnt < 4:
+        p_cnt = 4
+    if p_cnt > use_sp.max_partitions:
+        p_cnt = use_sp.max_partitions
+
+    l_key_cols: list[Series] = []
+    r_key_cols: list[Series] = []
+    ki: int = 0
+    while ki < len(left_on):
+        lci: int = l_ord.schema.index_of(left_on[ki])
+        rci: int = r_ord.schema.index_of(right_on[ki])
+        if lci < 0:
+            raise ColumnNotFoundError("left join key not found: '" + left_on[ki] + "'")
+        if rci < 0:
+            raise ColumnNotFoundError("right join key not found: '" + right_on[ki] + "'")
+        l_key_cols.append(l_ord.cols[lci])
+        r_key_cols.append(r_ord.cols[rci])
+        ki = ki + 1
+
+    store: SpillStore = SpillStore(use_sp, use_ctx.query_id)
+    out_sink_opened: bool = False
+    collected_bytes: list[int] = [0]
+    try:
+        if out_sink != None:
+            sk_init: BatchSink = out_sink
+            sk_init.open(use_ctx)
+            out_sink_opened = True
+
+        l_apps: list[_RowBufferAppender] = []
+        r_apps: list[_RowBufferAppender] = []
+        l_segs: list[list[str]] = []
+        r_segs: list[list[str]] = []
+        pi: int = 0
+        while pi < p_cnt:
+            l_apps.append(_RowBufferAppender(l_ord.schema, 0))
+            r_apps.append(_RowBufferAppender(r_ord.schema, 0))
+            l_segs.append([])
+            r_segs.append([])
+            pi = pi + 1
+
+        tot_rows_j: int = l_ord.row_count + r_ord.row_count
+        bpr_j: int = (tot_in // tot_rows_j) if tot_rows_j > 0 else 8
+        if bpr_j < 8:
+            bpr_j = 8
+        flush_rows: int = (use_ctx.options.memory_budget_bytes // (p_cnt * 4)) // bpr_j
+        if flush_rows < 16:
+            flush_rows = 16
+        if flush_rows > 2048:
+            flush_rows = 2048
+
+        li: int = 0
+        while li < l_ord.row_count:
+            if li % 256 == 0:
+                use_ctx.check_alive(0)
+            bl: int = _join_key_bucket(l_key_cols, li, nulls_equal, p_cnt)
+            l_apps[bl].append_row_from(l_ord, li)
+            if l_apps[bl].nrows >= flush_rows:
+                _fl_l: int = _flush_partition_appender(store, use_ctx, l_apps[bl], l_segs, bl, "jn_l")
+            li = li + 1
+        ri: int = 0
+        while ri < r_ord.row_count:
+            if ri % 256 == 0:
+                use_ctx.check_alive(0)
+            br: int = _join_key_bucket(r_key_cols, ri, nulls_equal, p_cnt)
+            r_apps[br].append_row_from(r_ord, ri)
+            if r_apps[br].nrows >= flush_rows:
+                _fl_r: int = _flush_partition_appender(store, use_ctx, r_apps[br], r_segs, br, "jn_r")
+            ri = ri + 1
+
+        p_f: int = 0
+        while p_f < p_cnt:
+            _fl_l2: int = _flush_partition_appender(store, use_ctx, l_apps[p_f], l_segs, p_f, "jn_l")
+            _fl_r2: int = _flush_partition_appender(store, use_ctx, r_apps[p_f], r_segs, p_f, "jn_r")
+            p_f = p_f + 1
+
+        # Probe matching partitions p = 0 .. p_cnt-1
+        collected_parts: list[RelTable] = []
+        emitted_rows: int = 0
+        p2: int = 0
+        while p2 < p_cnt:
+            ls_p: list[str] = l_segs[p2]
+            rs_p: list[str] = r_segs[p2]
+            if len(ls_p) > 0 or ((how == "right" or how == "full") and len(rs_p) > 0):
+                use_ctx.check_alive(0)
+                b_in_p: int = 0
+                joined_p: RelTable = _empty_rel(l_ord.schema)
+                try:
+                    lp: RelTable = _load_segments_table(store, use_ctx, ls_p, l_ord.schema)
+                    b_in_p = b_in_p + _rel_bytes(lp)
+                    rp: RelTable = _load_segments_table(store, use_ctx, rs_p, r_ord.schema)
+                    b_in_p = b_in_p + _rel_bytes(rp)
+
+                    _remove_seg_list(store, ls_p)
+                    _remove_seg_list(store, rs_p)
+
+                    # Probe via rel_join preserving __atlas_ooc_lord (and __atlas_ooc_rord for non-semi/anti)
+                    rem_cap: int = (max_output_rows - emitted_rows) if max_output_rows > 0 else 0
+                    if max_output_rows > 0 and rem_cap <= 0:
+                        raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+
+                    joined_p = rel_join(lp, rp, left_on, right_on, how, suffix, nulls_equal, validate, rem_cap, coerce)
+                finally:
+                    if b_in_p > 0:
+                        use_ctx.release_bytes(b_in_p)
+
+                # Separate clean batch chunks for sink or final deterministic merge
+                if out_sink != None:
+                    clean_p: RelTable = _strip_col(_strip_col(joined_p, _LORD_COL), _RORD_COL)
+                    emitted_rows = _emit_join_batch_to_sink_or_list(clean_p, use_ctx, out_sink, collected_parts, collected_bytes, emitted_rows, max_output_rows)
+                else:
+                    emitted_rows = _emit_join_batch_to_sink_or_list(joined_p, use_ctx, None, collected_parts, collected_bytes, emitted_rows, max_output_rows)
+            else:
+                # Cleanup empty-left right partitions if inner/left/semi/anti
+                _remove_seg_list(store, rs_p)
+            p2 = p2 + 1
+
+        if out_sink != None:
+            sk_fin: BatchSink = out_sink
+            clean_schema_ref: RelTable = _strip_col(_strip_col(rel_join(_slice_rel(l_ord, 0, 0), _slice_rel(r_ord, 0, 0), left_on, right_on, how, suffix, nulls_equal, "many_to_many", 0, coerce), _LORD_COL), _RORD_COL)
+            return sk_fin.finish(use_ctx, clean_schema_ref.schema)
+
+        if len(collected_parts) == 0:
+            empty_j: RelTable = rel_join(_slice_rel(l_ord, 0, 0), _slice_rel(r_ord, 0, 0), left_on, right_on, how, suffix, nulls_equal, "many_to_many", 0, coerce)
+            return _strip_col(_strip_col(empty_j, _LORD_COL), _RORD_COL)
+
+        merged_j: RelTable = collected_parts[0] if len(collected_parts) == 1 else rel_concat(collected_parts, "vertical")
+        # Restore exact rel_join deterministic order: matched + left unmatched (null RORD last / sorted by LORD asc with nulls_first=False),
+        # followed by right unmatched (null LORD last, sorted by RORD asc)
+        lord_idx: int = merged_j.schema.index_of(_LORD_COL)
+        rord_idx: int = merged_j.schema.index_of(_RORD_COL)
+        if lord_idx >= 0 and rord_idx >= 0:
+            sort_cols_j: list[Series] = [merged_j.cols[lord_idx], merged_j.cols[rord_idx]]
+            ord_j: list[int] = stable_sort_indices_multi(sort_cols_j, [True, True], False)
+            merged_j = _take_rel(merged_j, ord_j)
+        elif lord_idx >= 0:
+            ord_j2: list[int] = stable_sort_indices_multi([merged_j.cols[lord_idx]], [True], False)
+            merged_j = _take_rel(merged_j, ord_j2)
+
+        final_j: RelTable = _strip_col(_strip_col(merged_j, _LORD_COL), _RORD_COL)
+        return final_j
+    except AtlasError as je:
+        if out_sink != None and out_sink_opened:
+            sk_ab: BatchSink = out_sink
+            sk_ab.abort(use_ctx)
+        store.cleanup()
+        raise je
+    finally:
+        store.cleanup()
+
+# --- 5. Out-of-Core LogicalPlan DAG Executor (E2.6.5) ---
+
+def _eval_node_ooc(
+    plan: LogicalPlan,
+    node_id: int,
+    ctx: QueryContext,
+    spill_cfg: SpillConfig,
+    memo_idx: dict[int, int],
+    memo_vals: list[RelTable],
+    ops: list[OperatorProfile],
+    out_sink: BatchSink | None,
+    sink_handled_root: list[bool]
+) -> RelTable:
+    ctx.check_alive(nox.time.monotonic_ns())
+    nd: PlanNode = plan.node_by_id(node_id)
+    nid: int = nd.node_id
+    if nid in memo_idx:
+        cached: RelTable = memo_vals[memo_idx[nid]]
+        ops.append(OperatorProfile(nid, nd.kind, nd.est_rows, cached.row_count, 0, 0, 0, 0, 1))
+        return cached
+
+    t0: int = nox.time.monotonic_ns()
+    k: str = nd.kind
+    out: RelTable = _empty_rel(nd.output_schema)
+    is_root: bool = (nid == plan.root_id)
+
+    if k == "DataFrameSource":
+        rt_opt: RelTable | None = nd.rel_source
+        if rt_opt == None:
+            raise PlanError("DataFrameSource missing RelTable")
+        r_src: RelTable = rt_opt
+        if len(nd.pushed_source_cols) > 0:
+            sf: list[FrameField] = []
+            sc: list[Series] = []
+            i: int = 0
+            while i < len(nd.pushed_source_cols):
+                idx: int = r_src.schema.index_of(nd.pushed_source_cols[i])
+                sf.append(r_src.schema.field_at(idx))
+                sc.append(r_src.cols[idx])
+                i = i + 1
+            r_src = RelTable(FrameSchema(sf), sc, r_src.row_count)
+        if nd.pushed_source_limit >= 0 and r_src.row_count > nd.pushed_source_limit:
+            r_src = _slice_rel(r_src, 0, nd.pushed_source_limit)
+        out = r_src
+        ctx.metrics.decoded_columns = ctx.metrics.decoded_columns + len(out.cols)
+        ctx.metrics.rows_in = ctx.metrics.rows_in + out.row_count
+    elif k == "Scan":
+        ss_opt: ScanSourceSpec | None = nd.scan_spec
+        if ss_opt == None:
+            raise UnsupportedFeatureError("offline Scan execution requires E2.8")
+        sp: ScanSourceSpec = ss_opt
+        sp_rel_opt: RelTable | None = sp.in_memory_rel
+        if sp_rel_opt == None:
+            raise UnsupportedFeatureError("offline Scan execution requires E2.8")
+        r_s: RelTable = sp_rel_opt
+        if len(sp.pushed_columns) > 0:
+            sf2: list[FrameField] = []
+            sc2: list[Series] = []
+            i2: int = 0
+            while i2 < len(sp.pushed_columns):
+                idx2: int = r_s.schema.index_of(sp.pushed_columns[i2])
+                sf2.append(r_s.schema.field_at(idx2))
+                sc2.append(r_s.cols[idx2])
+                i2 = i2 + 1
+            r_s = RelTable(FrameSchema(sf2), sc2, r_s.row_count)
+        sp_p: ColExpr | None = sp.pushed_predicate
+        if sp_p != None:
+            m_s: Series = eval_expr_columns(sp_p, r_s.schema, r_s.cols, r_s.row_count, False)
+            ks: list[int] = mask_to_selection_indices(m_s)
+            r_s = _take_rel(r_s, ks)
+        if sp.pushed_limit >= 0 and r_s.row_count > sp.pushed_limit:
+            r_s = _slice_rel(r_s, 0, sp.pushed_limit)
+        out = r_s
+        ctx.metrics.decoded_columns = ctx.metrics.decoded_columns + len(out.cols)
+        ctx.metrics.rows_in = ctx.metrics.rows_in + out.row_count
+    elif k == "Filter":
+        in_f: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+        p_opt: ColExpr | None = nd.pred
+        if p_opt == None:
+            out = in_f
+        else:
+            mf: Series = eval_expr_columns(p_opt, in_f.schema, in_f.cols, in_f.row_count, False)
+            out = _take_rel(in_f, mask_to_selection_indices(mf))
+    elif k == "Projection":
+        in_p: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+        fp: list[FrameField] = []
+        cp: list[Series] = []
+        ei: int = 0
+        while ei < len(nd.exprs):
+            sp_c: Series = eval_expr_columns(nd.exprs[ei], in_p.schema, in_p.cols, in_p.row_count, False)
+            fp.append(FrameField(sp_c.name(), sp_c.dtype(), True))
+            cp.append(sp_c)
+            ei = ei + 1
+        out = RelTable(FrameSchema(fp), cp, in_p.row_count)
+    elif k == "WithColumns":
+        in_w: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+        cidx: dict[str, int] = {}
+        cvals: list[Series] = []
+        ord_w: list[str] = in_w.schema.names()
+        wi: int = 0
+        while wi < len(nd.exprs):
+            sw: Series = eval_expr_columns(nd.exprs[wi], in_w.schema, in_w.cols, in_w.row_count, False)
+            cidx[sw.name()] = len(cvals)
+            cvals.append(sw)
+            if not in_w.schema.has_field(sw.name()):
+                ord_w.append(sw.name())
+            wi = wi + 1
+        fw: list[FrameField] = []
+        cw: list[Series] = []
+        ci: int = 0
+        while ci < len(ord_w):
+            nm: str = ord_w[ci]
+            scw: Series = cvals[cidx[nm]] if (nm in cidx) else in_w.cols[in_w.schema.index_of(nm)]
+            fw.append(FrameField(scw.name(), scw.dtype(), True))
+            cw.append(scw)
+            ci = ci + 1
+        out = RelTable(FrameSchema(fw), cw, in_w.row_count)
+    elif k == "Sort":
+        in_s: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+        out = external_sort_rel(in_s, nd.sort_by, nd.sort_asc, nd.sort_nulls_first, ctx, spill_cfg, 4)
+    elif k == "Limit":
+        ch_nd: PlanNode = plan.node_by_id(nd.inputs[0])
+        if nd.top_k_fused and ch_nd.kind == "Sort":
+            in_tk: RelTable = _eval_node_ooc(plan, ch_nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+            out = external_top_k_rel(in_tk, nd.limit_n, ch_nd.sort_by, ch_nd.sort_asc, ch_nd.sort_nulls_first, ctx, spill_cfg, 4)
+        else:
+            in_lm: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+            tk_n: int = nd.limit_n if nd.limit_n < in_lm.row_count else in_lm.row_count
+            out = _slice_rel(in_lm, 0, tk_n)
+    elif k == "Slice":
+        in_sl: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+        off: int = nd.slice_offset if nd.slice_offset < in_sl.row_count else in_sl.row_count
+        avail: int = in_sl.row_count - off
+        tk2: int = nd.slice_length if nd.slice_length < avail else avail
+        out = _slice_rel(in_sl, off, tk2)
+    elif k == "Aggregate":
+        in_a: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+        out = external_group_by_rel(in_a, nd.agg_keys, nd.agg_specs, nd.drop_nulls, nd.maintain_order, nd.max_groups, "exact", ctx, spill_cfg)
+    elif k == "Join":
+        in_l: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, None, sink_handled_root)
+        in_r: RelTable = _eval_node_ooc(plan, nd.inputs[1], ctx, spill_cfg, memo_idx, memo_vals, ops, None, sink_handled_root)
+        pass_sink: BatchSink | None = None
+        if is_root:
+            pass_sink = out_sink
+        if pass_sink != None:
+            sink_handled_root[0] = True
+        out = external_join_rel(
+            in_l, in_r, nd.join_left_on, nd.join_right_on,
+            nd.join_how, nd.join_suffix, nd.join_nulls_equal,
+            nd.join_validate, nd.join_max_rows, nd.join_coerce,
+            ctx, spill_cfg, pass_sink
+        )
+    elif k == "Distinct":
+        in_d: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+        out = rel_unique(in_d, nd.distinct_subset, nd.distinct_keep, nd.maintain_order)
+    elif k == "Union":
+        u_tbls: list[RelTable] = []
+        ui: int = 0
+        while ui < len(nd.inputs):
+            u_tbls.append(_eval_node_ooc(plan, nd.inputs[ui], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root))
+            ui = ui + 1
+        out = rel_concat(u_tbls, nd.union_how)
+    elif k == "Window":
+        in_wn: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+        out = rel_window_apply(in_wn, nd.win_part, nd.win_order, nd.win_asc, nd.win_ops)
+    elif k == "Explode":
+        in_ex: RelTable = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+        lc_opt: ListColumn | None = nd.list_col
+        if lc_opt == None:
+            raise PlanError("Explode missing ListColumn")
+        out = rel_explode_list(in_ex, lc_opt)
+    elif k == "Sink" or k == "Materialize":
+        out = _eval_node_ooc(plan, nd.inputs[0], ctx, spill_cfg, memo_idx, memo_vals, ops, out_sink, sink_handled_root)
+    else:
+        raise PlanError("unsupported plan node in out_of_core: '" + k + "'")
+
+    t1: int = nox.time.monotonic_ns()
+    memo_idx[nid] = len(memo_vals)
+    memo_vals.append(out)
+    ops.append(OperatorProfile(nid, k, nd.est_rows, out.row_count, t1 - t0, _rel_bytes(out), len(out.cols), ctx.metrics.spill_bytes, ctx.metrics.spill_files))
+    return out
+
+def execute_plan_out_of_core(
+    plan: LogicalPlan,
+    ctx: QueryContext,
+    spill_cfg: SpillConfig,
+    sink: BatchSink | None = None
+) -> PlanExecResult:
+    """Executes LogicalPlan with automatic streaming for linear DAGs or out-of-core disk spill for blocking ops."""
+    t0: int = nox.time.monotonic_ns()
+    elig: str = df_exec.check_plan_streaming_eligibility(plan)
+    if elig == "":
+        use_sink: BatchSink = BatchSink("memory_collect")
+        if sink != None:
+            use_sink = sink
+        return execute_plan_streaming(plan, ctx, use_sink, t0)
+
+    memo_idx: dict[int, int] = {}
+    memo_vals: list[RelTable] = []
+    ops: list[OperatorProfile] = []
+    sink_handled: list[bool] = [False]
+    try:
+        out_rel: RelTable = _eval_node_ooc(plan, plan.root_id, ctx, spill_cfg, memo_idx, memo_vals, ops, sink, sink_handled)
+        if sink != None and (not sink_handled[0]):
+            sk: BatchSink = sink
+            sk.open(ctx)
+            sk.write_batch(ctx, RecordBatch(out_rel.schema, out_rel.cols, out_rel.row_count, 0), nox.time.monotonic_ns())
+            out_rel = sk.finish(ctx, out_rel.schema)
+        t1: int = nox.time.monotonic_ns()
+        trace_copy: list[str] = plan.opt_trace[:]
+        trace_copy.append("exec_engine=out_of_core(spill_bytes=" + str(ctx.metrics.spill_bytes) + ", spill_files=" + str(ctx.metrics.spill_files) + ")")
+        prof: ExecutionProfile = ExecutionProfile(
+            plan.optimized, plan.passes_executed, "out_of_core", trace_copy,
+            t1 - t0, ctx.metrics.decoded_columns, ctx.metrics.rows_in, 0, ops,
+            "out_of_core", "serial", 1,
+            ctx.metrics.peak_memory_bytes, 0, 0,
+            ctx.metrics.batches_emitted if ctx.metrics.batches_emitted > 0 else 1,
+            "completed", ctx.metrics.spill_bytes, ctx.metrics.spill_files
+        )
+        return PlanExecResult(out_rel, prof)
+    except AtlasError as pe:
+        ctx.close()
+        raise pe
+    finally:
+        ctx.close()

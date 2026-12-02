@@ -1,0 +1,81 @@
+{
+  "phase": "E2.10",
+  "generated_at_utc": "2026-12-01T12:01:33.055510+00:00",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "backend": "llvm --release",
+  "results": [
+    {
+      "mode": "parquet_write_snappy",
+      "rows": 50000,
+      "bytes": 314088,
+      "throughput_mb_s": 8.92,
+      "min_ms": 32.82,
+      "median_ms": 33.568,
+      "p95_ms": 36.169,
+      "max_ms": 36.169,
+      "os_peak_rss_bytes": 9863168,
+      "checksum": 9736870
+    },
+    {
+      "mode": "parquet_read_full",
+      "rows": 50000,
+      "bytes": 314088,
+      "throughput_mb_s": 11.44,
+      "min_ms": 25.771,
+      "median_ms": 26.178,
+      "p95_ms": 28.305,
+      "max_ms": 28.305,
+      "os_peak_rss_bytes": 14155776,
+      "checksum": 50499999
+    },
+    {
+      "mode": "parquet_read_proj_prune",
+      "rows": 50000,
+      "bytes": 314088,
+      "throughput_mb_s": 74.01,
+      "min_ms": 3.947,
+      "median_ms": 4.047,
+      "p95_ms": 4.308,
+      "max_ms": 4.308,
+      "os_peak_rss_bytes": 10813440,
+      "checksum": 5138991
+    },
+    {
+      "mode": "parquet_write_snappy",
+      "rows": 100000,
+      "bytes": 577720,
+      "throughput_mb_s": 7.23,
+      "min_ms": 74.485,
+      "median_ms": 76.167,
+      "p95_ms": 107.487,
+      "max_ms": 107.487,
+      "os_peak_rss_bytes": 16203776,
+      "checksum": 17909457
+    },
+    {
+      "mode": "parquet_read_full",
+      "rows": 100000,
+      "bytes": 577720,
+      "throughput_mb_s": 11.24,
+      "min_ms": 48.892,
+      "median_ms": 49.015,
+      "p95_ms": 49.783,
+      "max_ms": 49.783,
+      "os_peak_rss_bytes": 23117824,
+      "checksum": 100999999
+    },
+    {
+      "mode": "parquet_read_proj_prune",
+      "rows": 100000,
+      "bytes": 577720,
+      "throughput_mb_s": 73.77,
+      "min_ms": 7.122,
+      "median_ms": 7.469,
+      "p95_ms": 7.571,
+      "max_ms": 7.571,
+      "os_peak_rss_bytes": 17072128,
+      "checksum": 10278991
+    }
+  ]
+}

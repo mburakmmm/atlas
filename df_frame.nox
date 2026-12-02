@@ -1,0 +1,730 @@
+# df_frame.nox — Expansion II immutable columnar DataFrame + Table <-> DataFrame deep snapshot conversion.
+# Pure Nox, compatible with LLVM, QBE, wasm32-wasi, and --strict-spawn-shared.
+
+__all__: list[str] = [
+    "DataFrame", "FrameGroupBy", "FrameWindowContext",
+    "dataframe_from_series", "dataframe_empty", "dataframe_zero_col",
+    "dataframe_from_table", "dataframe_to_table", "concat_frames"
+]
+
+import errors
+from errors import SchemaError, ColumnNotFoundError, ShapeError, DTypeError
+import values
+from values import Cell
+import schema
+from schema import Schema
+import df_types
+from df_types import (
+    DType, FrameField, FrameSchema, checked_slice_bounds,
+    frame_schema_from_legacy, checked_add_nonneg
+)
+import df_array
+from df_array import default_chunk_rows
+import df_series
+from df_series import Series, series_from_cells, series_strs
+import df_kernels
+from df_kernels import (
+    mask_to_selection_indices, stable_sort_indices_multi, kernel_cast,
+    kernel_count_valid, kernel_mean, kernel_std, kernel_min, kernel_max
+)
+import df_expr
+from df_expr import ColExpr, eval_expr_columns
+import df_groupby
+from df_groupby import RelTable, GroupAggSpec, rel_group_by_agg, rel_group_by_specs
+import df_relational
+from df_relational import (
+    ListColumn, StructColumn, WindowOpSpec,
+    rel_join, rel_join_sorted_merge, rel_join_asof,
+    rel_unique, rel_is_duplicated, rel_top_k, rel_concat,
+    rel_unpivot, rel_pivot, rel_crosstab, rel_transpose,
+    rel_value_counts, rel_rank, rel_sample,
+    rel_explode_list, rel_unnest_struct, rel_window_apply
+)
+import table
+from table import Table, create_table
+
+def _build_frame_schema_from_series(cols: list[Series]) -> FrameSchema:
+    fields: list[FrameField] = []
+    i: int = 0
+    n: int = len(cols)
+    while i < n:
+        s: Series = cols[i]
+        fields.append(FrameField(s.name(), s.dtype(), True))
+        i = i + 1
+    return FrameSchema(fields)
+
+def _from_rel(rt: RelTable) -> DataFrame:
+    return DataFrame(rt.schema, rt.cols, rt.row_count)
+
+def _unwrap_str_list(xs: list[str] | None) -> list[str]:
+    out: list[str] = []
+    if xs is not None:
+        i: int = 0
+        while i < len(xs):
+            out.append(xs[i])
+            i = i + 1
+    return out
+
+class DataFrame:
+    _schema: FrameSchema
+    _columns: list[Series]
+    _row_count: int
+
+    def __init__(self: DataFrame, fschema: FrameSchema, columns: list[Series], row_count: int = -1) -> None:
+        w: int = fschema.width()
+        if len(columns) != w:
+            raise ShapeError("DataFrame column count " + str(len(columns)) + " does not match schema width " + str(w))
+        resolved_rows: int = row_count
+        if w == 0:
+            if resolved_rows < 0:
+                resolved_rows = 0
+        else:
+            first_len: int = columns[0].len()
+            if row_count >= 0 and first_len != row_count:
+                raise ShapeError("DataFrame row_count mismatch: expected " + str(row_count) + ", got " + str(first_len))
+            resolved_rows = first_len
+            i: int = 0
+            while i < w:
+                f: FrameField = fschema.field_at(i)
+                s: Series = columns[i]
+                if s.name() != f.name():
+                    raise SchemaError("Series name '" + s.name() + "' does not match schema field '" + f.name() + "'")
+                if not s.dtype().equals(f.dtype()):
+                    raise DTypeError("Series dtype mismatch for '" + s.name() + "'")
+                if s.len() != resolved_rows:
+                    raise ShapeError("all DataFrame columns must have equal row count; column '" + s.name() + "' has " + str(s.len()) + " vs " + str(resolved_rows))
+                i = i + 1
+        self._schema = fschema
+        self._columns = columns[0:w]
+        self._row_count = resolved_rows
+
+    def height(self: DataFrame) -> int:
+        return self._row_count
+
+    def row_count(self: DataFrame) -> int:
+        return self._row_count
+
+    def width(self: DataFrame) -> int:
+        return self._schema.width()
+
+    def shape(self: DataFrame) -> tuple[int, int]:
+        return (self._row_count, self._schema.width())
+
+    def schema(self: DataFrame) -> FrameSchema:
+        return self._schema
+
+    def column_names(self: DataFrame) -> list[str]:
+        return self._schema.names()
+
+    def columns(self: DataFrame) -> list[Series]:
+        return self._columns[0:len(self._columns)]
+
+    def column_at(self: DataFrame, idx: int) -> Series:
+        if idx < 0 or idx >= len(self._columns):
+            raise ColumnNotFoundError("DataFrame column index out of bounds: " + str(idx))
+        return self._columns[idx]
+
+    def column(self: DataFrame, name: str) -> Series:
+        idx: int = self._schema.index_of(name)
+        if idx < 0:
+            raise ColumnNotFoundError("column not found in DataFrame: '" + name + "'")
+        return self._columns[idx]
+
+    def logical_bytes(self: DataFrame) -> int:
+        tot: int = 0
+        i: int = 0
+        w: int = len(self._columns)
+        while i < w:
+            tot = checked_add_nonneg(tot, self._columns[i].logical_bytes(), "DataFrame.logical_bytes")
+            i = i + 1
+        return tot
+
+    def total_null_count(self: DataFrame) -> int:
+        tot: int = 0
+        i: int = 0
+        w: int = len(self._columns)
+        while i < w:
+            tot = checked_add_nonneg(tot, self._columns[i].null_count(), "DataFrame.total_null_count")
+            i = i + 1
+        return tot
+
+    # Zero-copy immutable column metadata projections (ADR-003)
+    def select(self: DataFrame, col_names: list[str]) -> DataFrame:
+        new_schema: FrameSchema = self._schema.select(col_names)
+        new_cols: list[Series] = []
+        i: int = 0
+        n: int = len(col_names)
+        while i < n:
+            new_cols.append(self.column(col_names[i]))
+            i = i + 1
+        if n == 0:
+            return DataFrame(new_schema, [], self._row_count)
+        return DataFrame(new_schema, new_cols, self._row_count)
+
+    def drop(self: DataFrame, drop_names: list[str]) -> DataFrame:
+        new_schema: FrameSchema = self._schema.drop(drop_names)
+        return self.select(new_schema.names())
+
+    def rename(self: DataFrame, old_name: str, new_name: str) -> DataFrame:
+        new_schema: FrameSchema = self._schema.rename(old_name, new_name)
+        if old_name == new_name:
+            return DataFrame(new_schema, self._columns, self._row_count)
+        new_cols: list[Series] = []
+        i: int = 0
+        w: int = len(self._columns)
+        while i < w:
+            s: Series = self._columns[i]
+            if s.name() == old_name:
+                new_cols.append(s.rename(new_name))
+            else:
+                new_cols.append(s)
+            i = i + 1
+        return DataFrame(new_schema, new_cols, self._row_count)
+
+    def with_column(self: DataFrame, s: Series) -> DataFrame:
+        if s.len() != self._row_count:
+            raise ShapeError("with_column length mismatch: column has " + str(s.len()) + " rows, DataFrame has " + str(self._row_count))
+        f: FrameField = FrameField(s.name(), s.dtype(), True)
+        new_schema: FrameSchema = self._schema.with_field(f)
+        new_cols: list[Series] = []
+        replaced: bool = False
+        i: int = 0
+        w: int = len(self._columns)
+        while i < w:
+            cur: Series = self._columns[i]
+            if cur.name() == s.name():
+                new_cols.append(s)
+                replaced = True
+            else:
+                new_cols.append(cur)
+            i = i + 1
+        if not replaced:
+            new_cols.append(s)
+        return DataFrame(new_schema, new_cols, self._row_count)
+
+    def slice(self: DataFrame, offset: int, length: int) -> DataFrame:
+        _end: int = checked_slice_bounds(self._row_count, offset, length, "DataFrame.slice")
+        new_cols: list[Series] = []
+        i: int = 0
+        w: int = len(self._columns)
+        while i < w:
+            new_cols.append(self._columns[i].slice(offset, length))
+            i = i + 1
+        return DataFrame(self._schema, new_cols, length)
+
+    def head(self: DataFrame, n: int = 5) -> DataFrame:
+        if n < 0:
+            raise ShapeError("head count cannot be negative: " + str(n))
+        limit: int = n
+        if limit > self._row_count:
+            limit = self._row_count
+        return self.slice(0, limit)
+
+    def tail(self: DataFrame, n: int = 5) -> DataFrame:
+        if n < 0:
+            raise ShapeError("tail count cannot be negative: " + str(n))
+        start: int = self._row_count - n
+        if start < 0:
+            start = 0
+        return self.slice(start, self._row_count - start)
+
+    def take(self: DataFrame, indices: list[int]) -> DataFrame:
+        new_cols: list[Series] = []
+        i: int = 0
+        w: int = len(self._columns)
+        while i < w:
+            new_cols.append(self._columns[i].take(indices))
+            i = i + 1
+        return DataFrame(self._schema, new_cols, len(indices))
+
+    def rechunk(self: DataFrame, target_chunk_rows: int = 65536) -> DataFrame:
+        new_cols: list[Series] = []
+        i: int = 0
+        w: int = len(self._columns)
+        while i < w:
+            new_cols.append(self._columns[i].rechunk(target_chunk_rows))
+            i = i + 1
+        return DataFrame(self._schema, new_cols, self._row_count)
+
+    def concat_vertical(self: DataFrame, other: DataFrame) -> DataFrame:
+        if not self._schema.equals(other._schema):
+            raise SchemaError("concat_vertical requires identical schemas and column order")
+        new_rows: int = checked_add_nonneg(self._row_count, other._row_count, "DataFrame.concat_vertical")
+        new_cols: list[Series] = []
+        i: int = 0
+        w: int = len(self._columns)
+        while i < w:
+            new_cols.append(self._columns[i].concat(other._columns[i]))
+            i = i + 1
+        return DataFrame(self._schema, new_cols, new_rows)
+
+    def concat_horizontal(self: DataFrame, other: DataFrame) -> DataFrame:
+        if self._row_count != other._row_count:
+            raise ShapeError("concat_horizontal row count mismatch: " + str(self._row_count) + " vs " + str(other._row_count))
+        all_fields: list[FrameField] = []
+        all_cols: list[Series] = []
+        i: int = 0
+        while i < self._schema.width():
+            all_fields.append(self._schema.field_at(i))
+            all_cols.append(self._columns[i])
+            i = i + 1
+        j: int = 0
+        while j < other._schema.width():
+            all_fields.append(other._schema.field_at(j))
+            all_cols.append(other._columns[j])
+            j = j + 1
+        return DataFrame(FrameSchema(all_fields), all_cols, self._row_count)
+
+    # --- E2.2 Vectorized Expression & Relational Operations ---
+
+    def filter_mask(self: DataFrame, mask: Series) -> DataFrame:
+        if mask.len() != self._row_count:
+            raise ShapeError("filter_mask length mismatch: " + str(mask.len()) + " vs DataFrame height " + str(self._row_count))
+        indices: list[int] = mask_to_selection_indices(mask)
+        return self.take(indices)
+
+    def filter_expr(self: DataFrame, predicate: ColExpr) -> DataFrame:
+        mask: Series = eval_expr_columns(predicate, self._schema, self._columns, self._row_count, False)
+        if mask.dtype().id_code() != 1:
+            raise DTypeError("filter_expr predicate must return Bool, got: " + mask.dtype().name())
+        if mask.len() == 1 and self._row_count != 1:
+            if mask.is_valid(0) and mask.get_bool(0):
+                return self
+            return self.slice(0, 0)
+        return self.filter_mask(mask)
+
+    def select_exprs(self: DataFrame, exprs: list[ColExpr]) -> DataFrame:
+        if len(exprs) == 0:
+            return dataframe_zero_col(self._row_count)
+        raw_cols: list[Series] = []
+        target_rows: int = -1
+        i: int = 0
+        m: int = len(exprs)
+        while i < m:
+            s: Series = eval_expr_columns(exprs[i], self._schema, self._columns, self._row_count, True)
+            raw_cols.append(s)
+            if s.len() != 1 and target_rows < 0:
+                target_rows = s.len()
+            i = i + 1
+        if target_rows < 0:
+            # All expressions produced 1-row scalar/aggregate outputs
+            target_rows = 1
+        final_cols: list[Series] = []
+        j: int = 0
+        while j < m:
+            cur: Series = raw_cols[j]
+            if cur.len() == target_rows:
+                final_cols.append(cur)
+            elif cur.len() == 1:
+                final_cols.append(cur.take([0] * target_rows))
+            else:
+                raise ShapeError("select_exprs incompatible result lengths: " + str(cur.len()) + " vs " + str(target_rows))
+            j = j + 1
+        return dataframe_from_series(final_cols)
+
+    def with_columns(self: DataFrame, exprs: list[ColExpr]) -> DataFrame:
+        cur: DataFrame = self
+        i: int = 0
+        m: int = len(exprs)
+        while i < m:
+            s: Series = eval_expr_columns(exprs[i], self._schema, self._columns, self._row_count, True)
+            if s.len() == 1 and self._row_count != 1:
+                s = s.take([0] * self._row_count)
+            elif s.len() != self._row_count:
+                raise ShapeError("with_columns result length mismatch: " + str(s.len()) + " vs " + str(self._row_count))
+            cur = cur.with_column(s)
+            i = i + 1
+        return cur
+
+    def sort_by(self: DataFrame, col_names: list[str], ascending: bool = True, nulls_first: bool = False) -> DataFrame:
+        flags: list[bool] = []
+        i: int = 0
+        while i < len(col_names):
+            flags.append(ascending)
+            i = i + 1
+        return self.sort_by_keys(col_names, flags, nulls_first)
+
+    def sort_by_keys(self: DataFrame, col_names: list[str], asc_flags: list[bool], nulls_first: bool = False) -> DataFrame:
+        if len(col_names) != len(asc_flags):
+            raise ShapeError("sort_by_keys col_names and asc_flags length mismatch")
+        keys: list[Series] = []
+        i: int = 0
+        while i < len(col_names):
+            keys.append(self.column(col_names[i]))
+            i = i + 1
+        order_idx: list[int] = stable_sort_indices_multi(keys, asc_flags, nulls_first)
+        return self.take(order_idx)
+
+    def cast_column(self: DataFrame, col_name: str, target: DType) -> DataFrame:
+        s: Series = self.column(col_name)
+        casted: Series = kernel_cast(s, target)
+        return self.with_column(casted)
+
+    def describe(self: DataFrame) -> DataFrame:
+        """Compute summary metrics (count, null_count, mean, std, min, max) per column."""
+        stat_col: Series = series_strs("statistic", ["count", "null_count", "mean", "std", "min", "max"])
+        out_cols: list[Series] = [stat_col]
+        w: int = len(self._columns)
+        i: int = 0
+        while i < w:
+            s: Series = self._columns[i]
+            dt: DType = s.dtype()
+            vals: list[str] = [
+                str(s.len() - s.null_count()),
+                str(s.null_count())
+            ]
+            if dt.is_numeric() and dt.id_code() != 16 and dt.id_code() != 9:
+                ms: Series = kernel_mean(s)
+                ss: Series = kernel_std(s, 1)
+                vals.append("null" if ms.is_null(0) else str(ms.get_float(0)))
+                vals.append("null" if ss.is_null(0) else str(ss.get_float(0)))
+            else:
+                vals.append("null")
+                vals.append("null")
+            if dt.is_numeric() or dt.is_temporal() or dt.id_code() == 12:
+                if dt.id_code() == 16 or dt.id_code() == 9:
+                    vals.append("null")
+                    vals.append("null")
+                else:
+                    mn: Series = kernel_min(s)
+                    mx: Series = kernel_max(s)
+                    if mn.is_null(0):
+                        vals.append("null")
+                        vals.append("null")
+                    elif dt.id_code() == 11:
+                        vals.append(str(mn.get_float(0)))
+                        vals.append(str(mx.get_float(0)))
+                    elif dt.id_code() == 12:
+                        vals.append(mn.get_str(0))
+                        vals.append(mx.get_str(0))
+                    else:
+                        vals.append(str(mn.get_int(0)))
+                        vals.append(str(mx.get_int(0)))
+            else:
+                vals.append("null")
+                vals.append("null")
+            out_cols.append(series_strs(s.name(), vals))
+            i = i + 1
+        return dataframe_from_series(out_cols)
+
+    # --- E2.3 Relational Engine, Reshape & Window Methods ---
+
+    def _to_rel(self: DataFrame) -> RelTable:
+        return RelTable(self._schema, self._columns, self._row_count)
+
+    def group_by(self: DataFrame, keys: list[str], drop_nulls: bool = False, maintain_order: bool = True, max_groups: int = 0) -> FrameGroupBy:
+        i: int = 0
+        while i < len(keys):
+            if not self._schema.has_field(keys[i]):
+                raise ColumnNotFoundError("group_by key not found: '" + keys[i] + "'")
+            i = i + 1
+        return FrameGroupBy(self, keys, drop_nulls, maintain_order, max_groups)
+
+    def join(
+        self: DataFrame,
+        other: DataFrame,
+        on: list[str] | None = None,
+        left_on: list[str] | None = None,
+        right_on: list[str] | None = None,
+        how: str = "inner",
+        suffix: str = "_right",
+        nulls_equal: bool = False,
+        validate: str = "many_to_many",
+        max_output_rows: int = 0,
+        coerce: bool = False
+    ) -> DataFrame:
+        l_keys: list[str] = []
+        r_keys: list[str] = []
+        if how != "cross":
+            on_vals: list[str] = _unwrap_str_list(on)
+            l_vals: list[str] = _unwrap_str_list(left_on)
+            r_vals: list[str] = _unwrap_str_list(right_on)
+            if len(on_vals) > 0:
+                l_keys = on_vals
+                r_keys = on_vals
+            elif len(l_vals) > 0 and len(r_vals) > 0:
+                l_keys = l_vals
+                r_keys = r_vals
+            else:
+                raise ShapeError("join requires 'on' or both 'left_on' and 'right_on'")
+        return _from_rel(rel_join(
+            self._to_rel(), other._to_rel(), l_keys, r_keys,
+            how, suffix, nulls_equal, validate, max_output_rows, coerce
+        ))
+
+    def join_sorted_merge(
+        self: DataFrame,
+        other: DataFrame,
+        on: list[str] | None = None,
+        left_on: list[str] | None = None,
+        right_on: list[str] | None = None,
+        how: str = "inner",
+        suffix: str = "_right",
+        nulls_equal: bool = False,
+        max_output_rows: int = 0
+    ) -> DataFrame:
+        l_keys: list[str] = []
+        r_keys: list[str] = []
+        on_vals: list[str] = _unwrap_str_list(on)
+        l_vals: list[str] = _unwrap_str_list(left_on)
+        r_vals: list[str] = _unwrap_str_list(right_on)
+        if len(on_vals) > 0:
+            l_keys = on_vals
+            r_keys = on_vals
+        elif len(l_vals) > 0 and len(r_vals) > 0:
+            l_keys = l_vals
+            r_keys = r_vals
+        else:
+            raise ShapeError("join_sorted_merge requires 'on' or both 'left_on' and 'right_on'")
+        return _from_rel(rel_join_sorted_merge(
+            self._to_rel(), other._to_rel(), l_keys, r_keys,
+            how, suffix, nulls_equal, max_output_rows
+        ))
+
+    def join_asof(
+        self: DataFrame,
+        other: DataFrame,
+        on: str,
+        by: list[str] | None = None,
+        direction: str = "backward",
+        tolerance: int = -1,
+        suffix: str = "_right"
+    ) -> DataFrame:
+        return _from_rel(rel_join_asof(self._to_rel(), other._to_rel(), on, by, direction, tolerance, suffix))
+
+    def unique(self: DataFrame, subset: list[str] | None = None, keep: str = "first", maintain_order: bool = True) -> DataFrame:
+        return _from_rel(rel_unique(self._to_rel(), subset, keep, maintain_order))
+
+    def is_duplicated(self: DataFrame, subset: list[str] | None = None) -> Series:
+        return rel_is_duplicated(self._to_rel(), subset)
+
+    def top_k(self: DataFrame, k: int, by: list[str], ascending: list[bool] | None = None, nulls_first: bool = False) -> DataFrame:
+        asc: list[bool] = []
+        if ascending is not None:
+            asc = ascending
+        else:
+            i: int = 0
+            while i < len(by):
+                asc.append(False)
+                i = i + 1
+        return _from_rel(rel_top_k(self._to_rel(), k, by, asc, nulls_first))
+
+    def unpivot(
+        self: DataFrame,
+        id_vars: list[str],
+        value_vars: list[str] | None = None,
+        variable_name: str = "variable",
+        value_name: str = "value"
+    ) -> DataFrame:
+        return _from_rel(rel_unpivot(self._to_rel(), id_vars, value_vars, variable_name, value_name))
+
+    def pivot(self: DataFrame, index: str, columns: str, values: str, aggregate_fn: str = "") -> DataFrame:
+        return _from_rel(rel_pivot(self._to_rel(), index, columns, values, aggregate_fn))
+
+    def crosstab(self: DataFrame, row_col: str, col_col: str) -> DataFrame:
+        return _from_rel(rel_crosstab(self._to_rel(), row_col, col_col))
+
+    def transpose(self: DataFrame, include_header: bool = False, header_name: str = "column") -> DataFrame:
+        return _from_rel(rel_transpose(self._to_rel(), include_header, header_name))
+
+    def value_counts(self: DataFrame, col_name: str, sort_desc: bool = True, normalize: bool = False) -> DataFrame:
+        return _from_rel(rel_value_counts(self._to_rel(), col_name, sort_desc, normalize))
+
+    def rank_col(self: DataFrame, col_name: str, method: str = "average", descending: bool = False, out_name: str = "") -> Series:
+        r: Series = rel_rank(self.column(col_name), method, descending)
+        if out_name != "":
+            return r.rename(out_name)
+        return r
+
+    def sample_rows(self: DataFrame, n: int, seed: int = 1, with_replacement: bool = False, weights: list[float] | None = None) -> DataFrame:
+        return _from_rel(rel_sample(self._to_rel(), n, seed, with_replacement, weights))
+
+    def window(self: DataFrame, partition_by: list[str] | None = None, order_by: list[str] | None = None, ascending: bool = True) -> FrameWindowContext:
+        return FrameWindowContext(self, partition_by, order_by, ascending)
+
+    def explode_list(self: DataFrame, list_col: ListColumn) -> DataFrame:
+        return _from_rel(rel_explode_list(self._to_rel(), list_col))
+
+    def unnest_struct(self: DataFrame, struct_col: StructColumn, prefix_struct_name: bool = False) -> DataFrame:
+        return _from_rel(rel_unnest_struct(self._to_rel(), struct_col, prefix_struct_name))
+
+    def to_table(self: DataFrame) -> Table:
+        """Deep-snapshot conversion to v1.x row-oriented Table (ADR-001, zero aliasing)."""
+        leg_schema: Schema = self._schema.to_legacy_schema()
+        w: int = len(self._columns)
+        n: int = self._row_count
+        if w == 0:
+            empty_rows: list[list[Cell]] = []
+            ri: int = 0
+            while ri < n:
+                empty_rows.append([])
+                ri = ri + 1
+            return create_table(leg_schema, empty_rows)
+
+        col_cells: list[list[Cell]] = []
+        ci: int = 0
+        while ci < w:
+            col_cells.append(self._columns[ci].to_cells())
+            ci = ci + 1
+
+        rows: list[list[Cell]] = []
+        r: int = 0
+        while r < n:
+            row: list[Cell] = []
+            c: int = 0
+            while c < w:
+                row.append(col_cells[c][r])
+                c = c + 1
+            rows.append(row)
+            r = r + 1
+        return create_table(leg_schema, rows)
+
+# --- Constructors & Bridge ---
+
+def dataframe_from_series(cols: list[Series]) -> DataFrame:
+    if len(cols) == 0:
+        return DataFrame(FrameSchema([]), [], 0)
+    fs: FrameSchema = _build_frame_schema_from_series(cols)
+    return DataFrame(fs, cols, cols[0].len())
+
+def dataframe_empty(fs: FrameSchema) -> DataFrame:
+    cols: list[Series] = []
+    i: int = 0
+    w: int = fs.width()
+    while i < w:
+        f: FrameField = fs.field_at(i)
+        cols.append(df_series.series_all_null(f.name(), f.dtype(), 0))
+        i = i + 1
+    return DataFrame(fs, cols, 0)
+
+def dataframe_zero_col(row_count: int) -> DataFrame:
+    if row_count < 0:
+        raise ShapeError("row_count cannot be negative")
+    return DataFrame(FrameSchema([]), [], row_count)
+
+def dataframe_from_table(t: Table) -> DataFrame:
+    """Deep-snapshot conversion from v1.x Table into immutable columnar DataFrame (ADR-001)."""
+    fs: FrameSchema = frame_schema_from_legacy(t.schema)
+    n: int = t.row_count()
+    w: int = fs.width()
+    if w == 0:
+        return DataFrame(fs, [], n)
+
+    cols: list[Series] = []
+    ci: int = 0
+    while ci < w:
+        f: FrameField = fs.field_at(ci)
+        cells: list[Cell] = []
+        ri: int = 0
+        while ri < n:
+            cells.append(t.rows[ri][ci])
+            ri = ri + 1
+        cols.append(series_from_cells(f.name(), f.dtype(), cells, f.nullable()))
+        ci = ci + 1
+    return DataFrame(fs, cols, n)
+
+def dataframe_to_table(df: DataFrame) -> Table:
+    return df.to_table()
+
+# --- E2.3 Relational & Window Contexts ---
+
+class FrameGroupBy:
+    _df: DataFrame
+    _keys: list[str]
+    _drop_nulls: bool
+    _maintain_order: bool
+    _max_groups: int
+
+    def __init__(self: FrameGroupBy, df: DataFrame, keys: list[str], drop_nulls: bool = False, maintain_order: bool = True, max_groups: int = 0) -> None:
+        self._df = df
+        self._keys = keys
+        self._drop_nulls = drop_nulls
+        self._maintain_order = maintain_order
+        self._max_groups = max_groups
+
+    def agg(self: FrameGroupBy, exprs: list[ColExpr]) -> DataFrame:
+        rt: RelTable = rel_group_by_agg(
+            self._df.schema(), self._df.columns(), self._df.height(),
+            self._keys, exprs, self._drop_nulls, self._maintain_order, self._max_groups
+        )
+        return DataFrame(rt.schema, rt.cols, rt.row_count)
+
+    def agg_specs(self: FrameGroupBy, specs: list[GroupAggSpec]) -> DataFrame:
+        rt: RelTable = rel_group_by_specs(
+            self._df.schema(), self._df.columns(), self._df.height(),
+            self._keys, specs, self._drop_nulls, self._maintain_order, self._max_groups
+        )
+        return DataFrame(rt.schema, rt.cols, rt.row_count)
+
+    def count(self: FrameGroupBy, output_col: str = "count") -> DataFrame:
+        return self.agg_specs([GroupAggSpec("count", "", output_col)])
+
+class FrameWindowContext:
+    _df: DataFrame
+    _partition_by: list[str] | None
+    _order_by: list[str] | None
+    _ascending: bool
+    _ops: list[WindowOpSpec]
+
+    def __init__(
+        self: FrameWindowContext,
+        df: DataFrame,
+        partition_by: list[str] | None = None,
+        order_by: list[str] | None = None,
+        ascending: bool = True
+    ) -> None:
+        self._df = df
+        self._partition_by = partition_by
+        self._order_by = order_by
+        self._ascending = ascending
+        self._ops = []
+
+    def with_row_number(self: FrameWindowContext, output_col: str = "row_number") -> FrameWindowContext:
+        self._ops.append(WindowOpSpec("row_number", "", output_col))
+        return self
+
+    def with_rank(self: FrameWindowContext, output_col: str = "rank") -> FrameWindowContext:
+        if self._order_by is None or len(self._order_by) == 0:
+            raise ShapeError("window with_rank requires order_by")
+        self._ops.append(WindowOpSpec("rank", "", output_col))
+        return self
+
+    def with_dense_rank(self: FrameWindowContext, output_col: str = "dense_rank") -> FrameWindowContext:
+        if self._order_by is None or len(self._order_by) == 0:
+            raise ShapeError("window with_dense_rank requires order_by")
+        self._ops.append(WindowOpSpec("dense_rank", "", output_col))
+        return self
+
+    def with_lag(self: FrameWindowContext, col_name: str, offset: int = 1, output_col: str = "") -> FrameWindowContext:
+        out_nm: str = output_col if output_col != "" else (col_name + "_lag")
+        self._ops.append(WindowOpSpec("lag", col_name, out_nm, offset))
+        return self
+
+    def with_lead(self: FrameWindowContext, col_name: str, offset: int = 1, output_col: str = "") -> FrameWindowContext:
+        out_nm: str = output_col if output_col != "" else (col_name + "_lead")
+        self._ops.append(WindowOpSpec("lead", col_name, out_nm, offset))
+        return self
+
+    def with_cumulative_sum(self: FrameWindowContext, col_name: str, output_col: str = "") -> FrameWindowContext:
+        out_nm: str = output_col if output_col != "" else (col_name + "_cumsum")
+        self._ops.append(WindowOpSpec("cumsum", col_name, out_nm))
+        return self
+
+    def with_moving_average(self: FrameWindowContext, col_name: str, window_size: int = 3, min_periods: int = 1, output_col: str = "") -> FrameWindowContext:
+        out_nm: str = output_col if output_col != "" else (col_name + "_ma")
+        self._ops.append(WindowOpSpec("moving_average", col_name, out_nm, 1, window_size, min_periods))
+        return self
+
+    def to_frame(self: FrameWindowContext) -> DataFrame:
+        rt: RelTable = rel_window_apply(
+            self._df._to_rel(), self._partition_by, self._order_by, self._ascending, self._ops
+        )
+        return DataFrame(rt.schema, rt.cols, rt.row_count)
+
+def concat_frames(frames: list[DataFrame], how: str = "vertical") -> DataFrame:
+    rels: list[RelTable] = []
+    i: int = 0
+    while i < len(frames):
+        rels.append(frames[i]._to_rel())
+        i = i + 1
+    return _from_rel(rel_concat(rels, how))

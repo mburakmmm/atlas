@@ -1,0 +1,12 @@
+# Negative probe: spawn + list mutation caught by --strict-spawn-shared
+async def mutate_in_spawn(xs: list[int]) -> int:
+    xs.append(42)
+    return len(xs)
+
+async def run_neg() -> None:
+    shared: list[int] = [1, 2]
+    t: Task[int] = spawn mutate_in_spawn(shared)
+    shared.append(3)
+    print(await t)
+
+await spawn run_neg()

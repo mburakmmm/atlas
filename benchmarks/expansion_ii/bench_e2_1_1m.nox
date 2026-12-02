@@ -1,0 +1,106 @@
+# benchmarks/expansion_ii/bench_e2_1_1m.nox
+# E2.1 Acceptance Benchmark: 1,000,000 numeric rows Legacy Table vs Columnar DataFrame/Series.
+# Pure Nox. Usage: <mode: table|columnar|check> <iters>
+
+import nox.os
+import nox.time
+import atlas_core
+from atlas_core import (
+    Table, Schema, ColumnDef, Cell, cell_int, cell_float, TYPE_INT, TYPE_FLOAT,
+    DataFrame, Series, series_ints, series_floats, dataframe_from_series
+)
+
+def build_table_1m(n: int) -> Table:
+    s: Schema = Schema([
+        ColumnDef("id", TYPE_INT, False),
+        ColumnDef("val_i", TYPE_INT, False),
+        ColumnDef("val_f", TYPE_FLOAT, False)
+    ])
+    rows: list[list[Cell]] = []
+    i: int = 0
+    while i < n:
+        vi: int = (i * 17 + 3) % 1000
+        vf: float = float((i * 13) % 500) + 0.5
+        rows.append([cell_int(i), cell_int(vi), cell_float(vf)])
+        i = i + 1
+    return Table(s, rows)
+
+def build_df_1m(n: int) -> DataFrame:
+    ids: list[int] = [0] * n
+    vals_i: list[int] = [0] * n
+    vals_f: list[float] = [0.0] * n
+    i: int = 0
+    while i < n:
+        ids[i] = i
+        vals_i[i] = (i * 17 + 3) % 1000
+        vals_f[i] = float((i * 13) % 500) + 0.5
+        i = i + 1
+    return dataframe_from_series([
+        series_ints("id", ids),
+        series_ints("val_i", vals_i),
+        series_floats("val_f", vals_f)
+    ])
+
+def sum_table(t: Table) -> int:
+    si: float = t.sum_val("val_i")
+    sf: float = t.sum_val("val_f")
+    return int(si) + int(sf)
+
+def sum_df(df: DataFrame) -> int:
+    si: int = df.column("val_i").sum_int()
+    sf: float = df.column("val_f").sum_float()
+    return si + int(sf)
+
+def run_1m_bench() -> None:
+    argc: int = nox.os.arg_count()
+    mode: str = "check"
+    iters: int = 7
+    if argc >= 2:
+        mode = nox.os.arg(1)
+    if argc >= 3:
+        iters = int(nox.os.arg(2))
+
+    n: int = 1000000
+    if mode == "check":
+        t: Table = build_table_1m(1000)
+        d: DataFrame = build_df_1m(1000)
+        assert sum_table(t) == sum_df(d), "parity mismatch 1k"
+        print("E2_1_1M_CHECK_OK|" + str(sum_df(d)))
+        return
+
+    if mode == "table":
+        t0_b: int = nox.time.monotonic_ns()
+        tb: Table = build_table_1m(n)
+        t1_b: int = nox.time.monotonic_ns()
+        expected: int = sum_table(tb)
+        w: int = 0
+        while w < 2:
+            assert sum_table(tb) == expected
+            w = w + 1
+        r: int = 0
+        while r < iters:
+            t0: int = nox.time.monotonic_ns()
+            chk: int = sum_table(tb)
+            t1: int = nox.time.monotonic_ns()
+            assert chk == expected
+            print("SAMPLE|table_1m|" + str(r) + "|" + str(t1 - t0) + "|" + str(t1_b - t0_b) + "|" + str(chk))
+            r = r + 1
+    elif mode == "columnar":
+        t0_b: int = nox.time.monotonic_ns()
+        df: DataFrame = build_df_1m(n)
+        t1_b: int = nox.time.monotonic_ns()
+        expected2: int = sum_df(df)
+        w2: int = 0
+        while w2 < 2:
+            assert sum_df(df) == expected2
+            w2 = w2 + 1
+        r2: int = 0
+        while r2 < iters:
+            t0: int = nox.time.monotonic_ns()
+            chk2: int = sum_df(df)
+            t1: int = nox.time.monotonic_ns()
+            assert chk2 == expected2
+            print("SAMPLE|columnar_1m|" + str(r2) + "|" + str(t1 - t0) + "|" + str(t1_b - t0_b) + "|" + str(df.logical_bytes()) + "|" + str(chk2))
+            r2 = r2 + 1
+
+run_1m_bench()

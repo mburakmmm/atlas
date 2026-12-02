@@ -1,0 +1,35 @@
+# examples/expressions_dsl.nox — E2.2 Vectorized ColExpr DSL, filter_expr, with_columns, sort_by & describe.
+
+import atlas_core
+from atlas_core import (
+    DataFrame, Series, ColExpr,
+    series_strs, series_ints, series_floats, dataframe_from_series,
+    col, lit_int, lit_float, lit_str, when
+)
+
+def demo_exprs() -> None:
+    df: DataFrame = dataframe_from_series([
+        series_strs("region", ["TR-İstanbul", "TR-Ankara", "DE-Berlin", "TR-İzmir"]),
+        series_ints("qty", [10, 0, 5, 20]),
+        series_floats("price", [100.0, 50.0, 200.0, 75.0]),
+        series_floats("tax", [18.0, 9.0, 38.0, 13.5])
+    ])
+
+    res: DataFrame = (
+        df.filter_expr(col("qty").gt(lit_int(0)))
+        .with_columns([
+            col("price").add(col("tax")).alias("gross_unit"),
+            when(col("region").str_casefold().str_starts_with("tr"))
+                .then(lit_str("DOMESTIC"))
+                .otherwise(lit_str("INTL"))
+                .alias("market")
+        ])
+        .sort_by(["qty"], False)
+    )
+
+    print("FilteredRows=" + str(res.height()))
+    print("TopRegion=" + res.column("region").get_str(0) + " Market=" + res.column("market").get_str(0) + " Gross=" + str(res.column("gross_unit").get_float(0)))
+    aggs: DataFrame = res.select_exprs([col("gross_unit").sum().alias("total_gross"), col("qty").mean().alias("avg_qty")])
+    print("TotalGross=" + str(aggs.column("total_gross").get_float(0)) + " AvgQty=" + str(aggs.column("avg_qty").get_float(0)))
+
+demo_exprs()

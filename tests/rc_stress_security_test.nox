@@ -1,0 +1,212 @@
+# tests/rc_stress_security_test.nox — Expansion II E2.13 RC Stress, Fuzz, X-COMPAT & Security Suite.
+
+import nox.test
+import nox.fs
+import nox.tempfile
+import atlas
+from atlas import (
+    # Legacy v1.2 X-COMPAT surface
+    Table, Schema, ColumnDef, Cell, cell_int, cell_str, cell_float,
+    TYPE_INT, TYPE_STR, TYPE_FLOAT, col_gt,
+    read_csv, to_csv, table_from_json, table_to_json,
+    row_number,
+    # Columnar / Lazy / Exec / Spill / Arrow / Parquet / SQL surface
+    DType, dtype_int64, dtype_float64, dtype_utf8,
+    FrameField, FrameSchema, Series, RelTable, DataFrame,
+    series_ints, series_floats, series_strs,
+    col, lit_int, expr_gt, lazy_frame, LazyCollectResult,
+    ExecutionOptions, QueryContext, CancelToken,
+    SpillConfig, SpillStore,
+    ArrowIpcLimits,
+    rel_to_arrow_ipc_file_bytes, rel_from_arrow_ipc_file_bytes,
+    rel_to_arrow_ipc_stream_bytes, rel_from_arrow_ipc_stream_bytes,
+    ParquetLimits, ParquetWriteOptions, ParquetScanOptions, ParquetReadResult,
+    encode_parquet_bytes, decode_parquet_bytes,
+    SQLContext,
+    SqlError, FormatError, UnsupportedFeatureError, ResourceLimitError,
+    BudgetExceededError, CancelledQueryError
+)
+
+def test_x_compat_v1_2_surface() -> None:
+    s: Schema = Schema([
+        ColumnDef("id", TYPE_INT, False),
+        ColumnDef("name", TYPE_STR, False),
+        ColumnDef("score", TYPE_FLOAT, False)
+    ])
+    t: Table = Table(s, [
+        [cell_int(1), cell_str("alice"), cell_float(10.5)],
+        [cell_int(2), cell_str("bob"), cell_float(20.5)],
+        [cell_int(3), cell_str("carol"), cell_float(30.0)]
+    ])
+    f: Table = t.filter(col_gt("id", cell_int(1)))
+    nox.test.assert_eq_int(2, f.row_count(), "X-COMPAT v1.2 Table.filter")
+    nox.test.assert_true(f.sum_val("score") == 50.5, "X-COMPAT v1.2 Table.sum_val")
+
+    csv_txt: str = to_csv(t)
+    t_csv: Table = read_csv(csv_txt, True, s)
+    nox.test.assert_eq_int(3, t_csv.row_count(), "X-COMPAT v1.2 CSV roundtrip")
+
+    js_txt: str = table_to_json(t)
+    t_js: Table = table_from_json(js_txt, s)
+    nox.test.assert_eq_int(3, t_js.row_count(), "X-COMPAT v1.2 JSON roundtrip")
+
+    rn: Table = row_number(t)
+    nox.test.assert_eq_int(3, rn.row_count(), "X-COMPAT v1.2 row_number")
+
+def test_sql_fuzz_and_sqli_guards() -> None:
+    sch: FrameSchema = FrameSchema([
+        FrameField("id", dtype_int64(), False),
+        FrameField("name", dtype_utf8(), False)
+    ])
+    df: DataFrame = DataFrame(sch, [
+        series_ints("id", [1, 2, 3]),
+        series_strs("name", ["a", "b", "c"])
+    ], 3)
+    ctx: SQLContext = SQLContext()
+    ctx.register("t", df)
+
+    bad_queries: list[str] = [
+        "SELECT * FROM t; DROP TABLE t",
+        "SELECT * FROM t WHERE id = 1 /* unclosed comment",
+        "DELETE FROM t WHERE id = 1",
+        "DROP TABLE t",
+        "INSERT INTO t VALUES (4, 'd')",
+        "SELECT * FROM read_csv('secret.csv')",
+        "WITH RECURSIVE r AS (SELECT 1 AS n) SELECT * FROM r",
+        "SELECT * FROM missing_table"
+    ]
+    qi: int = 0
+    while qi < len(bad_queries):
+        got_err: bool = False
+        try:
+            _res: DataFrame = ctx.execute(bad_queries[qi])
+        except SqlError:
+            got_err = True
+        nox.test.assert_true(got_err, "SQL guard rejected query #" + str(qi))
+        qi = qi + 1
+
+    deep: str = "SELECT " + ("(" * 80) + "id" + (")" * 80) + " FROM t"
+    got_depth: bool = False
+    try:
+        _r2: DataFrame = ctx.execute(deep)
+    except SqlError:
+        got_depth = True
+    except ResourceLimitError:
+        got_depth = True
+    nox.test.assert_true(got_depth, "SQL depth limit raises SqlError or ResourceLimitError")
+
+def test_arrow_and_parquet_truncation_fuzz() -> None:
+    rt: RelTable = RelTable(
+        FrameSchema([
+            FrameField("id", dtype_int64(), False),
+            FrameField("v", dtype_float64(), False)
+        ]),
+        [series_ints("id", [10, 20, 30]), series_floats("v", [1.5, 2.5, 3.5])],
+        3
+    )
+
+    ipc_file: list[u8] = rel_to_arrow_ipc_file_bytes(rt)
+    ipc_stream: list[u8] = rel_to_arrow_ipc_stream_bytes(rt)
+    lim: ArrowIpcLimits = ArrowIpcLimits()
+    step: int = 0
+    while step < len(ipc_file) - 1:
+        trunc: list[u8] = ipc_file[0:step]
+        got_f: bool = False
+        try:
+            _b: RelTable = rel_from_arrow_ipc_file_bytes(trunc, lim)
+        except FormatError:
+            got_f = True
+        except ResourceLimitError:
+            got_f = True
+        nox.test.assert_true(got_f, "Arrow IPC file truncation at " + str(step) + " rejected")
+        step = step + 17
+
+    step2: int = 0
+    while step2 < len(ipc_stream) - 1:
+        trunc2: list[u8] = ipc_stream[0:step2]
+        got_s: bool = False
+        try:
+            _b2: RelTable = rel_from_arrow_ipc_stream_bytes(trunc2, lim)
+        except FormatError:
+            got_s = True
+        except ResourceLimitError:
+            got_s = True
+        nox.test.assert_true(got_s, "Arrow IPC stream truncation at " + str(step2) + " rejected")
+        step2 = step2 + 19
+
+    pq: list[u8] = encode_parquet_bytes(rt, ParquetWriteOptions())
+    plim: ParquetLimits = ParquetLimits()
+    pscan: ParquetScanOptions = ParquetScanOptions()
+    pstep: int = 0
+    while pstep < len(pq) - 1:
+        ptrunc: list[u8] = pq[0:pstep]
+        got_pq: bool = False
+        try:
+            _pr: ParquetReadResult = decode_parquet_bytes(ptrunc, pscan, plim)
+        except FormatError:
+            got_pq = True
+        except ResourceLimitError:
+            got_pq = True
+        except UnsupportedFeatureError:
+            got_pq = True
+        nox.test.assert_true(got_pq, "Parquet truncation at " + str(pstep) + " rejected")
+        pstep = pstep + 23
+
+    pare: list[u8] = [u8(80), u8(65), u8(82), u8(69), u8(0), u8(0), u8(0), u8(0), u8(80), u8(65), u8(82), u8(69)]
+    got_pare: bool = False
+    try:
+        _pr2: ParquetReadResult = decode_parquet_bytes(pare, pscan, plim)
+    except UnsupportedFeatureError:
+        got_pare = True
+    except FormatError:
+        got_pare = True
+    nox.test.assert_true(got_pare, "Encrypted Parquet PARE rejected")
+
+def test_budget_cancel_and_spill_cleanup_stress() -> None:
+    n: int = 5000
+    ids: list[int] = [0] * n
+    i: int = 0
+    while i < n:
+        ids[i] = i
+        i = i + 1
+    df: DataFrame = DataFrame(
+        FrameSchema([FrameField("id", dtype_int64(), False)]),
+        [series_ints("id", ids)],
+        n
+    )
+
+    tok: CancelToken = CancelToken()
+    tok.cancel("rc_stress_cancel")
+    opts: ExecutionOptions = ExecutionOptions(
+        1048576, 1048576, 100000, 1000000, 1048576, 1, 1024, 8388608, 0, True, False, "", True
+    )
+    qctx: QueryContext = QueryContext(opts, 1, tok)
+    got_cancel: bool = False
+    try:
+        _out: LazyCollectResult = lazy_frame(df).filter(expr_gt(col("id"), lit_int(10))).collect_with_options(opts, qctx)
+    except CancelledQueryError:
+        got_cancel = True
+    nox.test.assert_true(got_cancel, "CancelledQueryError raised cleanly")
+
+    tight_opts: ExecutionOptions = ExecutionOptions(
+        128, 0, 100000, 1000000, 128, 1, 1024, 1024, 0, True, False, "", True
+    )
+    got_budget: bool = False
+    try:
+        _out2: LazyCollectResult = lazy_frame(df).collect_with_options(tight_opts)
+    except BudgetExceededError:
+        got_budget = True
+    nox.test.assert_true(got_budget, "BudgetExceededError raised under 128B cap")
+
+    root: str = nox.tempfile.mkdtemp("atlas_rc_spill_")
+    cfg: SpillConfig = SpillConfig(root)
+    store: SpillStore = SpillStore(cfg)
+    store.cleanup()
+    nox.test.assert_true(not nox.fs.exists(store.query_dir), "SpillStore query_dir removed on cleanup")
+    nox.fs.remove_dir(root)
+
+test_x_compat_v1_2_surface()
+test_sql_fuzz_and_sqli_guards()
+test_arrow_and_parquet_truncation_fuzz()
+test_budget_cancel_and_spill_cleanup_stress()
+print("rc_stress_security_test passed")
