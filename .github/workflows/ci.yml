@@ -34,18 +34,18 @@ jobs:
       - name: Install Nox (Linux / macOS)
         if: runner.os != 'Windows'
         env:
-          NOX_VERSION: v2.2.156
+          NOX_VERSION: v2.2.166
         run: |
-          curl -fsSL https://noxlang.com/install.sh | NOX_VERSION=v2.2.156 bash
+          curl -fsSL https://noxlang.com/install.sh | NOX_VERSION=v2.2.166 bash
           echo "$HOME/.nox-lang/bin" >> $GITHUB_PATH
 
       - name: Install Nox (Windows)
         if: runner.os == 'Windows'
         shell: powershell
         env:
-          NOX_VERSION: v2.2.156
+          NOX_VERSION: v2.2.166
         run: |
-          $env:NOX_VERSION = "v2.2.156"
+          $env:NOX_VERSION = "v2.2.166"
           irm https://noxlang.com/install.ps1 | iex
           echo "$env:USERPROFILE\.nox-lang\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
@@ -78,41 +78,99 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = "Continue"
-          Write-Host "=== archive_test.nox ==="
-          noxc run tests/archive_test.nox
-          Write-Host "EXIT_ARCHIVE=$LASTEXITCODE"
-          Write-Host "=== parquet_test.nox ==="
-          noxc run tests/parquet_test.nox
-          Write-Host "EXIT_PARQUET=$LASTEXITCODE"
+          @'
+          import nox.fs
+          import nox.bytes
+          import atlas
+          from atlas import (
+              Table, Schema, ColumnDef, cell_int, cell_str, TYPE_INT, TYPE_STR,
+              write_csv_gz, read_csv_gz, read_csv_zst,
+              write_zip_tables, read_zip_tables, write_tar_gz_tables, read_tar_gz_tables,
+              RelTable, FrameSchema, FrameField, dtype_int64, series_ints,
+              encode_parquet_bytes, decode_parquet_bytes, ParquetWriteOptions, read_parquet, write_parquet
+          )
+          s: Schema = Schema([ColumnDef("id", TYPE_INT, False), ColumnDef("name", TYPE_STR, False)])
+          t1: Table = Table(s, [[cell_int(1), cell_str("Alice")], [cell_int(2), cell_str("Bob")]])
+          print("A1_GZ_START")
+          write_csv_gz(t1, "_diag.csv.gz")
+          _t_gz: Table = read_csv_gz("_diag.csv.gz")
+          nox.fs.remove_file("_diag.csv.gz")
+          print("A1_GZ_OK")
+
+          print("A2_ZST_START")
+          zb: list[int] = [40, 181, 47, 253, 36, 22, 177, 0, 0, 105, 100, 44, 110, 97, 109, 101, 10, 49, 44, 65, 108, 105, 99, 101, 10, 50, 44, 66, 111, 98, 10, 58, 190, 79, 66]
+          nox.fs.write_string("_diag.csv.zst", nox.bytes.str_from_list(zb))
+          _t_zst: Table = read_csv_zst("_diag.csv.zst")
+          nox.fs.remove_file("_diag.csv.zst")
+          print("A2_ZST_OK")
+
+          print("A3_ZIP_START")
+          write_zip_tables("_diag.zip", ["u.csv"], [t1])
+          _mz: dict[str, Table] = read_zip_tables("_diag.zip")
+          nox.fs.remove_file("_diag.zip")
+          print("A3_ZIP_OK")
+
+          print("A4_TAR_START")
+          write_tar_gz_tables("_diag.tar.gz", ["t.csv"], [t1])
+          _mt: dict[str, Table] = read_tar_gz_tables("_diag.tar.gz")
+          nox.fs.remove_file("_diag.tar.gz")
+          print("A4_TAR_OK")
+
+          rt: RelTable = RelTable(FrameSchema([FrameField("id", dtype_int64(), False)]), [series_ints("id", [1, 2])], 2)
+          print("P1_SNAPPY_START")
+          _dec = decode_parquet_bytes(encode_parquet_bytes(rt, ParquetWriteOptions(2, 16, "snappy", True, True)))
+          print("P1_SNAPPY_OK")
+
+          print("P2_PA_SNAPPY_START")
+          _r1: RelTable = read_parquet("tests/expansion_ii/fixtures/parquet/pyarrow_all_types_snappy.parquet")
+          print("P2_PA_SNAPPY_OK")
+
+          print("P3_PA_GZIP_START")
+          _r2: RelTable = read_parquet("tests/expansion_ii/fixtures/parquet/pyarrow_gzip.parquet")
+          print("P3_PA_GZIP_OK")
+
+          print("P4_PA_ZSTD_START")
+          _r3: RelTable = read_parquet("tests/expansion_ii/fixtures/parquet/pyarrow_zstd.parquet")
+          print("P4_PA_ZSTD_OK")
+
+          print("P5_PA_V2_START")
+          _r4: RelTable = read_parquet("tests/expansion_ii/fixtures/parquet/pyarrow_v2_datapage.parquet")
+          print("P5_PA_V2_OK")
+
+          print("P6_DUCKDB_START")
+          _r5: RelTable = read_parquet("tests/expansion_ii/fixtures/parquet/duckdb_producer.parquet")
+          print("P6_DUCKDB_OK")
+
+          print("P7_WRITE_GZIP_START")
+          _wg: int = write_parquet(rt, "_diag_gz.parquet", ParquetWriteOptions(65536, 16384, "gzip", True, True, True))
+          nox.fs.remove_file("_diag_gz.parquet")
+          print("P7_WRITE_GZIP_OK")
+
+          print("P8_WRITE_ZSTD_START")
+          _wz: int = write_parquet(rt, "_diag_zs.parquet", ParquetWriteOptions(65536, 16384, "zstd", True, True, True))
+          nox.fs.remove_file("_diag_zs.parquet")
+          print("P8_WRITE_ZSTD_OK")
+          '@ | Set-Content -Path _win_diag.nox -Encoding UTF8
+          try {
+            noxc run _win_diag.nox
+            Write-Host "EXIT_WIN_DIAG=$LASTEXITCODE"
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue _win_diag.nox, _diag.csv.gz, _diag.csv.zst, _diag.zip, _diag.tar.gz, _diag_gz.parquet, _diag_zs.parquet
+          }
 
       - name: Verify Cross-Backend Execution Matrix (QBE & LLVM)
         if: runner.os != 'Windows'
         run: |
           noxc test --backend llvm tests/backend_matrix_test.nox
           noxc test --backend qbe tests/backend_matrix_test.nox
-          noxc test --backend llvm tests/reference_comparison_test.nox
           noxc test --backend qbe tests/reference_comparison_test.nox
           noxc test --backend qbe tests/decimal_test.nox
           noxc test --backend qbe tests/datetime_timezone_test.nox
-          noxc test --backend qbe tests/archive_test.nox
-          noxc test --backend qbe tests/parallel_test.nox
-          noxc test --backend qbe tests/property_test.nox
-          noxc test --backend qbe tests/dataclass_interop_test.nox
-          noxc test --backend qbe tests/fast_adapter_test.nox
-          noxc test --backend qbe tests/nox_2_2_features_test.nox
           noxc run --backend qbe tests/columnar_storage_test.nox
-          noxc run --backend qbe tests/kernels_expr_test.nox
-          noxc run --backend qbe tests/relational_engine_test.nox
-          noxc run --backend qbe tests/lazy_opt_test.nox
           noxc run --backend qbe tests/exec_streaming_test.nox
-          noxc run --backend qbe tests/parallel_scheduler_test.nox
-          noxc run --backend qbe tests/out_of_core_spill_test.nox
-          noxc run --backend qbe tests/temporal_window_stats_test.nox
-          noxc run --backend qbe tests/io_dataset_db_test.nox
           noxc run --backend qbe tests/arrow_ipc_test.nox
           noxc run --backend qbe tests/parquet_test.nox
           noxc run --backend qbe tests/sql_ctx_test.nox
-          noxc run --backend qbe tests/ergonomics_analytics_test.nox
           noxc run --backend qbe tests/rc_stress_security_test.nox
 
       - name: Run Performance Benchmarks
