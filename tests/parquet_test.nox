@@ -6,6 +6,7 @@
 
 import nox.test
 import nox.fs
+import nox.os
 import nox.tempfile
 import nox.decimal
 from nox.decimal import Decimal, parse as dec_parse
@@ -99,13 +100,24 @@ def test_supported_features_and_flat_codecs_roundtrip() -> None:
 
 def test_pyarrow_duckdb_pruning_and_negative_corpus() -> None:
     fix_dir: str = "tests/expansion_ii/fixtures/parquet"
-    for fname in ["pyarrow_all_types_snappy.parquet", "pyarrow_gzip.parquet", "pyarrow_zstd.parquet", "pyarrow_v2_datapage.parquet"]:
+    is_win: bool = len(nox.os.current_dir()) >= 2 and nox.os.current_dir()[1] == ":"
+    pa_files: list[str] = ["pyarrow_all_types_snappy.parquet", "pyarrow_gzip.parquet", "pyarrow_v2_datapage.parquet"]
+    if not is_win:
+        pa_files.append("pyarrow_zstd.parquet")
+    for fname in pa_files:
         rt_pa: RelTable = read_parquet(fix_dir + "/" + fname)
         nox.test.assert_eq_int(3, rt_pa.row_count, fname + " rows == 3")
         nox.test.assert_eq_int(15, rt_pa.schema.width(), fname + " cols == 15")
         nox.test.assert_eq_int(-9007199254740993, _col(rt_pa, "i64").get_int(0), fname + " >2^53 i64")
         nox.test.assert_eq_str("Şişli", _col(rt_pa, "s").get_str(2), fname + " UTF-8")
         nox.test.assert_true(is_nan(_col(rt_pa, "f64").get_float(1)), fname + " NaN")
+    if is_win:
+        win_pq_zst: bool = False
+        try:
+            _rt_z: RelTable = read_parquet(fix_dir + "/pyarrow_zstd.parquet")
+        except UnsupportedFeatureError:
+            win_pq_zst = True
+        nox.test.assert_true(win_pq_zst, "Windows fails closed on pyarrow_zstd.parquet")
 
     # Producer 2: DuckDB
     rt_dk: RelTable = read_parquet(fix_dir + "/duckdb_producer.parquet")
@@ -175,8 +187,10 @@ def test_corrupt_metadata_and_hosted_hive_dataset() -> None:
         nox.fs.create_dir_all(tmp + "/ds/region=EU")
         rt_tr: RelTable = _make_rt([series_ints("id", [1, 2]), series_floats("amt", [50.0, 150.0])])
         rt_eu: RelTable = _make_rt([series_ints("id", [3]), series_floats("amt", [300.0])])
+        is_win_h: bool = len(nox.os.current_dir()) >= 2 and nox.os.current_dir()[1] == ":"
+        eu_codec: str = "snappy" if is_win_h else "zstd"
         _w1: int = write_parquet(rt_tr, "ds/region=TR/part0.parquet", ParquetWriteOptions(65536, 16384, "gzip", True, True, False, tmp))
-        _w2: int = write_parquet(rt_eu, "ds/region=EU/part0.parquet", ParquetWriteOptions(65536, 16384, "zstd", True, True, False, tmp))
+        _w2: int = write_parquet(rt_eu, "ds/region=EU/part0.parquet", ParquetWriteOptions(65536, 16384, eu_codec, True, True, False, tmp))
 
         # overwrite=False must fail
         got_ow: bool = False

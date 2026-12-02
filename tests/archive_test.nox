@@ -2,6 +2,7 @@
 
 import nox.test
 import nox.fs
+import nox.os
 import nox.bytes
 import errors
 from errors import CsvImportError, AtlasError
@@ -51,15 +52,24 @@ finally:
         nox.fs.remove_file(gz_json)
 
 # 2. Portable Zstd decompression test (.zst payload: "id,name\n1,Alice\n2,Bob\n")
+is_win: bool = len(nox.os.current_dir()) >= 2 and nox.os.current_dir()[1] == ":"
 zst_bytes: list[int] = [40, 181, 47, 253, 36, 22, 177, 0, 0, 105, 100, 44, 110, 97, 109, 101, 10, 49, 44, 65, 108, 105, 99, 101, 10, 50, 44, 66, 111, 98, 10, 58, 190, 79, 66]
 zst_raw: str = nox.bytes.str_from_list(zst_bytes)
 zst_file: str = "temp_archive_data.csv.zst"
 try:
     nox.fs.write_string(zst_file, zst_raw)
-    t_zst: Table = read_csv_zst(zst_file)
-    nox.test.assert_eq_int(t_zst.row_count(), 2, "zst csv row_count")
-    nox.test.assert_eq_str(t_zst.row(0)[1].as_str(), "Alice", "zst csv row 0")
-    nox.test.assert_eq_str(t_zst.row(1)[1].as_str(), "Bob", "zst csv row 1")
+    if is_win:
+        win_zst_err: bool = False
+        try:
+            _t_zst_w: Table = read_csv_zst(zst_file)
+        except CsvImportError:
+            win_zst_err = True
+        nox.test.assert_true(win_zst_err, "Windows fails closed on zst with CsvImportError")
+    else:
+        t_zst: Table = read_csv_zst(zst_file)
+        nox.test.assert_eq_int(t_zst.row_count(), 2, "zst csv row_count")
+        nox.test.assert_eq_str(t_zst.row(0)[1].as_str(), "Alice", "zst csv row 0")
+        nox.test.assert_eq_str(t_zst.row(1)[1].as_str(), "Bob", "zst csv row 1")
 finally:
     if nox.fs.exists(zst_file):
         nox.fs.remove_file(zst_file)

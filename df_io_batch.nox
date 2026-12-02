@@ -15,6 +15,7 @@ __all__: list[str] = [
 
 import nox.fs
 from nox.fs import FileReader, FileWriter, FsError
+import nox.os
 import nox.path
 from nox.path import PathError
 import nox.bytes
@@ -137,6 +138,8 @@ def read_compressed_bounded(
         except GzipError as ge:
             raise FormatError("gzip decompression failed for '" + path + "': " + str(ge)) from ge
     else:
+        if len(nox.os.current_dir()) >= 2 and nox.os.current_dir()[1] == ":":
+            raise CsvImportError("zstd decompression is unsupported on Windows due to upstream nox.zstd stack overflow (noxc <= v2.2.166)")
         try:
             out_str = nox.zstd.decompress(raw_str)
             dec_len_z: int = nox.strings.byte_len(out_str)

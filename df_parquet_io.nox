@@ -10,6 +10,7 @@ __all__: list[str] = [
 
 import nox.fs
 from nox.fs import FileWriter, FsError
+import nox.os
 import nox.bytes
 import nox.gzip
 import nox.zstd
@@ -45,6 +46,10 @@ def _ints_to_u8(src: list[int]) -> list[u8]:
         i = i + 1
     return out
 
+def _is_windows_host() -> bool:
+    cwd: str = nox.os.current_dir()
+    return len(cwd) >= 2 and cwd[1] == ":"
+
 def _ext_decompress(codec: int, comp: list[u8], expected_uncomp: int) -> list[u8]:
     if codec == 2:
         # GZIP
@@ -52,6 +57,8 @@ def _ext_decompress(codec: int, comp: list[u8], expected_uncomp: int) -> list[u8
         return _ints_to_u8(dec_ints)
     if codec == 6:
         # ZSTD
+        if _is_windows_host():
+            raise UnsupportedFeatureError("Parquet ZSTD codec is unsupported on Windows due to upstream nox.zstd stack overflow (noxc <= v2.2.166)")
         raw_s: str = nox.bytes.str_from_list(_u8_to_ints(comp))
         dec_s: str = nox.zstd.decompress(raw_s)
         return _ints_to_u8(nox.bytes.list_from_str(dec_s))
@@ -62,6 +69,8 @@ def _ext_compress(codec: int, raw: list[u8]) -> list[u8]:
         comp_ints: list[int] = nox.gzip.compress_bytes(_u8_to_ints(raw))
         return _ints_to_u8(comp_ints)
     if codec == 6:
+        if _is_windows_host():
+            raise UnsupportedFeatureError("Parquet ZSTD codec is unsupported on Windows due to upstream nox.zstd stack overflow (noxc <= v2.2.166)")
         raw_s: str = nox.bytes.str_from_list(_u8_to_ints(raw))
         comp_s: str = nox.zstd.compress(raw_s, 3)
         return _ints_to_u8(nox.bytes.list_from_str(comp_s))

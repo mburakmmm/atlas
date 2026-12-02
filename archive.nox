@@ -13,6 +13,7 @@ __all__: list[str] = [
 ]
 
 import nox.fs
+import nox.os
 import nox.path
 from nox.path import PathError
 import nox.bytes
@@ -146,7 +147,13 @@ def write_json_gz_safe(t: Table, base_dir: str, rel_path: str, atomic: bool = Tr
 # Portable Zstd decompression (.zst) — uses pure-Zig nox.zstd.decompress
 # ---------------------------------------------------------------------------
 
+def _is_windows_host() -> bool:
+    cwd: str = nox.os.current_dir()
+    return len(cwd) >= 2 and cwd[1] == ":"
+
 def decompress_zst_text(raw_zst: str) -> str:
+    if _is_windows_host():
+        raise CsvImportError("zstd decompression is unsupported on Windows due to upstream nox.zstd stack overflow (noxc <= v2.2.166)")
     try:
         return nox.zstd.decompress(raw_zst)
     except ZstdError as ze:
