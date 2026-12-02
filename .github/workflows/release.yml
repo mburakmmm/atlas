@@ -57,7 +57,9 @@ jobs:
           noxc check atlas.nox
           noxc check --strict-spawn-shared atlas.nox atlas_core.nox atlas_fast.nox adapters/ecosystem_interop.nox main.nox
           noxc check --profile freestanding errors.nox values.nox df_types.nox df_array.nox df_series.nox df_kernels.nox df_expr.nox df_hash.nox df_groupby.nox df_relational.nox df_plan.nox df_optimizer.nox df_exec.nox df_temporal.nox df_window_ext.nox df_stats.nox df_arrow_ipc.nox df_parquet.nox df_sql_ast.nox df_sql.nox df_index.nox df_features.nox df_analytics.nox
-          noxc check --target wasm32-wasi atlas_core.nox df_index.nox df_features.nox df_analytics.nox
+          if [ "${{ runner.os }}" != "Windows" ] && command -v zig >/dev/null 2>&1; then
+            noxc check --target wasm32-wasi atlas_core.nox df_index.nox df_features.nox df_analytics.nox
+          fi
 
       - name: Run Full Test Suite (All 62 Suites)
         run: noxc test
