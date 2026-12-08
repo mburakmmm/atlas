@@ -42,7 +42,8 @@ from df_types import (
 import df_array
 from df_array import (
     ColChunk, ChunkedArray, IntColumnBuilder, FloatColumnBuilder, BoolColumnBuilder,
-    Utf8ColumnBuilder, DecimalColumnBuilder, default_chunk_rows, chunk_from_ints, chunk_from_floats
+    Utf8ColumnBuilder, DecimalColumnBuilder, default_chunk_rows, chunk_from_ints, chunk_from_floats,
+    popcount64, mask_tail_bits
 )
 import df_series
 from df_series import Series, series_from_chunked, series_all_null, series_ints, series_floats, series_bools
@@ -742,64 +743,467 @@ def _empty_u8_k() -> list[u8]:
 def _empty_dec_k() -> list[Decimal]:
     return []
 
+def _chunks_same_layout_k(ca: ChunkedArray, cb: ChunkedArray) -> bool:
+    nc: int = ca.num_chunks()
+    if nc != cb.num_chunks():
+        return False
+    ci: int = 0
+    while ci < nc:
+        if ca.chunk(ci).len() != cb.chunk(ci).len():
+            return False
+        ci = ci + 1
+    return True
+
+def _cmp_int_scalar_chunk(op: str, raw: list[int], clen: int, sv: int) -> list[int]:
+    nw: int = (clen + 63) // 64
+    words: list[int] = [0] * nw
+    wi: int = 0
+    if op == "gt":
+        while wi < nw:
+            base: int = wi * 64
+            lim: int = clen - base
+            if lim > 64:
+                lim = 64
+            w: int = 0
+            b: int = 0
+            while b < lim:
+                if raw[base + b] > sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "gte":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if raw[base + b] >= sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "lt":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if raw[base + b] < sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "lte":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if raw[base + b] <= sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "eq":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if raw[base + b] == sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    else:
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if raw[base + b] != sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    return words
+
+def _cmp_float_scalar_chunk(op: str, raw: list[float], clen: int, sv: float) -> list[int]:
+    nw: int = (clen + 63) // 64
+    words: list[int] = [0] * nw
+    wi: int = 0
+    if op == "gt":
+        while wi < nw:
+            base: int = wi * 64
+            lim: int = clen - base
+            if lim > 64:
+                lim = 64
+            w: int = 0
+            b: int = 0
+            while b < lim:
+                if raw[base + b] > sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "gte":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if raw[base + b] >= sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "lt":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if raw[base + b] < sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "lte":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if raw[base + b] <= sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "eq":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if raw[base + b] == sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    else:
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if raw[base + b] != sv:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    return words
+
+def _cmp_int_col_chunk(op: str, ra: list[int], rb: list[int], clen: int) -> list[int]:
+    nw: int = (clen + 63) // 64
+    words: list[int] = [0] * nw
+    wi: int = 0
+    if op == "gt":
+        while wi < nw:
+            base: int = wi * 64
+            lim: int = clen - base
+            if lim > 64:
+                lim = 64
+            w: int = 0
+            b: int = 0
+            while b < lim:
+                if ra[base + b] > rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "gte":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if ra[base + b] >= rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "lt":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if ra[base + b] < rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "lte":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if ra[base + b] <= rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "eq":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if ra[base + b] == rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    else:
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if ra[base + b] != rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    return words
+
+def _cmp_float_col_chunk(op: str, ra: list[float], rb: list[float], clen: int) -> list[int]:
+    nw: int = (clen + 63) // 64
+    words: list[int] = [0] * nw
+    wi: int = 0
+    if op == "gt":
+        while wi < nw:
+            base: int = wi * 64
+            lim: int = clen - base
+            if lim > 64:
+                lim = 64
+            w: int = 0
+            b: int = 0
+            while b < lim:
+                if ra[base + b] > rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "gte":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if ra[base + b] >= rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "lt":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if ra[base + b] < rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "lte":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if ra[base + b] <= rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    elif op == "eq":
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if ra[base + b] == rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    else:
+        while wi < nw:
+            base = wi * 64
+            lim = clen - base
+            if lim > 64:
+                lim = 64
+            w = 0
+            b = 0
+            while b < lim:
+                if ra[base + b] != rb[base + b]:
+                    w = w | (1 << b)
+                b = b + 1
+            words[wi] = w
+            wi = wi + 1
+    return words
+
+def _is_valid_cmp_op(op: str) -> bool:
+    return op == "gt" or op == "gte" or op == "lt" or op == "lte" or op == "eq" or op == "neq"
+
 def kernel_compare(op: str, a: Series, b: Series) -> Series:
     n: int = _broadcast_check(a.len(), b.len(), "compare(" + op + ")")
     da: DType = a.dtype()
     db: DType = b.dtype()
-    if n > 0 and b.len() == 1 and b.null_count() == 0 and a.null_count() == 0 and _is_int_family(da) and _is_int_family(db):
-        sv: int = b.get_int(0)
-        ca: ChunkedArray = a.chunked()
-        nc: int = ca.num_chunks()
-        out_chunks: list[ColChunk] = []
-        ci: int = 0
-        while ci < nc:
-            ck: ColChunk = ca.chunk(ci)
-            clen: int = ck.len()
-            raw: list[int] = ck.raw_ints_unsafe()
-            nw: int = (clen + 63) // 64
-            words: list[int] = [0] * nw
-            i: int = 0
-            if op == "gt":
-                while i < clen:
-                    if raw[i] > sv:
-                        words[i // 64] = words[i // 64] | (1 << (i % 64))
-                    i = i + 1
-            elif op == "gte":
-                while i < clen:
-                    if raw[i] >= sv:
-                        words[i // 64] = words[i // 64] | (1 << (i % 64))
-                    i = i + 1
-            elif op == "lt":
-                while i < clen:
-                    if raw[i] < sv:
-                        words[i // 64] = words[i // 64] | (1 << (i % 64))
-                    i = i + 1
-            elif op == "lte":
-                while i < clen:
-                    if raw[i] <= sv:
-                        words[i // 64] = words[i // 64] | (1 << (i % 64))
-                    i = i + 1
-            elif op == "eq":
-                while i < clen:
-                    if raw[i] == sv:
-                        words[i // 64] = words[i // 64] | (1 << (i % 64))
-                    i = i + 1
-            elif op == "neq":
-                while i < clen:
-                    if raw[i] != sv:
-                        words[i // 64] = words[i // 64] | (1 << (i % 64))
-                    i = i + 1
-            else:
-                return scalar_oracle_compare(op, a, b)
-            out_chunks.append(ColChunk(dtype_bool(), clen, bitmap_all_valid(clen), words, _empty_u64_k(), [], [], _empty_u8_k(), _empty_dec_k(), []))
-            ci = ci + 1
-        return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), out_chunks))
+    if n > 0 and a.null_count() == 0 and b.null_count() == 0 and _is_valid_cmp_op(op):
+        if b.len() == 1:
+            if _is_int_family(da) and _is_int_family(db):
+                sv: int = b.get_int(0)
+                ca: ChunkedArray = a.chunked()
+                nc: int = ca.num_chunks()
+                out_chunks: list[ColChunk] = []
+                ci: int = 0
+                while ci < nc:
+                    ck: ColChunk = ca.chunk(ci)
+                    clen: int = ck.len()
+                    words: list[int] = _cmp_int_scalar_chunk(op, ck.raw_ints_unsafe(), clen, sv)
+                    out_chunks.append(ColChunk(dtype_bool(), clen, bitmap_all_valid(clen), words, _empty_u64_k(), [], [], _empty_u8_k(), _empty_dec_k(), []))
+                    ci = ci + 1
+                return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), out_chunks))
+            if da.id_code() == 11 and db.id_code() == 11:
+                sv_f: float = b.get_float(0)
+                ca_f: ChunkedArray = a.chunked()
+                nc_f: int = ca_f.num_chunks()
+                out_chunks_f: list[ColChunk] = []
+                ci_f: int = 0
+                while ci_f < nc_f:
+                    ck_f: ColChunk = ca_f.chunk(ci_f)
+                    clen_f: int = ck_f.len()
+                    words_f: list[int] = _cmp_float_scalar_chunk(op, ck_f.raw_floats_unsafe(), clen_f, sv_f)
+                    out_chunks_f.append(ColChunk(dtype_bool(), clen_f, bitmap_all_valid(clen_f), words_f, _empty_u64_k(), [], [], _empty_u8_k(), _empty_dec_k(), []))
+                    ci_f = ci_f + 1
+                return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), out_chunks_f))
+        elif a.len() == b.len():
+            ca2: ChunkedArray = a.chunked()
+            cb2: ChunkedArray = b.chunked()
+            if _chunks_same_layout_k(ca2, cb2):
+                nc2: int = ca2.num_chunks()
+                if _is_int_family(da) and _is_int_family(db):
+                    out_ci2: list[ColChunk] = []
+                    ci2: int = 0
+                    while ci2 < nc2:
+                        cka2: ColChunk = ca2.chunk(ci2)
+                        ckb2: ColChunk = cb2.chunk(ci2)
+                        clen2: int = cka2.len()
+                        words2: list[int] = _cmp_int_col_chunk(op, cka2.raw_ints_unsafe(), ckb2.raw_ints_unsafe(), clen2)
+                        out_ci2.append(ColChunk(dtype_bool(), clen2, bitmap_all_valid(clen2), words2, _empty_u64_k(), [], [], _empty_u8_k(), _empty_dec_k(), []))
+                        ci2 = ci2 + 1
+                    return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), out_ci2))
+                if da.id_code() == 11 and db.id_code() == 11:
+                    out_cf2: list[ColChunk] = []
+                    cf2: int = 0
+                    while cf2 < nc2:
+                        ckaf2: ColChunk = ca2.chunk(cf2)
+                        ckbf2: ColChunk = cb2.chunk(cf2)
+                        clenf2: int = ckaf2.len()
+                        wordsf2: list[int] = _cmp_float_col_chunk(op, ckaf2.raw_floats_unsafe(), ckbf2.raw_floats_unsafe(), clenf2)
+                        out_cf2.append(ColChunk(dtype_bool(), clenf2, bitmap_all_valid(clenf2), wordsf2, _empty_u64_k(), [], [], _empty_u8_k(), _empty_dec_k(), []))
+                        cf2 = cf2 + 1
+                    return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), out_cf2))
     return scalar_oracle_compare(op, a, b)
 
 def kernel_kleene_and(a: Series, b: Series) -> Series:
     if a.dtype().id_code() != 1 or b.dtype().id_code() != 1:
         raise DTypeError("kleene_and requires Bool Series")
     n: int = _broadcast_check(a.len(), b.len(), "kleene_and")
+    if n > 0 and a.len() == b.len() and a.null_count() == 0 and b.null_count() == 0:
+        ca: ChunkedArray = a.chunked()
+        cb: ChunkedArray = b.chunked()
+        if _chunks_same_layout_k(ca, cb):
+            nc: int = ca.num_chunks()
+            out_chunks: list[ColChunk] = []
+            ci: int = 0
+            while ci < nc:
+                cka: ColChunk = ca.chunk(ci)
+                ckb: ColChunk = cb.chunk(ci)
+                clen: int = cka.len()
+                wa: list[int] = cka.raw_ints_unsafe()
+                wb: list[int] = ckb.raw_ints_unsafe()
+                nw: int = len(wa)
+                words: list[int] = [0] * nw
+                wi: int = 0
+                while wi < nw:
+                    words[wi] = wa[wi] & wb[wi]
+                    wi = wi + 1
+                out_chunks.append(ColChunk(dtype_bool(), clen, bitmap_all_valid(clen), words, _empty_u64_k(), [], [], _empty_u8_k(), _empty_dec_k(), []))
+                ci = ci + 1
+            return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), out_chunks))
     bb: BoolColumnBuilder = BoolColumnBuilder(n)
     i: int = 0
     while i < n:
@@ -822,6 +1226,28 @@ def kernel_kleene_or(a: Series, b: Series) -> Series:
     if a.dtype().id_code() != 1 or b.dtype().id_code() != 1:
         raise DTypeError("kleene_or requires Bool Series")
     n: int = _broadcast_check(a.len(), b.len(), "kleene_or")
+    if n > 0 and a.len() == b.len() and a.null_count() == 0 and b.null_count() == 0:
+        ca: ChunkedArray = a.chunked()
+        cb: ChunkedArray = b.chunked()
+        if _chunks_same_layout_k(ca, cb):
+            nc: int = ca.num_chunks()
+            out_chunks: list[ColChunk] = []
+            ci: int = 0
+            while ci < nc:
+                cka: ColChunk = ca.chunk(ci)
+                ckb: ColChunk = cb.chunk(ci)
+                clen: int = cka.len()
+                wa: list[int] = cka.raw_ints_unsafe()
+                wb: list[int] = ckb.raw_ints_unsafe()
+                nw: int = len(wa)
+                words: list[int] = [0] * nw
+                wi: int = 0
+                while wi < nw:
+                    words[wi] = wa[wi] | wb[wi]
+                    wi = wi + 1
+                out_chunks.append(ColChunk(dtype_bool(), clen, bitmap_all_valid(clen), words, _empty_u64_k(), [], [], _empty_u8_k(), _empty_dec_k(), []))
+                ci = ci + 1
+            return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), out_chunks))
     bb: BoolColumnBuilder = BoolColumnBuilder(n)
     i: int = 0
     while i < n:
@@ -844,6 +1270,28 @@ def kernel_kleene_not(a: Series) -> Series:
     if a.dtype().id_code() != 1:
         raise DTypeError("kleene_not requires Bool Series")
     n: int = a.len()
+    if n > 0 and a.null_count() == 0:
+        ca: ChunkedArray = a.chunked()
+        nc: int = ca.num_chunks()
+        out_chunks: list[ColChunk] = []
+        ci: int = 0
+        while ci < nc:
+            ck: ColChunk = ca.chunk(ci)
+            clen: int = ck.len()
+            wa: list[int] = ck.raw_ints_unsafe()
+            nw: int = len(wa)
+            words: list[int] = [0] * nw
+            wi: int = 0
+            while wi < nw:
+                words[wi] = (-1) ^ wa[wi]
+                wi = wi + 1
+            if nw > 0:
+                rem: int = clen % 64
+                if rem != 0:
+                    words[nw - 1] = mask_tail_bits(words[nw - 1], rem)
+            out_chunks.append(ColChunk(dtype_bool(), clen, bitmap_all_valid(clen), words, _empty_u64_k(), [], [], _empty_u8_k(), _empty_dec_k(), []))
+            ci = ci + 1
+        return series_from_chunked(a.name(), ChunkedArray(dtype_bool(), out_chunks))
     bb: BoolColumnBuilder = BoolColumnBuilder(n)
     i: int = 0
     while i < n:
@@ -1778,9 +2226,87 @@ def mask_to_selection_indices(mask: Series) -> list[int]:
     """Filter strictly keeps True rows (Null and False excluded under 3VL)."""
     if mask.dtype().id_code() != 1:
         raise DTypeError("filter mask must be Bool Series, got: " + mask.dtype().name())
-    indices: list[int] = []
     ca: ChunkedArray = mask.chunked()
     nc: int = ca.num_chunks()
+    if mask.null_count() == 0:
+        total_true: int = 0
+        ci0: int = 0
+        while ci0 < nc:
+            ck0: ColChunk = ca.chunk(ci0)
+            clen0: int = ck0.len()
+            words0: list[int] = ck0.raw_ints_unsafe()
+            nw0: int = len(words0)
+            rem0: int = clen0 % 64
+            wi0: int = 0
+            while wi0 < nw0:
+                w0: int = words0[wi0]
+                if wi0 == nw0 - 1 and rem0 != 0:
+                    w0 = mask_tail_bits(w0, rem0)
+                total_true = total_true + popcount64(w0)
+                wi0 = wi0 + 1
+            ci0 = ci0 + 1
+        if total_true == 0:
+            return []
+        indices_fast: list[int] = [0] * total_true
+        out_p: int = 0
+        base_f: int = 0
+        ci1: int = 0
+        while ci1 < nc:
+            ck1: ColChunk = ca.chunk(ci1)
+            clen1: int = ck1.len()
+            words1: list[int] = ck1.raw_ints_unsafe()
+            nw1: int = len(words1)
+            rem1: int = clen1 % 64
+            wi1: int = 0
+            while wi1 < nw1:
+                w1: int = words1[wi1]
+                if wi1 == nw1 - 1 and rem1 != 0:
+                    w1 = mask_tail_bits(w1, rem1)
+                if w1 != 0:
+                    w_base1: int = base_f + (wi1 * 64)
+                    if w1 == -1:
+                        b_full: int = 0
+                        while b_full < 64:
+                            indices_fast[out_p] = w_base1 + b_full
+                            out_p = out_p + 1
+                            b_full = b_full + 1
+                    else:
+                        limit_b1: int = clen1 - (wi1 * 64)
+                        if limit_b1 > 64:
+                            limit_b1 = 64
+                        by1: int = 0
+                        while by1 < 8 and (by1 * 8) < limit_b1:
+                            bbase1: int = by1 * 8
+                            bval1: int = (w1 >> bbase1) & 255
+                            if bval1 != 0:
+                                src_b1: int = w_base1 + bbase1
+                                if bval1 == 255 and bbase1 + 8 <= limit_b1:
+                                    indices_fast[out_p] = src_b1
+                                    indices_fast[out_p + 1] = src_b1 + 1
+                                    indices_fast[out_p + 2] = src_b1 + 2
+                                    indices_fast[out_p + 3] = src_b1 + 3
+                                    indices_fast[out_p + 4] = src_b1 + 4
+                                    indices_fast[out_p + 5] = src_b1 + 5
+                                    indices_fast[out_p + 6] = src_b1 + 6
+                                    indices_fast[out_p + 7] = src_b1 + 7
+                                    out_p = out_p + 8
+                                else:
+                                    sub_lim1: int = limit_b1 - bbase1
+                                    if sub_lim1 > 8:
+                                        sub_lim1 = 8
+                                    b1: int = 0
+                                    while b1 < sub_lim1:
+                                        if ((bval1 >> b1) & 1) == 1:
+                                            indices_fast[out_p] = src_b1 + b1
+                                            out_p = out_p + 1
+                                        b1 = b1 + 1
+                            by1 = by1 + 1
+                wi1 = wi1 + 1
+            base_f = base_f + clen1
+            ci1 = ci1 + 1
+        return indices_fast
+
+    indices: list[int] = []
     base: int = 0
     ci: int = 0
     while ci < nc:
@@ -1818,6 +2344,9 @@ def mask_to_selection_indices(mask: Series) -> list[int]:
 def series_filter_mask(s: Series, mask: Series) -> Series:
     if s.len() != mask.len():
         raise ShapeError("series_filter_mask length mismatch: " + str(s.len()) + " vs " + str(mask.len()))
+    fast_ca: ChunkedArray | None = s.chunked().try_filter_by_bool_mask(mask.chunked())
+    if fast_ca is not None:
+        return series_from_chunked(s.name(), fast_ca)
     return s.take(mask_to_selection_indices(mask))
 
 def _compare_series_row(cols: list[Series], asc_flags: list[bool], nulls_first: bool, r1: int, r2: int) -> int:

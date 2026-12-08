@@ -22,7 +22,7 @@ from df_types import (
 import df_series
 from df_series import Series
 import df_kernels
-from df_kernels import mask_to_selection_indices, stable_sort_indices_multi
+from df_kernels import mask_to_selection_indices, stable_sort_indices_multi, series_filter_mask
 import df_expr
 from df_expr import (
     ColExpr, BoundExpr, EvalResult, UdfSpec, bind_expr, eval_expr_columns,
@@ -1248,6 +1248,9 @@ def _take_table_cols(cols: list[Series], idx: list[int]) -> list[Series]:
 
 def _rel_filter(rt: RelTable, pred: ColExpr) -> RelTable:
     mask: Series = eval_expr_columns(pred, rt.schema, rt.cols, rt.row_count, False)
+    if len(rt.cols) == 1 and mask.len() == rt.row_count:
+        fs_col: Series = series_filter_mask(rt.cols[0], mask)
+        return RelTable(rt.schema, [fs_col], fs_col.len())
     idx: list[int] = mask_to_selection_indices(mask)
     return RelTable(rt.schema, _take_table_cols(rt.cols, idx), len(idx))
 

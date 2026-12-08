@@ -18,7 +18,7 @@ import nox.strings
 import errors
 from errors import DTypeError, SchemaError, ColumnNotFoundError, ShapeError, AggregationError, ResourceLimitError, UnsupportedFeatureError, SortError
 import values
-from values import is_nan, float_nan, checked_add_int64
+from values import is_nan, float_nan, checked_add_int64, INT64_MAX
 import df_types
 from df_types import (
     DType, FrameField, FrameSchema, NullBitmap, NullBitmapBuilder,
@@ -181,6 +181,13 @@ def _check_all_valid_row(cols: list[Series], row: int) -> bool:
         i = i + 1
     return True
 
+def _can_dense_join_range(has_valid: bool, min_v: int, max_v: int) -> bool:
+    if not has_valid:
+        return False
+    if min_v <= INT64_MAX - 262144:
+        return max_v <= min_v + 262143
+    return (max_v - min_v) <= 262143
+
 def _rel_join_single_int_fast(
     left: RelTable,
     right: RelTable,
@@ -194,25 +201,285 @@ def _rel_join_single_int_fast(
     validate: str,
     max_output_rows: int
 ) -> RelTable:
-    r_map: dict[int, list[int]] = {}
     r_null_rows: list[int] = []
     check_r_uniq: bool = (validate == "one_to_one" or validate == "many_to_one")
     check_l_uniq: bool = (validate == "one_to_one" or validate == "one_to_many")
     track_r_matched: bool = (how == "right" or how == "full")
     r_matched: list[bool] = [False] * right.row_count if track_r_matched else []
+    is_semi_anti: bool = (how == "semi" or how == "anti")
 
     r_ca: ChunkedArray = r_key.chunked()
     r_nc: int = r_ca.num_chunks()
-    r_base: int = 0
-    rci: int = 0
-    while rci < r_nc:
+    r_starts: list[int] = [0] * r_nc
+    r_pos: int = 0
+    rci0: int = 0
+    has_r_valid: bool = False
+    min_r: int = 0
+    max_r: int = 0
+    while rci0 < r_nc:
+        sch: ColChunk = r_ca.chunk(rci0)
+        slen: int = sch.len()
+        r_starts[rci0] = r_pos
+        r_pos = r_pos + slen
+        sints: list[int] = sch.raw_ints_unsafe()
+        if sch.null_count() == 0:
+            sloc: int = 0
+            if not has_r_valid and slen > 0:
+                min_r = sints[0]
+                max_r = sints[0]
+                has_r_valid = True
+                sloc = 1
+            while sloc < slen:
+                sv: int = sints[sloc]
+                if sv < min_r:
+                    min_r = sv
+                elif sv > max_r:
+                    max_r = sv
+                sloc = sloc + 1
+        else:
+            sbm: NullBitmap = sch.validity()
+            sloc2: int = 0
+            while sloc2 < slen:
+                if sbm.is_valid(sloc2):
+                    sv2: int = sints[sloc2]
+                    if not has_r_valid:
+                        min_r = sv2
+                        max_r = sv2
+                        has_r_valid = True
+                    elif sv2 < min_r:
+                        min_r = sv2
+                    elif sv2 > max_r:
+                        max_r = sv2
+                sloc2 = sloc2 + 1
+        rci0 = rci0 + 1
+
+    l_ca: ChunkedArray = l_key.chunked()
+    l_nc: int = l_ca.num_chunks()
+
+    if _can_dense_join_range(has_r_valid, min_r, max_r):
+        span: int = (max_r - min_r) + 1
+        r_head_arr: list[int] = [-1] * span
+        r_cnt_arr: list[int] = [0] * span
+        r_next_arr: list[int] = [-1] * right.row_count
+
+        drci: int = r_nc - 1
+        while drci >= 0:
+            drch: ColChunk = r_ca.chunk(drci)
+            drlen: int = drch.len()
+            dr_ints: list[int] = drch.raw_ints_unsafe()
+            dr_base: int = r_starts[drci]
+            if drch.null_count() == 0:
+                drl: int = drlen - 1
+                while drl >= 0:
+                    dgr: int = dr_base + drl
+                    slot: int = dr_ints[drl] - min_r
+                    if check_r_uniq and r_cnt_arr[slot] > 0:
+                        raise ShapeError("join cardinality violation (" + validate + "): duplicate key in right table at row " + str(dgr))
+                    r_next_arr[dgr] = r_head_arr[slot]
+                    r_head_arr[slot] = dgr
+                    r_cnt_arr[slot] = r_cnt_arr[slot] + 1
+                    drl = drl - 1
+            else:
+                dr_bm: NullBitmap = drch.validity()
+                drl2: int = drlen - 1
+                while drl2 >= 0:
+                    dgr2: int = dr_base + drl2
+                    if not dr_bm.is_valid(drl2):
+                        if nulls_equal:
+                            if check_r_uniq and len(r_null_rows) > 0:
+                                raise ShapeError("join cardinality violation (" + validate + "): duplicate Null key in right table at row " + str(dgr2))
+                            r_null_rows.append(dgr2)
+                    else:
+                        slot2: int = dr_ints[drl2] - min_r
+                        if check_r_uniq and r_cnt_arr[slot2] > 0:
+                            raise ShapeError("join cardinality violation (" + validate + "): duplicate key in right table at row " + str(dgr2))
+                        r_next_arr[dgr2] = r_head_arr[slot2]
+                        r_head_arr[slot2] = dgr2
+                        r_cnt_arr[slot2] = r_cnt_arr[slot2] + 1
+                    drl2 = drl2 - 1
+            drci = drci - 1
+
+        if len(r_null_rows) > 1:
+            dni_lo: int = 0
+            dni_hi: int = len(r_null_rows) - 1
+            while dni_lo < dni_hi:
+                dtmp: int = r_null_rows[dni_lo]
+                r_null_rows[dni_lo] = r_null_rows[dni_hi]
+                r_null_rows[dni_hi] = dtmp
+                dni_lo = dni_lo + 1
+                dni_hi = dni_hi - 1
+
+        if how == "inner" and (not check_l_uniq) and l_key.null_count() == 0 and r_key.null_count() == 0:
+            total_out: int = 0
+            lci1: int = 0
+            while lci1 < l_nc:
+                lch1: ColChunk = l_ca.chunk(lci1)
+                llen1: int = lch1.len()
+                l_ints1: list[int] = lch1.raw_ints_unsafe()
+                ll1: int = 0
+                while ll1 < llen1:
+                    kv1: int = l_ints1[ll1]
+                    if kv1 >= min_r and kv1 <= max_r:
+                        rc1: int = r_cnt_arr[kv1 - min_r]
+                        if rc1 > 0:
+                            if total_out > INT64_MAX - rc1:
+                                raise ResourceLimitError("join output row count overflow")
+                            total_out = total_out + rc1
+                    ll1 = ll1 + 1
+                lci1 = lci1 + 1
+            if max_output_rows > 0 and total_out > max_output_rows:
+                raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+            if total_out == 0:
+                return _materialize_join_output(left, right, left_on, right_on, how, suffix, [], [])
+
+            out_l_fast: list[int] = [0] * total_out
+            out_r_fast: list[int] = [0] * total_out
+            out_pos: int = 0
+            l_base2: int = 0
+            lci2: int = 0
+            while lci2 < l_nc:
+                lch2: ColChunk = l_ca.chunk(lci2)
+                llen2: int = lch2.len()
+                l_ints2: list[int] = lch2.raw_ints_unsafe()
+                ll2: int = 0
+                while ll2 < llen2:
+                    kv2: int = l_ints2[ll2]
+                    if kv2 >= min_r and kv2 <= max_r:
+                        cur_rf: int = r_head_arr[kv2 - min_r]
+                        if cur_rf != -1:
+                            gl2: int = l_base2 + ll2
+                            while cur_rf != -1:
+                                out_l_fast[out_pos] = gl2
+                                out_r_fast[out_pos] = cur_rf
+                                out_pos = out_pos + 1
+                                cur_rf = r_next_arr[cur_rf]
+                    ll2 = ll2 + 1
+                l_base2 = l_base2 + llen2
+                lci2 = lci2 + 1
+            return _materialize_join_output(left, right, left_on, right_on, how, suffix, out_l_fast, out_r_fast)
+
+        out_l_d: list[int] = []
+        out_r_d: list[int] = []
+        keep_l_d: list[int] = []
+        l_seen_d: list[int] = [0] * span if check_l_uniq else []
+        l_seen_hi: dict[int, bool] = {}
+        l_null_seen_d: bool = False
+        l_base_d: int = 0
+        dlci: int = 0
+        while dlci < l_nc:
+            dlch: ColChunk = l_ca.chunk(dlci)
+            dllen: int = dlch.len()
+            dl_ints: list[int] = dlch.raw_ints_unsafe()
+            dl_has_n: bool = dlch.null_count() > 0
+            dl_bm: NullBitmap = dlch.validity()
+            dll: int = 0
+            while dll < dllen:
+                dgl: int = l_base_d + dll
+                dis_n: bool = dl_has_n and (not dl_bm.is_valid(dll))
+                dmatched_cnt: int = 0
+                if dis_n:
+                    if nulls_equal:
+                        if check_l_uniq:
+                            if l_null_seen_d:
+                                raise ShapeError("join cardinality violation (" + validate + "): duplicate Null key in left table at row " + str(dgl))
+                            l_null_seen_d = True
+                        dmatched_cnt = len(r_null_rows)
+                        if dmatched_cnt > 0:
+                            if is_semi_anti:
+                                if how == "semi":
+                                    keep_l_d.append(dgl)
+                                    if max_output_rows > 0 and len(keep_l_d) > max_output_rows:
+                                        raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                            else:
+                                if max_output_rows > 0 and len(out_l_d) + dmatched_cnt > max_output_rows:
+                                    raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                                dni: int = 0
+                                while dni < dmatched_cnt:
+                                    drr: int = r_null_rows[dni]
+                                    out_l_d.append(dgl)
+                                    out_r_d.append(drr)
+                                    if track_r_matched:
+                                        r_matched[drr] = True
+                                    dni = dni + 1
+                else:
+                    dlkv: int = dl_ints[dll]
+                    in_rng: bool = (dlkv >= min_r) and (dlkv <= max_r)
+                    if check_l_uniq:
+                        if in_rng:
+                            lslot: int = dlkv - min_r
+                            if l_seen_d[lslot] != 0:
+                                raise ShapeError("join cardinality violation (" + validate + "): duplicate key in left table at row " + str(dgl))
+                            l_seen_d[lslot] = 1
+                        else:
+                            if dlkv in l_seen_hi:
+                                raise ShapeError("join cardinality violation (" + validate + "): duplicate key in left table at row " + str(dgl))
+                            l_seen_hi[dlkv] = True
+                    if in_rng:
+                        cur_rd: int = r_head_arr[dlkv - min_r]
+                        if cur_rd != -1:
+                            if is_semi_anti:
+                                dmatched_cnt = 1
+                                if how == "semi":
+                                    keep_l_d.append(dgl)
+                                    if max_output_rows > 0 and len(keep_l_d) > max_output_rows:
+                                        raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                            else:
+                                while cur_rd != -1:
+                                    if max_output_rows > 0 and len(out_l_d) >= max_output_rows:
+                                        raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                                    out_l_d.append(dgl)
+                                    out_r_d.append(cur_rd)
+                                    if track_r_matched:
+                                        r_matched[cur_rd] = True
+                                    dmatched_cnt = dmatched_cnt + 1
+                                    cur_rd = r_next_arr[cur_rd]
+                if dmatched_cnt == 0:
+                    if how == "anti":
+                        keep_l_d.append(dgl)
+                        if max_output_rows > 0 and len(keep_l_d) > max_output_rows:
+                            raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                    elif how == "left" or how == "full":
+                        if max_output_rows > 0 and len(out_l_d) + 1 > max_output_rows:
+                            raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                        out_l_d.append(dgl)
+                        out_r_d.append(-1)
+                dll = dll + 1
+            l_base_d = l_base_d + dllen
+            dlci = dlci + 1
+
+        if is_semi_anti:
+            semi_cols_d: list[Series] = []
+            dsc: int = 0
+            while dsc < len(left.cols):
+                semi_cols_d.append(left.cols[dsc].take(keep_l_d))
+                dsc = dsc + 1
+            return RelTable(left.schema, semi_cols_d, len(keep_l_d))
+
+        if track_r_matched:
+            drj: int = 0
+            while drj < right.row_count:
+                if not r_matched[drj]:
+                    if max_output_rows > 0 and len(out_l_d) + 1 > max_output_rows:
+                        raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
+                    out_l_d.append(-1)
+                    out_r_d.append(drj)
+                drj = drj + 1
+
+        return _materialize_join_output(left, right, left_on, right_on, how, suffix, out_l_d, out_r_d)
+
+    r_head: dict[int, int] = {}
+    r_next: list[int] = [-1] * right.row_count
+
+    rci: int = r_nc - 1
+    while rci >= 0:
         rch: ColChunk = r_ca.chunk(rci)
         rlen: int = rch.len()
         r_ints: list[int] = rch.raw_ints_unsafe()
         r_has_n: bool = rch.null_count() > 0
         r_bm: NullBitmap = rch.validity()
-        rl: int = 0
-        while rl < rlen:
+        r_base: int = r_starts[rci]
+        rl: int = rlen - 1
+        while rl >= 0:
             gr: int = r_base + rl
             if r_has_n and (not r_bm.is_valid(rl)):
                 if nulls_equal:
@@ -221,27 +488,30 @@ def _rel_join_single_int_fast(
                     r_null_rows.append(gr)
             else:
                 kv: int = r_ints[rl]
-                if kv in r_map:
+                if kv in r_head:
                     if check_r_uniq:
                         raise ShapeError("join cardinality violation (" + validate + "): duplicate key in right table at row " + str(gr))
-                    bref: list[int] = r_map[kv]
-                    bref.append(gr)
-                    r_map[kv] = bref
-                else:
-                    r_map[kv] = [gr]
-            rl = rl + 1
-        r_base = r_base + rlen
-        rci = rci + 1
+                    r_next[gr] = r_head[kv]
+                r_head[kv] = gr
+            rl = rl - 1
+        rci = rci - 1
+
+    if len(r_null_rows) > 1:
+        ni_lo: int = 0
+        ni_hi: int = len(r_null_rows) - 1
+        while ni_lo < ni_hi:
+            tmp_nr: int = r_null_rows[ni_lo]
+            r_null_rows[ni_lo] = r_null_rows[ni_hi]
+            r_null_rows[ni_hi] = tmp_nr
+            ni_lo = ni_lo + 1
+            ni_hi = ni_hi - 1
 
     out_l: list[int] = []
     out_r: list[int] = []
     keep_l: list[int] = []
     l_seen: dict[int, bool] = {}
     l_null_seen: bool = False
-    is_semi_anti: bool = (how == "semi" or how == "anti")
 
-    l_ca: ChunkedArray = l_key.chunked()
-    l_nc: int = l_ca.num_chunks()
     l_base: int = 0
     lci: int = 0
     while lci < l_nc:
@@ -285,25 +555,24 @@ def _rel_join_single_int_fast(
                     if lkv in l_seen:
                         raise ShapeError("join cardinality violation (" + validate + "): duplicate key in left table at row " + str(gl))
                     l_seen[lkv] = True
-                if lkv in r_map:
-                    ml: list[int] = r_map[lkv]
-                    matched_cnt = len(ml)
+                if lkv in r_head:
                     if is_semi_anti:
+                        matched_cnt = 1
                         if how == "semi":
                             keep_l.append(gl)
                             if max_output_rows > 0 and len(keep_l) > max_output_rows:
                                 raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
                     else:
-                        if max_output_rows > 0 and len(out_l) + matched_cnt > max_output_rows:
-                            raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
-                        mi: int = 0
-                        while mi < matched_cnt:
-                            rr2: int = ml[mi]
+                        cur_r: int = r_head[lkv]
+                        while cur_r != -1:
+                            if max_output_rows > 0 and len(out_l) >= max_output_rows:
+                                raise ResourceLimitError("join output row count exceeds max_output_rows=" + str(max_output_rows))
                             out_l.append(gl)
-                            out_r.append(rr2)
+                            out_r.append(cur_r)
                             if track_r_matched:
-                                r_matched[rr2] = True
-                            mi = mi + 1
+                                r_matched[cur_r] = True
+                            matched_cnt = matched_cnt + 1
+                            cur_r = r_next[cur_r]
             if matched_cnt == 0:
                 if how == "anti":
                     keep_l.append(gl)
@@ -564,7 +833,7 @@ def _materialize_join_output(
     i: int = 0
     while i < len(left.cols):
         f: FrameField = left.schema.field_at(i)
-        s_pad: Series = take_padded(left.cols[i], out_l)
+        s_pad: Series = left.cols[i].take(out_l) if (how == "inner" or how == "left") else take_padded(left.cols[i], out_l)
         is_null_allowed: bool = f.nullable() or how == "right" or how == "full"
         out_fields.append(FrameField(f.name(), f.dtype(), is_null_allowed))
         out_cols.append(s_pad)
@@ -584,7 +853,7 @@ def _materialize_join_output(
             if out_nm in seen_names:
                 raise SchemaError("join suffix collision on column name: '" + out_nm + "'")
         seen_names[out_nm] = True
-        s_pad_r: Series = take_padded(right.cols[j], out_r).rename(out_nm)
+        s_pad_r: Series = right.cols[j].take(out_r).rename(out_nm) if (how == "inner" or how == "right") else take_padded(right.cols[j], out_r).rename(out_nm)
         is_null_r: bool = f2.nullable() or how == "left" or how == "full"
         out_fields.append(FrameField(out_nm, f2.dtype(), is_null_r))
         out_cols.append(s_pad_r)

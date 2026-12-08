@@ -25,7 +25,7 @@ from df_array import (
     Utf8ColumnBuilder, DecimalColumnBuilder, CategoricalColumnBuilder, default_chunk_rows
 )
 import df_series
-from df_series import Series, series_from_chunked, series_ints, series_floats
+from df_series import Series, series_from_chunked, series_ints, series_floats, series_int_width
 import df_expr
 from df_expr import ColExpr, BoundExpr, bind_expr
 import df_hash
@@ -451,12 +451,114 @@ def _materialize_agg_series(spec: GroupAggSpec, out_dt: DType, states: list[Part
 
     raise UnsupportedFeatureError("unsupported GroupBy aggregate output dtype: " + out_dt.name())
 
+def _can_dense_int_range(has_valid: bool, min_v: int, max_v: int) -> bool:
+    if not has_valid:
+        return False
+    if min_v <= INT64_MAX - 262144:
+        return max_v <= min_v + 262143
+    return (max_v - min_v) <= 262143
+
 def _assign_group_ids_int64_single(key_s: Series, row_count: int, drop_nulls: bool, max_groups: int, rep_rows: list[int]) -> list[int]:
     gids: list[int] = [-1] * row_count
-    seen: dict[int, int] = {}
-    null_gid: int = -1
     ca: ChunkedArray = key_s.chunked()
     nc: int = ca.num_chunks()
+
+    has_valid: bool = False
+    min_v: int = 0
+    max_v: int = 0
+    sci: int = 0
+    while sci < nc:
+        sch: ColChunk = ca.chunk(sci)
+        slen: int = sch.len()
+        sints: list[int] = sch.raw_ints_unsafe()
+        if sch.null_count() == 0:
+            sloc: int = 0
+            if not has_valid and slen > 0:
+                min_v = sints[0]
+                max_v = sints[0]
+                has_valid = True
+                sloc = 1
+            while sloc < slen:
+                sv: int = sints[sloc]
+                if sv < min_v:
+                    min_v = sv
+                elif sv > max_v:
+                    max_v = sv
+                sloc = sloc + 1
+        else:
+            sbm: NullBitmap = sch.validity()
+            sloc2: int = 0
+            while sloc2 < slen:
+                if sbm.is_valid(sloc2):
+                    sv2: int = sints[sloc2]
+                    if not has_valid:
+                        min_v = sv2
+                        max_v = sv2
+                        has_valid = True
+                    elif sv2 < min_v:
+                        min_v = sv2
+                    elif sv2 > max_v:
+                        max_v = sv2
+                sloc2 = sloc2 + 1
+        sci = sci + 1
+
+    if _can_dense_int_range(has_valid, min_v, max_v):
+        span: int = (max_v - min_v) + 1
+        dense_gid: list[int] = [-1] * span
+        null_gid_d: int = -1
+        ng_d: int = 0
+        base_d: int = 0
+        dci: int = 0
+        while dci < nc:
+            dch: ColChunk = ca.chunk(dci)
+            dlen: int = dch.len()
+            dints: list[int] = dch.raw_ints_unsafe()
+            if dch.null_count() == 0:
+                dloc: int = 0
+                while dloc < dlen:
+                    slot: int = dints[dloc] - min_v
+                    dgid: int = dense_gid[slot]
+                    if dgid < 0:
+                        dgid = ng_d
+                        if max_groups > 0 and dgid + 1 > max_groups:
+                            raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                        ng_d = ng_d + 1
+                        rep_rows.append(base_d + dloc)
+                        dense_gid[slot] = dgid
+                    gids[base_d + dloc] = dgid
+                    dloc = dloc + 1
+            else:
+                dbm: NullBitmap = dch.validity()
+                dloc2: int = 0
+                while dloc2 < dlen:
+                    dgr: int = base_d + dloc2
+                    if not dbm.is_valid(dloc2):
+                        if not drop_nulls:
+                            if null_gid_d < 0:
+                                null_gid_d = ng_d
+                                if max_groups > 0 and null_gid_d + 1 > max_groups:
+                                    raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                                ng_d = ng_d + 1
+                                rep_rows.append(dgr)
+                            gids[dgr] = null_gid_d
+                    else:
+                        slot2: int = dints[dloc2] - min_v
+                        dgid2: int = dense_gid[slot2]
+                        if dgid2 < 0:
+                            dgid2 = ng_d
+                            if max_groups > 0 and dgid2 + 1 > max_groups:
+                                raise ResourceLimitError("group_by distinct group count exceeded max_groups=" + str(max_groups))
+                            ng_d = ng_d + 1
+                            rep_rows.append(dgr)
+                            dense_gid[slot2] = dgid2
+                        gids[dgr] = dgid2
+                    dloc2 = dloc2 + 1
+            base_d = base_d + dlen
+            dci = dci + 1
+        return gids
+
+    seen: dict[int, int] = {}
+    null_gid: int = -1
     base_r: int = 0
     ci: int = 0
     while ci < nc:
@@ -682,9 +784,29 @@ def _fast_agg_spec_column(spec: GroupAggSpec, in_s: Series, out_dt: DType, gids:
     is_int_t: bool = in_dt.is_signed_int() or (in_dt.is_unsigned_int() and in_dt.id_code() != 9) or in_dt.is_temporal()
     if op == "sum" and is_int_t:
         sums: list[int] = [0] * ng
-        vc_s: list[int] = [0] * ng
         ca_i: ChunkedArray = in_s.chunked()
         nc_i: int = ca_i.num_chunks()
+        if in_s.null_count() == 0:
+            base_i0: int = 0
+            ci_i0: int = 0
+            while ci_i0 < nc_i:
+                ch_i0: ColChunk = ca_i.chunk(ci_i0)
+                clen_i0: int = ch_i0.len()
+                raw_i0: list[int] = ch_i0.raw_ints_unsafe()
+                loc_i0: int = 0
+                while loc_i0 < clen_i0:
+                    gi0: int = gids[base_i0 + loc_i0]
+                    if gi0 >= 0:
+                        a0: int = sums[gi0]
+                        b0: int = raw_i0[loc_i0]
+                        if (b0 > 0 and a0 > INT64_MAX - b0) or (b0 < 0 and a0 < INT64_MIN - b0):
+                            raise AggregationError("integer overflow in GroupBy.sum")
+                        sums[gi0] = a0 + b0
+                    loc_i0 = loc_i0 + 1
+                base_i0 = base_i0 + clen_i0
+                ci_i0 = ci_i0 + 1
+            return series_int_width(spec.output_col, out_dt, sums)
+        vc_s: list[int] = [0] * ng
         base_i: int = 0
         ci_i: int = 0
         while ci_i < nc_i:
@@ -731,31 +853,79 @@ def _fast_agg_spec_column(spec: GroupAggSpec, in_s: Series, out_dt: DType, gids:
     if op == "sum" and in_dt.id_code() == 11:
         sums_f: list[float] = [0.0] * ng
         comps_f: list[float] = [0.0] * ng
-        vc_f: list[int] = [0] * ng
         ca_f: ChunkedArray = in_s.chunked()
         nc_f: int = ca_f.num_chunks()
+        if in_s.null_count() == 0:
+            base_f0: int = 0
+            ci_f0: int = 0
+            while ci_f0 < nc_f:
+                ch_f0: ColChunk = ca_f.chunk(ci_f0)
+                clen_f0: int = ch_f0.len()
+                raw_f0: list[float] = ch_f0.raw_floats_unsafe()
+                loc_f0: int = 0
+                while loc_f0 < clen_f0:
+                    gf0: int = gids[base_f0 + loc_f0]
+                    if gf0 >= 0:
+                        xf0: float = raw_f0[loc_f0]
+                        sf0: float = sums_f[gf0]
+                        tf0: float = sf0 + xf0
+                        asf0: float = sf0 if sf0 >= 0.0 else -sf0
+                        axf0: float = xf0 if xf0 >= 0.0 else -xf0
+                        if asf0 >= axf0:
+                            comps_f[gf0] = comps_f[gf0] + ((sf0 - tf0) + xf0)
+                        else:
+                            comps_f[gf0] = comps_f[gf0] + ((xf0 - tf0) + sf0)
+                        sums_f[gf0] = tf0
+                    loc_f0 = loc_f0 + 1
+                base_f0 = base_f0 + clen_f0
+                ci_f0 = ci_f0 + 1
+            kf0: int = 0
+            while kf0 < ng:
+                sums_f[kf0] = sums_f[kf0] + comps_f[kf0]
+                kf0 = kf0 + 1
+            return series_floats(spec.output_col, sums_f)
+        vc_f: list[int] = [0] * ng
         base_f: int = 0
         ci_f: int = 0
         while ci_f < nc_f:
             ch_f: ColChunk = ca_f.chunk(ci_f)
             clen_f: int = ch_f.len()
             raw_f: list[float] = ch_f.raw_floats_unsafe()
-            has_n_f: bool = ch_f.null_count() > 0
-            bm_f: NullBitmap = ch_f.validity()
-            loc_f: int = 0
-            while loc_f < clen_f:
-                gf: int = gids[base_f + loc_f]
-                if gf >= 0 and ((not has_n_f) or bm_f.is_valid(loc_f)):
-                    xf: float = raw_f[loc_f]
-                    sf: float = sums_f[gf]
-                    tf: float = sf + xf
-                    if _abs_f_gb(sf) >= _abs_f_gb(xf):
-                        comps_f[gf] = comps_f[gf] + ((sf - tf) + xf)
-                    else:
-                        comps_f[gf] = comps_f[gf] + ((xf - tf) + sf)
-                    sums_f[gf] = tf
-                    vc_f[gf] = vc_f[gf] + 1
-                loc_f = loc_f + 1
+            if ch_f.null_count() == 0:
+                loc_f: int = 0
+                while loc_f < clen_f:
+                    gf: int = gids[base_f + loc_f]
+                    if gf >= 0:
+                        xf: float = raw_f[loc_f]
+                        sf: float = sums_f[gf]
+                        tf: float = sf + xf
+                        asf: float = sf if sf >= 0.0 else -sf
+                        axf: float = xf if xf >= 0.0 else -xf
+                        if asf >= axf:
+                            comps_f[gf] = comps_f[gf] + ((sf - tf) + xf)
+                        else:
+                            comps_f[gf] = comps_f[gf] + ((xf - tf) + sf)
+                        sums_f[gf] = tf
+                        vc_f[gf] = vc_f[gf] + 1
+                    loc_f = loc_f + 1
+            else:
+                bm_f: NullBitmap = ch_f.validity()
+                loc_f2: int = 0
+                while loc_f2 < clen_f:
+                    gf2: int = gids[base_f + loc_f2]
+                    if gf2 >= 0 and bm_f.is_valid(loc_f2):
+                        xf2: float = raw_f[loc_f2]
+                        sf2: float = sums_f[gf2]
+                        tf2: float = sf2 + xf2
+                        asf2: float = sf2 if sf2 >= 0.0 else -sf2
+                        axf2: float = xf2 if xf2 >= 0.0 else -xf2
+                        if asf2 >= axf2:
+                            comps_f[gf2] = comps_f[gf2] + ((sf2 - tf2) + xf2)
+                        else:
+                            comps_f[gf2] = comps_f[gf2] + ((xf2 - tf2) + sf2)
+                        sums_f[gf2] = tf2
+                        vc_f[gf2] = vc_f[gf2] + 1
+                    loc_f2 = loc_f2 + 1
             base_f = base_f + clen_f
             ci_f = ci_f + 1
         fb: FloatColumnBuilder = FloatColumnBuilder(ng)

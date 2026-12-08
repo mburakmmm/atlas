@@ -1,6 +1,6 @@
 {
   "name": "atlas",
-  "version": "2.0.0-rc.1",
+  "version": "2.0.0",
   "source": "nox",
   "entry": "main.nox",
   "bin": { "name": "atlas", "path": "main.nox" },

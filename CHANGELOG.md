@@ -5,6 +5,29 @@ All notable changes to the Atlas library are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] — 2026-12-08
+
+### Performance & Final Release
+- **Atlas-Side Columnar Engine Optimization (Rounds 1 & 2, Zero Compiler/Runtime Changes)**:
+  - **Vectorized Comparisons, Kleene 3VL & Bitmask Selection ([df_kernels.nox](df_kernels.nox), [df_array.nox](df_array.nox), [df_optimizer.nox](df_optimizer.nox))**:
+    - Added 64-bit word-batched `Float64 op scalar` (`_cmp_float_scalar_chunk`), `Int64 op scalar` (`_cmp_int_scalar_chunk`), and aligned dense column-vs-column comparison fast paths (`_cmp_int_col_chunk`, `_cmp_float_col_chunk`).
+    - Added 64-bit word-level `&` / `|` / `^` fast paths in `kernel_kleene_and`, `kernel_kleene_or`, and `kernel_kleene_not` when non-null and chunk-aligned, with overflow-safe `mask_tail_bits` tail masking (fixing `1 << 63` edge cases in `_normalize_bool_words` too).
+    - Replaced bit-by-bit selection scanning in `mask_to_selection_indices` with 32-bit overflow-safe SWAR `popcount32`/`popcount64` pre-counting + exact `[0] * total_true` pre-allocation + byte-skipping (`0`/`255` fast path).
+    - Added direct single-pass-per-chunk `ChunkedArray.try_filter_by_bool_mask` compaction and wired `series_filter_mask` + single-column `_rel_filter` (preserving scalar-broadcast `mask.len() != rt.row_count` fallback), eliminating intermediate index list allocations on dense 1-column filters.
+    - Eliminated double `.rechunk(default_chunk_rows())` full-array copying in `ChunkedArray.take` (`int64`/`float64`) by emitting `default_chunk_rows()`-sized output chunks directly in one pass.
+  - **Direct-Indexed GroupBy & Null-Free Sum Fast Path ([df_groupby.nox](df_groupby.nox))**:
+    - Added overflow-safe range detection (`_can_dense_int_range`, `span <= 262144`) in `_assign_group_ids_int64_single` using direct slot indexing (`dense_gid[v - min_v]`) instead of `dict[int, int]` hashing while preserving first-occurrence ordering, `drop_nulls`, and `max_groups`.
+    - Optimized `sum` (`int64` & `Float64`) in `_fast_agg_spec_column` when `null_count() == 0` by hoisting chunk null checks, inlining `abs`, omitting redundant valid counts, and materializing directly via `series_int_width` / `series_floats`.
+  - **Intrusive Linked-List & Direct-Indexed Join ([df_relational.nox](df_relational.nox))**:
+    - Replaced per-key heap `list[int]` bucket allocations in `_rel_join_single_int_fast` with `r_head` + flat intrusive `r_next: list[int]`, and added direct-indexed dense range (`_can_dense_join_range`, `span <= 262144`) with 2-pass exact `out_l`/`out_r` pre-allocation for non-null `inner` joins.
+    - Skipped redundant `< 0` `take_padded` scans in `_materialize_join_output` on non-nullable join sides (`inner`/`left` left columns, `inner`/`right` right columns).
+- **Peer Matrix Benchmark (`benchmarks/expansion_ii/run_e2_13_peer_matrix.py`, Darwin `arm64`, `--release`, `POLARS_MAX_THREADS=1`, exact checksum parity)**:
+  - `filter_sum` (`200k`): **`0.383 ms`** (from `53.482 ms` baseline, **~139.6×** faster; Pandas `0.497 ms` [`0.77×`], Polars `0.163 ms` [`2.35×`]).
+  - `groupby` (`100k`, `1k` groups): **`0.399 ms`** (from `2.800 ms`, **~7.02×** faster; **faster than Polars `0.713 ms` [`0.56×`]** & **Pandas `1.205 ms` [`0.33×`]**).
+  - `join` (`25k × 25k` inner): **`0.458 ms`** (from `4.224 ms`, **~9.22×** faster; Pandas `0.672 ms` [`0.68×`], Polars `0.387 ms` [`1.18×`]).
+  - `sql_filter_groupby` (`100k`): **`0.587 ms`** (from `28.349 ms`, **~48.3×** faster; **faster than Polars `0.641 ms` [`0.92×`]** & **Pandas `1.461 ms` [`0.40×`]**).
+- **Verification**: `noxc test` (`62/62` passing), all 23 core modules `--profile freestanding`, `wasm32-wasi`, `--strict-spawn-shared`, QBE cross-backend runs, and `noxc sbom .` (`"nox:native": "false"`).
+
 ## [2.0.0-rc.1] — 2026-12-02
 
 ### Added

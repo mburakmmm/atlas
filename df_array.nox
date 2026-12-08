@@ -4,6 +4,7 @@
 
 __all__: list[str] = [
     "default_chunk_rows", "default_chunk_bytes_budget",
+    "popcount32", "popcount64", "mask_tail_bits",
     "ColChunk", "ChunkedArray",
     "IntColumnBuilder", "UInt64ColumnBuilder", "FloatColumnBuilder", "BoolColumnBuilder",
     "Utf8ColumnBuilder", "BinaryColumnBuilder", "DecimalColumnBuilder", "CategoricalColumnBuilder",
@@ -42,6 +43,26 @@ def default_chunk_rows() -> int:
 
 def default_chunk_bytes_budget() -> int:
     return _DEF_CHUNK_BYTES
+
+def popcount32(v: int) -> int:
+    """SWAR population count for non-negative 32-bit integer v in [0, 0xFFFFFFFF]."""
+    x: int = v - ((v >> 1) & 1431655765)
+    x = (x & 858993459) + ((x >> 2) & 858993459)
+    x = (x + (x >> 4)) & 252645135
+    return ((x * 16843009) >> 24) & 255
+
+def mask_tail_bits(w: int, rem: int) -> int:
+    """Mask lowest rem bits (1 <= rem <= 63) safely without signed bit-63 overflow."""
+    if rem <= 0 or rem >= 64:
+        return w
+    return w & ((((1 << (rem - 1)) - 1) << 1) | 1)
+
+def popcount64(w: int) -> int:
+    if w == 0:
+        return 0
+    if w == -1:
+        return 64
+    return popcount32(w & 4294967295) + popcount32((w >> 32) & 4294967295)
 
 # --- Integer Width Range Validation ---
 
@@ -82,7 +103,7 @@ def _normalize_bool_words(words: list[int], length: int) -> list[int]:
     out: list[int] = words[0:nw]
     rem: int = length % 64
     if rem != 0:
-        out[nw - 1] = out[nw - 1] & ((1 << rem) - 1)
+        out[nw - 1] = mask_tail_bits(out[nw - 1], rem)
     return out
 
 # --- 1. Physical Typed Column Chunk ---
@@ -313,7 +334,9 @@ class ColChunk:
             while i < n:
                 x: float = self._floats[i]
                 t: float = total + x
-                if _abs_f(total) >= _abs_f(x):
+                at: float = total if total >= 0.0 else -total
+                ax: float = x if x >= 0.0 else -x
+                if at >= ax:
                     comp = comp + ((total - t) + x)
                 else:
                     comp = comp + ((x - t) + total)
@@ -1216,11 +1239,161 @@ class ChunkedArray:
             off = off + take_n
         return ChunkedArray(self._dtype, chunks)
 
+    def try_filter_by_bool_mask(self: ChunkedArray, mask: ChunkedArray) -> ChunkedArray | None:
+        """Fast single-pass-per-chunk compaction for non-null dense int64/float64 matching chunked Bool masks."""
+        if self._null_count != 0 or mask.null_count() != 0:
+            return None
+        if self._len != mask.len():
+            return None
+        if mask.dtype().id_code() != 1:
+            return None
+        pk: str = self._dtype.physical_kind()
+        if pk != "float64" and pk != "int64":
+            return None
+        nc: int = len(self._chunks)
+        if nc != mask.num_chunks():
+            return None
+        if nc == 0:
+            return ChunkedArray(self._dtype, [])
+        max_cr: int = default_chunk_rows()
+        ci0: int = 0
+        while ci0 < nc:
+            clen0: int = self._chunks[ci0].len()
+            if clen0 != mask.chunk(ci0).len() or clen0 > max_cr:
+                return None
+            ci0 = ci0 + 1
+
+        out_chunks: list[ColChunk] = []
+        ci: int = 0
+        while ci < nc:
+            ck: ColChunk = self._chunks[ci]
+            mck: ColChunk = mask.chunk(ci)
+            clen: int = ck.len()
+            words: list[int] = mck.raw_ints_unsafe()
+            nw: int = len(words)
+            rem: int = clen % 64
+            cnt_ci: int = 0
+            wi0: int = 0
+            while wi0 < nw:
+                w0: int = words[wi0]
+                if wi0 == nw - 1 and rem != 0:
+                    w0 = mask_tail_bits(w0, rem)
+                cnt_ci = cnt_ci + popcount64(w0)
+                wi0 = wi0 + 1
+
+            if cnt_ci == clen and clen > 0:
+                out_chunks.append(ck)
+            elif cnt_ci > 0:
+                if pk == "float64":
+                    raw_f: list[float] = ck.raw_floats_unsafe()
+                    out_f: list[float] = [0.0] * cnt_ci
+                    pf: int = 0
+                    wif: int = 0
+                    while wif < nw:
+                        wf: int = words[wif]
+                        if wif == nw - 1 and rem != 0:
+                            wf = mask_tail_bits(wf, rem)
+                        if wf != 0:
+                            w_basef: int = wif * 64
+                            if wf == -1:
+                                bf0: int = 0
+                                while bf0 < 64:
+                                    out_f[pf] = raw_f[w_basef + bf0]
+                                    pf = pf + 1
+                                    bf0 = bf0 + 1
+                            else:
+                                lim_f: int = clen - w_basef
+                                if lim_f > 64:
+                                    lim_f = 64
+                                byf: int = 0
+                                while byf < 8 and (byf * 8) < lim_f:
+                                    bbase_f: int = byf * 8
+                                    bval_f: int = (wf >> bbase_f) & 255
+                                    if bval_f != 0:
+                                        src_bf: int = w_basef + bbase_f
+                                        if bval_f == 255 and bbase_f + 8 <= lim_f:
+                                            out_f[pf] = raw_f[src_bf]
+                                            out_f[pf + 1] = raw_f[src_bf + 1]
+                                            out_f[pf + 2] = raw_f[src_bf + 2]
+                                            out_f[pf + 3] = raw_f[src_bf + 3]
+                                            out_f[pf + 4] = raw_f[src_bf + 4]
+                                            out_f[pf + 5] = raw_f[src_bf + 5]
+                                            out_f[pf + 6] = raw_f[src_bf + 6]
+                                            out_f[pf + 7] = raw_f[src_bf + 7]
+                                            pf = pf + 8
+                                        else:
+                                            sub_limf: int = lim_f - bbase_f
+                                            if sub_limf > 8:
+                                                sub_limf = 8
+                                            bf1: int = 0
+                                            while bf1 < sub_limf:
+                                                if ((bval_f >> bf1) & 1) == 1:
+                                                    out_f[pf] = raw_f[src_bf + bf1]
+                                                    pf = pf + 1
+                                                bf1 = bf1 + 1
+                                    byf = byf + 1
+                        wif = wif + 1
+                    out_chunks.append(ColChunk(self._dtype, cnt_ci, bitmap_all_valid(cnt_ci), [], _empty_u64s(), out_f, [], _empty_bytes(), _empty_decimals(), []))
+                else:
+                    raw_i: list[int] = ck.raw_ints_unsafe()
+                    out_i: list[int] = [0] * cnt_ci
+                    pi: int = 0
+                    wii: int = 0
+                    while wii < nw:
+                        wi_v: int = words[wii]
+                        if wii == nw - 1 and rem != 0:
+                            wi_v = mask_tail_bits(wi_v, rem)
+                        if wi_v != 0:
+                            w_basei: int = wii * 64
+                            if wi_v == -1:
+                                bi0: int = 0
+                                while bi0 < 64:
+                                    out_i[pi] = raw_i[w_basei + bi0]
+                                    pi = pi + 1
+                                    bi0 = bi0 + 1
+                            else:
+                                lim_i: int = clen - w_basei
+                                if lim_i > 64:
+                                    lim_i = 64
+                                byi: int = 0
+                                while byi < 8 and (byi * 8) < lim_i:
+                                    bbase_i: int = byi * 8
+                                    bval_i: int = (wi_v >> bbase_i) & 255
+                                    if bval_i != 0:
+                                        src_bi: int = w_basei + bbase_i
+                                        if bval_i == 255 and bbase_i + 8 <= lim_i:
+                                            out_i[pi] = raw_i[src_bi]
+                                            out_i[pi + 1] = raw_i[src_bi + 1]
+                                            out_i[pi + 2] = raw_i[src_bi + 2]
+                                            out_i[pi + 3] = raw_i[src_bi + 3]
+                                            out_i[pi + 4] = raw_i[src_bi + 4]
+                                            out_i[pi + 5] = raw_i[src_bi + 5]
+                                            out_i[pi + 6] = raw_i[src_bi + 6]
+                                            out_i[pi + 7] = raw_i[src_bi + 7]
+                                            pi = pi + 8
+                                        else:
+                                            sub_limi: int = lim_i - bbase_i
+                                            if sub_limi > 8:
+                                                sub_limi = 8
+                                            bi1: int = 0
+                                            while bi1 < sub_limi:
+                                                if ((bval_i >> bi1) & 1) == 1:
+                                                    out_i[pi] = raw_i[src_bi + bi1]
+                                                    pi = pi + 1
+                                                bi1 = bi1 + 1
+                                    byi = byi + 1
+                        wii = wii + 1
+                    out_chunks.append(ColChunk(self._dtype, cnt_ci, bitmap_all_valid(cnt_ci), out_i, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), []))
+            ci = ci + 1
+        return ChunkedArray(self._dtype, out_chunks)
+
     def take(self: ChunkedArray, indices: list[int]) -> ChunkedArray:
         """Gather elements at caller-supplied row indices (validates bounds, preserves nulls)."""
         m: int = len(indices)
         if m == 0:
             return ChunkedArray(self._dtype, [])
+        if self._len == 0:
+            raise ShapeError("take index out of bounds: " + str(indices[0]))
         pk: str = self._dtype.physical_kind()
         if pk == "null":
             k: int = 0
@@ -1242,27 +1415,36 @@ class ChunkedArray:
                     pos_i = pos_i + self._chunks[ci0].len()
                     ends_i[ci0] = pos_i
                     ci0 = ci0 + 1
-                out_i: list[int] = [0] * m
+                cs_i: int = default_chunk_rows()
+                out_chunks_i: list[ColChunk] = []
                 cur_ci: int = 0
                 cur_s: int = starts_i[0]
                 cur_e: int = ends_i[0]
                 cur_raw: list[int] = self._chunks[0].raw_ints_unsafe()
                 k_i: int = 0
                 while k_i < m:
-                    idx_i: int = indices[k_i]
-                    if idx_i < 0 or idx_i >= self._len:
-                        raise ShapeError("take index out of bounds: " + str(idx_i))
-                    if idx_i < cur_s or idx_i >= cur_e:
-                        if idx_i < cur_s:
-                            cur_ci = 0
-                        while cur_ci < nc_i and idx_i >= ends_i[cur_ci]:
-                            cur_ci = cur_ci + 1
-                        cur_s = starts_i[cur_ci]
-                        cur_e = ends_i[cur_ci]
-                        cur_raw = self._chunks[cur_ci].raw_ints_unsafe()
-                    out_i[k_i] = cur_raw[idx_i - cur_s]
-                    k_i = k_i + 1
-                return ChunkedArray(self._dtype, [ColChunk(self._dtype, m, bitmap_all_valid(m), out_i, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), [])]).rechunk(default_chunk_rows())
+                    take_n_i: int = cs_i
+                    if k_i + take_n_i > m:
+                        take_n_i = m - k_i
+                    out_i: list[int] = [0] * take_n_i
+                    j_i: int = 0
+                    while j_i < take_n_i:
+                        idx_i: int = indices[k_i + j_i]
+                        if idx_i < 0 or idx_i >= self._len:
+                            raise ShapeError("take index out of bounds: " + str(idx_i))
+                        if idx_i < cur_s or idx_i >= cur_e:
+                            if idx_i < cur_s:
+                                cur_ci = 0
+                            while cur_ci < nc_i and idx_i >= ends_i[cur_ci]:
+                                cur_ci = cur_ci + 1
+                            cur_s = starts_i[cur_ci]
+                            cur_e = ends_i[cur_ci]
+                            cur_raw = self._chunks[cur_ci].raw_ints_unsafe()
+                        out_i[j_i] = cur_raw[idx_i - cur_s]
+                        j_i = j_i + 1
+                    out_chunks_i.append(ColChunk(self._dtype, take_n_i, bitmap_all_valid(take_n_i), out_i, _empty_u64s(), [], [], _empty_bytes(), _empty_decimals(), []))
+                    k_i = k_i + take_n_i
+                return ChunkedArray(self._dtype, out_chunks_i)
 
             ib: IntColumnBuilder = IntColumnBuilder(self._dtype, m)
             i: int = 0
@@ -1297,27 +1479,36 @@ class ChunkedArray:
                     pos_f = pos_f + self._chunks[ci_f0].len()
                     ends_f[ci_f0] = pos_f
                     ci_f0 = ci_f0 + 1
-                out_f: list[float] = [0.0] * m
+                cs_f: int = default_chunk_rows()
+                out_chunks_f: list[ColChunk] = []
                 cur_cf: int = 0
                 cur_sf: int = starts_f[0]
                 cur_ef: int = ends_f[0]
                 cur_raw_f: list[float] = self._chunks[0].raw_floats_unsafe()
                 k_f: int = 0
                 while k_f < m:
-                    idx_f: int = indices[k_f]
-                    if idx_f < 0 or idx_f >= self._len:
-                        raise ShapeError("take index out of bounds: " + str(idx_f))
-                    if idx_f < cur_sf or idx_f >= cur_ef:
-                        if idx_f < cur_sf:
-                            cur_cf = 0
-                        while cur_cf < nc_f and idx_f >= ends_f[cur_cf]:
-                            cur_cf = cur_cf + 1
-                        cur_sf = starts_f[cur_cf]
-                        cur_ef = ends_f[cur_cf]
-                        cur_raw_f = self._chunks[cur_cf].raw_floats_unsafe()
-                    out_f[k_f] = cur_raw_f[idx_f - cur_sf]
-                    k_f = k_f + 1
-                return ChunkedArray(self._dtype, [ColChunk(self._dtype, m, bitmap_all_valid(m), [], _empty_u64s(), out_f, [], _empty_bytes(), _empty_decimals(), [])]).rechunk(default_chunk_rows())
+                    take_n_f: int = cs_f
+                    if k_f + take_n_f > m:
+                        take_n_f = m - k_f
+                    out_f: list[float] = [0.0] * take_n_f
+                    j_f: int = 0
+                    while j_f < take_n_f:
+                        idx_f: int = indices[k_f + j_f]
+                        if idx_f < 0 or idx_f >= self._len:
+                            raise ShapeError("take index out of bounds: " + str(idx_f))
+                        if idx_f < cur_sf or idx_f >= cur_ef:
+                            if idx_f < cur_sf:
+                                cur_cf = 0
+                            while cur_cf < nc_f and idx_f >= ends_f[cur_cf]:
+                                cur_cf = cur_cf + 1
+                            cur_sf = starts_f[cur_cf]
+                            cur_ef = ends_f[cur_cf]
+                            cur_raw_f = self._chunks[cur_cf].raw_floats_unsafe()
+                        out_f[j_f] = cur_raw_f[idx_f - cur_sf]
+                        j_f = j_f + 1
+                    out_chunks_f.append(ColChunk(self._dtype, take_n_f, bitmap_all_valid(take_n_f), [], _empty_u64s(), out_f, [], _empty_bytes(), _empty_decimals(), []))
+                    k_f = k_f + take_n_f
+                return ChunkedArray(self._dtype, out_chunks_f)
 
             fb: FloatColumnBuilder = FloatColumnBuilder(m)
             i3: int = 0
