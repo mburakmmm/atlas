@@ -37,18 +37,18 @@ jobs:
       - name: Install Nox (Linux / macOS)
         if: runner.os != 'Windows'
         env:
-          NOX_VERSION: v2.2.166
+          NOX_VERSION: v2.2.209
         run: |
-          curl -fsSL https://noxlang.com/install.sh | NOX_VERSION=v2.2.166 bash
+          curl -fsSL https://noxlang.com/install.sh | NOX_VERSION=v2.2.209 bash
           echo "$HOME/.nox-lang/bin" >> $GITHUB_PATH
 
       - name: Install Nox (Windows)
         if: runner.os == 'Windows'
         shell: powershell
         env:
-          NOX_VERSION: v2.2.166
+          NOX_VERSION: v2.2.209
         run: |
-          $env:NOX_VERSION = "v2.2.166"
+          $env:NOX_VERSION = "v2.2.209"
           irm https://noxlang.com/install.ps1 | iex
           echo "$env:USERPROFILE\.nox-lang\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 

@@ -13,7 +13,7 @@ Atlas is a lightweight, zero-dependency, statically typed tabular processing lib
 [![Version](https://img.shields.io/badge/version-v2.0.0-brightgreen.svg)](nox.json)
 [![Platform Support](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-blue.svg)](#-cross-platform--compatibility-matrix)
 [![Tests](https://img.shields.io/badge/tests-62%20passed%20%28100%25%29-brightgreen.svg)](tests/)
-[![Compiler](https://img.shields.io/badge/noxc-2.2.166-purple.svg)](https://github.com/mburakmmm/nox-lang)
+[![Compiler](https://img.shields.io/badge/noxc-2.2.209-purple.svg)](https://github.com/mburakmmm/nox-lang)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 ---
